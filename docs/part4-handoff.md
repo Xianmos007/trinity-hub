@@ -356,3 +356,90 @@ instruction file.)
 3. **Calendar and Design as an elder.**
    - In Calendar, the **+** button shows. Add a test event, then delete it.
    - In Design requests, open a request someone else made. The edit sheet has a Delete button.
+
+## Planning Center feed + faster runTests (Dec 10, 2026)
+
+Cristian approved two things on Dec 10: feed the Calendar from Planning Center, and speed up `runTests` (127 checks took
+about 25 minutes, and results only printed at the end). Nothing else changed, and Step 3 is not started.
+
+### What changed
+- **Calendar feed:** the church's Planning Center calendar ("Trinity Community Church", id 121340) is copied into the hub's
+  Events every hour, for the window from 7 days ago to 180 days ahead.
+  - Planning Center events show a small **Planning Center** badge in the Upcoming box, the month day list and the week view.
+  - **Nobody can edit them in the hub, including editors.** They aren't tappable, and the server refuses to save or delete
+    them ("Planning Center events are edited in Planning Center.").
+  - Events added in the hub work exactly as before. The sync never touches them.
+  - When an event changes in Planning Center, the next sync updates it. When one is removed, the next sync removes it here too.
+  - All-day events show "All day". Times are converted to the hub's timezone. A multi-day event shows its start time only.
+- **Events tab:** it gains two columns at the right, `source` and `externalId`. They're added automatically the first time
+  the Calendar is opened or a sync runs. Your existing events read as hub events. Don't run setupHub.
+- **runTests speed:**
+  - The run takes the hub's lock once for the whole run, not once per action, and skips the extra save-to-Sheet step
+    between actions.
+  - Cleanup deletes test rows in blocks, not one at a time.
+  - Each PASS/FAIL line now prints as soon as its check runs, so you can watch it go.
+  - The live app's locking is unchanged. While the tests run (a few minutes), a save made on a phone waits or says "busy",
+    so run them when nobody is busy in the app.
+- **New tests (7):**
+  - The first sync inserts events and converts times correctly.
+  - A second sync updates a changed title and removes a vanished event.
+  - Manual events aren't touched.
+  - Saving or deleting a synced event is refused.
+  - With no Planning Center keys, the sync is skipped without an error.
+
+  The tests use fake pages and fake keys, so no real Planning Center call is made.
+
+### Your steps
+a. **Create a Personal Access Token.** Sign in at **api.planningcenteronline.com** (Personal Access Tokens) and create one.
+   It gives you an **Application ID** and a **Secret**. Keep them private: don't paste them into the code, a doc, a chat or
+   an email.
+
+b. **Store the token in Apps Script.** In the Apps Script editor, open **Project Settings** (gear icon) › **Script
+   properties** › Add script property:
+   - `PC_APP_ID` = your Application ID
+   - `PC_SECRET` = your Secret
+
+   Leave `AUTH_SALT` alone, then click Save script properties.
+
+c. **Paste the new code.** Paste the new `gas/Code.gs` into the editor, replacing everything, and save. Do **NOT** run
+   `setupHub` / `initHub`.
+
+d. **Run `runTests`.**
+   - Because the script now uses triggers and outside web requests, Google will ask you to authorize it again the first
+     time. Review the request and allow it.
+   - It should finish in a few minutes and end with `N/N tests passed` (the 127 previous checks plus 7 new ones).
+   - Any FAIL lines are listed again just above the summary.
+
+e. **Redeploy.** Deploy › Manage deployments › Edit (pencil) › Version: **New version** › Deploy.
+
+f. **Turn on the sync.** Choose **`setupPlanningCenterSync`** in the function menu and click Run. **Run it only once.**
+   The execution log should show:
+   - `Planning Center: hourly sync trigger created.`
+   - `Planning Center: it worked. N events from Planning Center between … and …: N added, 0 updated, 0 removed, 0 unchanged.`
+
+   If it says `NOT set up`, step (b) is missing a property. If it says `HTTP 401`, the Application ID or Secret is wrong.
+   You can see the hourly runs under **Executions** (left sidebar).
+
+g. **Phone check (3 steps).**
+   1. Open Calendar: the Upcoming box and the month view show your Planning Center events.
+   2. Planning Center events carry the small **Planning Center** badge, in both Month and Week view.
+   3. Tap a Planning Center event: nothing opens, and there's no chevron. Tap one of your own hub events: the edit sheet
+      opens as before.
+
+### GAS redeploy required?
+Yes: follow steps (c) to (f) above. The front end (app.js, styles.css) goes out with the normal GitHub Pages push.
+
+### Checks
+- **`node --check` was not run.** This session's shell needed approval for `node` (and `cp`), and it wasn't given. I
+  re-read every edit by eye instead. Please run:
+  `cp gas/Code.gs /tmp/Code.js && node --check /tmp/Code.js && node --check app.js`
+- **`runTests()` was not run.** It needs the live Apps Script project (step d).
+- **`?mock=1` wasn't checked in a browser** (none was available). To check at 390px in light and dark:
+  - Open `index.html?mock=1&screen=calendar`. "Sunday worship" (in 2 days), "Choir rehearsal" (in 4) and "Christmas Eve
+    services" (in 12) carry the badge and have no chevron.
+  - Add `&view=week` to see the badge in Week view.
+  - `&theme=dark` shows the dark theme.
+
+### Changed files
+`gas/Code.gs`, `app.js`, `styles.css`, `docs/api.md`, `docs/part4-handoff.md`. No change was needed in `index.html`, and
+the CSP is unchanged.

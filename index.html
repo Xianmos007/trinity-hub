@@ -119,10 +119,11 @@
         <div class="card brand week" id="weekCard">
           <p class="eyebrow">This week</p>
           <p class="week-line" id="weekLine"></p>
-          <div id="weekProject">
+          <div class="week-tasks" id="weekTasks" hidden></div>
+          <a class="week-proj" id="weekProject" href="#projects">
             <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" id="weekBarWrap"><i id="weekBar"></i></div>
             <p class="week-sub" id="weekSub"></p>
-          </div>
+          </a>
           <p class="week-sub" id="weekEmpty" hidden>No active projects yet. Your top project shows here once there is one.</p>
         </div>
 
@@ -135,24 +136,68 @@
       </div>
     </section>
 
-    <!-- Projects (placeholder until Step 3) -->
+    <!-- Projects list (Step 3; docs/design-reference/04-projects-list.html) -->
     <section id="viewProjects" class="stack" hidden>
-      <div class="titlebar"><h2>Projects</h2></div>
-      <div class="empty">
-        <span class="tile"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-projects"/></svg></span>
-        <p class="empty-title">Projects arrive in Step 3</p>
-        <p class="small">Projects, tasks and assignments are the next part of the build. They will show up here.</p>
+      <div class="titlebar">
+        <h2>Projects</h2>
+        <button class="icon-btn primary" type="button" id="addProjectBtn" aria-label="New project" hidden><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg></button>
+      </div>
+      <div class="seg" id="projSeg" role="group" aria-label="Show projects" hidden>
+        <button type="button" data-v="mine" aria-pressed="true">Mine</button>
+        <button type="button" data-v="all" aria-pressed="false">All</button>
+        <button type="button" data-v="done" aria-pressed="false">Done</button>
+      </div>
+      <div class="stack-sm" id="projSkel" aria-busy="true" aria-label="Loading projects">
+        <div class="proj skel-card"><span class="skel w60"></span><span class="skel w40"></span><span class="skel h8"></span></div>
+        <div class="proj skel-card"><span class="skel w80"></span><span class="skel w40"></span><span class="skel h8"></span></div>
+        <div class="proj skel-card"><span class="skel w60"></span><span class="skel w40"></span><span class="skel h8"></span></div>
+      </div>
+      <div class="stack-sm" id="projList" hidden></div>
+    </section>
+
+    <!-- Project detail (Step 3; docs/design-reference/05-project-detail.html). Route: #project/{id} -->
+    <section id="viewProject" class="stack" hidden>
+      <div class="titlebar">
+        <a class="icon-btn" href="#projects" aria-label="Back to Projects"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
+        <h2 class="ellip" id="projTitle">Project</h2>
+      </div>
+      <div class="stack" id="projDetailSkel" aria-busy="true" aria-label="Loading project">
+        <div class="card brand skel-card on-brand"><span class="skel w40"></span><span class="skel h32 w80"></span><span class="skel w60"></span><span class="skel h8"></span></div>
+        <div class="task skel-card"><span class="skel w60"></span></div>
+        <div class="task skel-card"><span class="skel w80"></span></div>
+      </div>
+      <div id="projDetailMsg" hidden></div>
+      <div class="stack" id="projDetail" hidden>
+        <div class="card brand proj-head" id="projHead">
+          <div class="row between ph-top">
+            <p class="eyebrow" id="phEyebrow"></p>
+            <button class="btn on-brand sm" type="button" id="phEdit" hidden><span class="btn-label">Edit</span></button>
+          </div>
+          <h2 id="phTitle"></h2>
+          <p class="ph-sub" id="phSub"></p>
+          <p class="ph-notes" id="phNotes" hidden></p>
+          <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" id="phBarWrap"><i id="phBar"></i></div>
+          <p class="week-sub" id="phCount"></p>
+        </div>
+        <div class="hintcard warn" id="phArchived" hidden>
+          <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-warn"/></svg>
+          <span>This project is archived, so only its owner and elders can open it. Tap Edit and set it to Active to bring it back.</span>
+        </div>
+        <p class="label">Tasks</p>
+        <div class="stack-sm tasks" id="taskList"></div>
+        <button class="btn sage block" type="button" id="addTaskBtn" hidden><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span class="btn-label">Add task</span></button>
       </div>
     </section>
 
-    <!-- Updates (placeholder until Step 3) -->
+    <!-- Updates (Step 3): project/task changes in the projects you can see -->
     <section id="viewUpdates" class="stack" hidden>
       <div class="titlebar"><h2>Updates</h2></div>
-      <div class="empty">
-        <span class="tile"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-updates"/></svg></span>
-        <p class="empty-title">Updates arrive in Step 3</p>
-        <p class="small">Recent project and task changes will be listed here once Projects are built.</p>
+      <div class="card list-card skel-card" id="updSkel" aria-busy="true" aria-label="Loading updates">
+        <div class="row skel-row"><span class="skel round40"></span><span class="grow skel-lines"><span class="skel w80"></span><span class="skel w40"></span></span></div>
+        <div class="row skel-row"><span class="skel round40"></span><span class="grow skel-lines"><span class="skel w60"></span><span class="skel w40"></span></span></div>
+        <div class="row skel-row"><span class="skel round40"></span><span class="grow skel-lines"><span class="skel w80"></span><span class="skel w40"></span></span></div>
       </div>
+      <div class="stack" id="updList" hidden></div>
     </section>
 
     <!-- Me -->
@@ -407,6 +452,86 @@
   </div>
 </section>
 
+<section class="sheet" id="projectSheet" role="dialog" aria-modal="true" aria-labelledby="projectSheetTitle" hidden>
+  <div class="grab" aria-hidden="true"></div>
+  <div class="row between sheet-head">
+    <h2 id="projectSheetTitle">New project</h2>
+    <button class="btn ghost sm" type="button" data-close>Close</button>
+  </div>
+  <form id="projectForm" novalidate>
+    <label class="field"><span>Project name</span>
+      <input class="input" id="pjTitle" name="title" type="text" maxlength="200" autocomplete="off" required>
+    </label>
+    <label class="field"><span>Due date</span>
+      <input class="input" id="pjDue" name="dueDate" type="date">
+    </label>
+    <label class="field"><span>Owner</span>
+      <select class="input" id="pjOwner" name="ownerId"></select>
+      <small class="hint">The owner and elders can edit the project and its tasks.</small>
+    </label>
+    <label class="field" id="pjStatusField" hidden><span>Status</span>
+      <select class="input" id="pjStatus" name="status">
+        <option value="active">Active</option>
+        <option value="done">Done</option>
+        <option value="archived">Archived (hidden from lists)</option>
+      </select>
+    </label>
+    <label class="field"><span>Notes</span>
+      <textarea class="input" id="pjNotes" name="notes" rows="3" maxlength="2000"></textarea>
+    </label>
+    <p class="err" id="pjErr" role="alert"></p>
+    <button class="btn primary block" type="submit" id="pjSave"><span class="btn-label">Create project</span></button>
+  </form>
+</section>
+
+<section class="sheet" id="taskSheet" role="dialog" aria-modal="true" aria-labelledby="taskSheetTitle" hidden>
+  <div class="grab" aria-hidden="true"></div>
+  <div class="row between sheet-head">
+    <h2 id="taskSheetTitle">New task</h2>
+    <button class="btn ghost sm" type="button" data-close>Close</button>
+  </div>
+  <p class="hint sheet-context" id="tkContext"></p>
+  <div class="tk-read" id="tkReadonly" hidden>
+    <p class="tk-read-title" id="tkReadTitle"></p>
+    <p class="sub" id="tkReadMeta"></p>
+    <p class="task-notes" id="tkReadNotes" hidden></p>
+  </div>
+  <form id="taskForm" novalidate>
+    <div id="tkFull">
+      <label class="field"><span>Task</span>
+        <input class="input" id="tkTitle" name="title" type="text" maxlength="200" autocomplete="off" required>
+      </label>
+      <label class="field"><span>Assigned to</span>
+        <select class="input" id="tkAssignee" name="assigneeId"></select>
+        <small class="hint" id="tkAssigneeHint"></small>
+      </label>
+      <label class="field"><span>Due date</span>
+        <input class="input" id="tkDue" name="dueDate" type="date">
+      </label>
+    </div>
+    <label class="field"><span>Status</span>
+      <select class="input" id="tkStatus" name="status">
+        <option value="open">Open</option>
+        <option value="waiting">Waiting</option>
+        <option value="done">Done</option>
+      </select>
+    </label>
+    <label class="field" id="tkNotesField"><span>Notes</span>
+      <textarea class="input" id="tkNotes" name="notes" rows="3" maxlength="2000"></textarea>
+    </label>
+    <p class="err" id="tkErr" role="alert"></p>
+    <button class="btn primary block" type="submit" id="tkSave"><span class="btn-label">Add task</span></button>
+  </form>
+  <div id="tkSubWrap" hidden>
+    <hr class="soft">
+    <button class="btn sage block" type="button" id="tkAddSub"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span class="btn-label">Add subtask</span></button>
+  </div>
+  <div id="tkDeleteWrap" hidden>
+    <hr class="soft">
+    <button class="btn danger block" type="button" id="tkDelete"><span class="btn-label">Delete task</span></button>
+  </div>
+</section>
+
 <section class="sheet confirm" id="confirmSheet" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmText" hidden>
   <div class="grab" aria-hidden="true"></div>
   <h2 id="confirmTitle"></h2>
@@ -440,6 +565,7 @@
   <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/><path d="M12 10v4"/><path d="M12 17v.5"/></symbol>
   <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="3"/><path d="M10.5 18.5h3"/></symbol>
   <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
   <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.5 3.3-5.5 6.5-5.5s5.7 2 6.5 5.5"/><path d="M15.5 4.8a3.5 3.5 0 0 1 0 6.4"/><path d="M17.5 14.8c2 .7 3.4 2.4 4 5.2"/></symbol>
 </svg>
 </body>

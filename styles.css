@@ -314,6 +314,9 @@ button.event:active{opacity:.7}
 .ev-time span{font-size:0.8125rem;color:var(--muted);line-height:1.3}
 .event .name{overflow-wrap:anywhere}
 .ev-notes{display:block;margin-top:4px;font-size:0.875rem;line-height:1.45;color:var(--ink2);white-space:pre-line;overflow-wrap:anywhere}
+/* Planning Center feed: small read-only badge on synced events */
+.ev-src{display:inline-flex;align-items:center;margin-top:6px;padding:2px 8px;border-radius:999px;font-size:0.6875rem;font-weight:600;line-height:1.3;letter-spacing:.01em;background:var(--grey-bg);color:var(--grey);white-space:nowrap}
+.card.brand .ev-src{background:rgba(255,255,255,.14);color:var(--on-brand)}
 
 /* calendar: Upcoming card (dark brand card, like Home's This week) */
 .cal-up .events{padding:0;margin-top:4px}
@@ -347,7 +350,97 @@ button.event:active{opacity:.7}
 .wk-day .event{padding-inline:4px}
 .wk-none{margin:0;padding:4px 4px 12px;font-size:0.875rem;color:var(--muted)}
 
-@media (prefers-contrast:more){:root{--muted:#3a4540;--line:#9aa6a1;--ink2:#1f2a26}.card{box-shadow:0 0 0 1px var(--line)}.area,.empty,.tabbar,.label{box-shadow:0 0 0 1px var(--line)}.area.soon{opacity:.75}.seg{box-shadow:0 0 0 1px var(--line)}}
+/* ================= Step 3: Projects, project detail, Updates, This week tasks ================= */
+/* docs/design-reference/04-projects-list.html and 05-project-detail.html */
+
+.stack-sm{display:flex;flex-direction:column;gap:8px}
+.stack>.label+.stack-sm{margin-top:6px}
+
+/* light progress bar on white cards (the dark-card .bar stays as it is) */
+.bar.light{display:block;background:var(--grey-bg)}
+.bar.light>i{background:var(--accent)}
+
+/* small initials (28px) and the overlapping avatar stack */
+.ini.xs{width:28px;height:28px;font-size:0.75rem}
+.ava-stack{display:flex;align-items:center}
+.ava-stack .ini{box-shadow:0 0 0 2px var(--card)}
+.ava-stack .ini+.ini{margin-left:-8px}
+
+/* project cards */
+.proj{background:var(--card);border-radius:20px;box-shadow:var(--sh-1);padding:14px 16px;text-decoration:none;color:var(--ink);display:flex;flex-direction:column;gap:10px;transition:transform .18s var(--ease)}
+a.proj:active{transform:scale(.98)}
+.proj-top{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.proj-title{display:block;font-size:1rem;font-weight:600;line-height:1.3;overflow-wrap:anywhere}
+.proj-sub{display:block;font-size:0.875rem;line-height:1.4;color:var(--muted)}
+.proj-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:32px}
+.proj-count{font-size:0.8125rem;font-weight:600;color:var(--muted);white-space:nowrap}
+
+/* project detail: dark header card */
+.proj-head h2{margin:6px 0 4px;font-size:1.5rem;line-height:1.2;overflow-wrap:anywhere}
+.ph-top{min-height:28px}
+.ph-sub{margin-bottom:14px;font-size:0.875rem;color:var(--on-brand)}
+.ph-notes{margin:-6px 0 14px;font-size:0.875rem;line-height:1.45;color:var(--on-brand);white-space:pre-line;overflow-wrap:anywhere}
+.btn.on-brand{background:rgba(255,255,255,.14);color:#fff;min-height:44px;padding:8px 16px}
+.btn.on-brand:active{background:rgba(255,255,255,.22)}
+
+/* task cards */
+.task{background:var(--card);border-radius:20px;box-shadow:var(--sh-1);padding:8px 12px 8px 6px}
+.task.open{box-shadow:var(--sh-2);padding-bottom:14px}
+.task-row{display:flex;align-items:center;gap:6px;min-height:48px}
+.task-main,.sub-main{flex:1;min-width:0;border:0;background:none;padding:6px 0;text-align:left;color:var(--ink);display:flex;flex-direction:column;justify-content:center;min-height:44px;border-radius:12px}
+.task-title{display:block;font-size:1rem;font-weight:600;line-height:1.3;overflow-wrap:anywhere}
+.task-sub{display:block;font-size:0.8125rem;line-height:1.4;color:var(--muted)}
+.task-sub.late{color:var(--amber-label);font-weight:600}
+.task.done .task-title,.sub-row.done .sub-title{color:var(--muted);text-decoration:line-through}
+.task-row>.ini,.task-row>.pill{margin-right:4px}
+
+/* round check: 44px hit area, 28px (subtasks 22px) visual */
+.tcheck{width:44px;height:44px;flex:none;border:0;background:none;padding:0;display:grid;place-items:center;border-radius:50%}
+.tdot{width:28px;height:28px;border-radius:50%;border:2px solid #9aa6a1;display:grid;place-items:center;transition:background-color .2s var(--ease),border-color .2s var(--ease),transform .18s var(--ease)}
+.tdot .ico{width:16px;height:16px;stroke:#fff;stroke-width:2.4;opacity:0;transition:opacity .15s var(--ease)}
+.tcheck.on .tdot{background:var(--accent);border-color:var(--accent)}
+.tcheck.on .tdot .ico{opacity:1}
+.tcheck:not([disabled]):active .tdot{transform:scale(.88)}
+.tcheck.pending .tdot{opacity:.65}
+.tcheck[disabled]{cursor:default}
+.tcheck.sm .tdot{width:22px;height:22px}
+.tcheck.sm .tdot .ico{width:14px;height:14px}
+:root[data-theme=dark] .tcheck.on .tdot .ico{stroke:#0d2a22}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .tcheck.on .tdot .ico{stroke:#0d2a22}}
+
+/* expanded task: subtasks, notes, assignee chip, actions */
+.task-body{margin-left:44px;padding-right:4px}
+.subs{border-top:1px solid var(--line);margin-top:4px;padding-top:2px}
+.sub-row{display:flex;align-items:center;gap:2px;margin-left:-11px}
+.sub-title{display:block;font-size:0.9375rem;line-height:1.35;overflow-wrap:anywhere}
+.task-notes{margin-top:8px;font-size:0.9375rem;line-height:1.5;color:var(--ink2);white-space:pre-line;overflow-wrap:anywhere}
+.task-chips{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px}
+.chip.none{padding:4px 14px;color:var(--muted)}
+.task-body .req-actions{margin-top:10px}
+
+/* This week card: the caller's due/overdue tasks */
+.week-tasks{margin:-4px 0 12px;border-top:1px solid rgba(255,255,255,.16)}
+.week-task{display:flex;align-items:center;gap:12px;min-height:52px;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.16);color:#fff;text-decoration:none}
+.week-task .name{font-size:0.9375rem;overflow-wrap:anywhere}
+.week-task .sub{font-size:0.8125rem;color:var(--on-brand)}
+.week-due{flex:none;font-size:0.8125rem;font-weight:700;color:var(--mint)}
+.week-due.late{color:#f6d58e}
+.week-more{display:flex;align-items:center;min-height:44px;font-size:0.8125rem;font-weight:600;color:var(--mint);text-decoration:none}
+
+/* Updates feed */
+.upd{display:flex;align-items:center;gap:12px;min-height:64px;padding:10px 0;border-bottom:1px solid var(--line);color:var(--ink);text-decoration:none}
+.upd:last-child{border-bottom:0}
+.upd:active{opacity:.7}
+.upd-text{display:block;font-size:0.9375rem;line-height:1.4;overflow-wrap:anywhere}
+.upd-text b{font-weight:600}
+
+/* task sheet: context line and read-only summary for non-editors */
+.sheet-context{margin:-8px 0 16px;overflow-wrap:anywhere}
+.tk-read{background:var(--bg);border-radius:var(--r-md);padding:14px 16px;margin-bottom:16px}
+.tk-read-title{font-weight:600;font-size:1.0625rem;line-height:1.35;overflow-wrap:anywhere}
+.tk-read .task-notes{margin-top:8px}
+
+@media (prefers-contrast:more){:root{--muted:#3a4540;--line:#9aa6a1;--ink2:#1f2a26}.card{box-shadow:0 0 0 1px var(--line)}.area,.empty,.tabbar,.label,.proj,.task{box-shadow:0 0 0 1px var(--line)}.tdot{border-color:var(--ink2)}.area.soon{opacity:.75}.seg{box-shadow:0 0 0 1px var(--line)}}
 @media (prefers-contrast:more) and (prefers-color-scheme:dark){:root{--muted:#d0dad5;--line:#5d6b65;--ink2:#e6eeea}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
 @media (prefers-reduced-transparency:reduce){.scrim{background:rgba(10,20,17,.7)}}

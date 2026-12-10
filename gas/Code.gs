@@ -12,6 +12,11 @@
  * Part 4 (pulled forward, docs/part4-mini-spec.md): listDesignRequests, saveDesignRequest, updateDesignStatus,
  *   deleteDesignRequest, listEvents, saveEvent, deleteEvent. Projects/Updates areas are invitation-only (hasProjectAccess_).
  *   The DesignRequests and Events tabs are created on first use if missing — no need to re-run initHub on an existing Sheet.
+ * Step 3 actions: listDirectory, listProjects, getProject, saveProject, saveTask, updateTaskStatus, deleteTask, getUpdates
+ *   (+ assignment emails, spec Part 7). Uses the existing Projects/Tasks/Log tabs — no setupHub re-run.
+ * Planning Center feed (Dec 10, 2026): syncPlanningCenter (hourly trigger; run setupPlanningCenterSync once) copies the
+ *   church's Planning Center calendar into Events (source "planningcenter"). Missing trailing columns (Events.source,
+ *   Events.externalId) are appended to an existing tab on first use — again, no initHub re-run.
  */
 
 /* ------------------------------------------------------------------ */
@@ -57,8 +62,10 @@ var TABS = {
   DesignRequests: ['id', 'title', 'details', 'neededBy', 'requesterId', 'assigneeId', 'status', 'fileLinks',
                    'createdAt', 'updatedAt', 'deletedAt'],
   Events:   ['id', 'title', 'date', 'startTime', 'endTime', 'location', 'notes', 'createdBy',
-             'createdAt', 'updatedAt', 'deletedAt']
+             'createdAt', 'updatedAt', 'deletedAt', 'source', 'externalId']
 };
+// Events.source: "" = added in the hub (manual), "planningcenter" = copied by syncPlanningCenter (read-only in the hub).
+// Events.externalId: the Planning Center event instance id for synced rows, "" for manual rows.
 
 /** Tabs added after Step 2: created with headers on first use (ensureTab_), so a live 7-tab Sheet needs no initHub re-run. */
 var LAZY_TABS = { DesignRequests: true, Events: true };
@@ -96,6 +103,16 @@ var LINKS_MAX_LINES = 20;
 var LINK_MAX = 500;
 var LOCATION_MAX = 200;
 
+/* Planning Center feed (Dec 10, 2026). The token lives ONLY in Script Properties (PC_APP_ID, PC_SECRET), never in code. */
+var PC_CALENDAR_ID = '121340';  // Trinity's one Planning Center calendar, "Trinity Community Church" (an id, not a secret)
+var PC_API_BASE = 'https://api.planningcenteronline.com/calendar/v2';
+var PC_SOURCE = 'planningcenter';   // Events.source for synced rows
+var PC_SYNC_PAST_DAYS = 7;          // sync window: today − 7 days …
+var PC_SYNC_AHEAD_DAYS = 180;       // … through today + 180 days (Settings.timezone)
+var PC_PER_PAGE = 100;
+var PC_MAX_PAGES = 50;              // safety stop for links.next (5,000 instances)
+var PC_READONLY_MESSAGE = 'Planning Center events are edited in Planning Center.';
+
 /**
  * Areas and which roles see each tile (spec Part 4) — the one server config object.
  * invite: true = Projects/Updates, shown only when hasProjectAccess_(person) (elder, or invited to a project).
@@ -132,13 +149,29 @@ var ACTIONS = {
   deleteDesignRequest: function (p) { return deleteDesignRequest_(p); },  // requester or elder
   listEvents:          function (p) { return listEvents_(p); },           // elder, calendar
   saveEvent:           function (p) { return saveEvent_(p); },            // elder, calendar
-  deleteEvent:         function (p) { return deleteEvent_(p); }           // elder, calendar
+  deleteEvent:         function (p) { return deleteEvent_(p); },          // elder, calendar
+  // Step 3: Projects, tasks, Updates (every call: authenticate → explicit project permission check)
+  listDirectory:       function (p) { return listDirectory_(p); },        // anyone with Projects access
+  listProjects:        function (p) { return listProjects_(p); },         // anyone with Projects access (scoped)
+  getProject:          function (p) { return getProject_(p); },           // visible projects only
+  saveProject:         function (p) { return saveProject_(p); },          // create: elders; edit: owner or elder
+  saveTask:            function (p) { return saveTask_(p); },             // owner/elder; assignees: own subtasks only
+  updateTaskStatus:    function (p) { return updateTaskStatus_(p); },     // assignee, owner or elder; status only
+  deleteTask:          function (p) { return deleteTask_(p); },           // owner or elder (soft delete, cascades)
+  getUpdates:          function (p) { return getUpdates_(p); }            // project/task Log rows of visible projects
 };
 
 /* Test hooks. TEST_MODE routes email into sentEmails[] instead of MailApp. */
 var TEST_MODE = false;
 var sentEmails = [];
 var TEST_CLOCK_OFFSET_MS = 0;
+/* Planning Center test seam: in TEST_MODE fetchJson_ serves these pages and pcCredentials_ returns TEST_PC_CREDS
+   (fake placeholders set by runTests, or null for "not configured"). No network call ever happens in TEST_MODE. */
+var TEST_PC_PAGES = [];
+var TEST_PC_CREDS = null;
+var TEST_PC_FETCHES = [];
+/* Step 3 test seam: in TEST_MODE mailQuota_() returns this instead of MailApp.getRemainingDailyQuota(). */
+var TEST_MAIL_QUOTA = 1500;
 
 /* ------------------------------------------------------------------ */
 /* Setup                                                                */
@@ -225,33 +258,54 @@ function setupTab_(ss, tabName) {
   }
   // Plain text (@) for every data column so IDs, dates and booleans never get coerced.
   sheet.getRange(1, 1, sheet.getMaxRows(), headers.length).setNumberFormat('@');
-  var existing = sheet.getRange(1, 1, 1, headers.length).getValues()[0];
-  var empty = existing.every(function (v) { return v === '' || v === null; });
-  if (empty) {
-    sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
-  } else if (existing.join('|') !== headers.join('|')) {
-    throw new Error('Tab "' + tabName + '" has unexpected headers: ' + existing.join(', '));
+  var width = Math.max(headers.length, sheet.getLastColumn());
+  var existing = sheet.getRange(1, 1, 1, width).getValues()[0].map(function (v) { return v === null ? '' : String(v); });
+  var have = 0;                                     // leading non-blank header cells
+  while (have < existing.length && existing[have] !== '') have++;
+  var n = Math.min(have, headers.length);
+  var ok = existing.slice(0, n).join('|') === headers.slice(0, n).join('|') &&
+    (have >= headers.length || existing.slice(have).every(function (v) { return v === ''; }));
+  if (!ok) throw new Error('Tab "' + tabName + '" has unexpected headers: ' + existing.slice(0, have).join(', '));
+  if (have < headers.length) {
+    // Empty tab → every header. Older tab (e.g. Events before source/externalId) → only the missing trailing headers;
+    // existing rows read "" in the new columns (Events: "" source = manual).
+    sheet.getRange(1, have + 1, 1, headers.length - have).setValues([headers.slice(have)]).setFontWeight('bold');
+    if (have > 0) console.log('setupTab_: added columns to ' + tabName + ': ' + headers.slice(have).join(', '));
   }
   sheet.setFrozenRows(1);
   return sheet;
 }
 
+/** Lock-free check: row 1 starts with exactly TABS[name] (anything to the right is ignored, as before). */
+function tabHeadersOk_(sheet, name) {
+  var headers = TABS[name];
+  if (sheet.getLastColumn() < headers.length) return false;
+  return sheet.getRange(1, 1, 1, headers.length).getValues()[0].join('|') === headers.join('|');
+}
+
 /**
- * Makes sure a lazily-added tab (DesignRequests, Events) exists, creating it with its headers on first use.
- * Lock-free when the tab is already there. Call OUTSIDE any held lock. Returns false only if the lock was busy.
+ * Makes sure a lazily-added tab (DesignRequests, Events) exists with all of its headers: creates it on first use, and
+ * appends missing trailing headers to an older copy (Events gained source + externalId for the Planning Center feed),
+ * so the live Sheet never needs initHub re-run. Lock-free when the tab is already complete (checked once per execution).
+ * Call OUTSIDE any held lock. Returns false only if the lock was busy.
  */
+var ensuredTabs_ = {};
 function ensureTab_(name) {
+  if (ensuredTabs_[name]) return true;
   var ss = SpreadsheetApp.getActiveSpreadsheet();
-  if (ss.getSheetByName(name)) return true;
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(LOCK_WAIT_MS)) return false;
+  var existing = ss.getSheetByName(name);
+  if (existing && tabHeadersOk_(existing, name)) { ensuredTabs_[name] = true; return true; }
+  var lock = scriptLock_(LOCK_WAIT_MS);
+  if (!lock) return false;
   try {
-    if (!ss.getSheetByName(name)) {
+    var sheet = ss.getSheetByName(name);
+    if (!sheet || !tabHeadersOk_(sheet, name)) {
       setupTab_(ss, name);
-      console.log('ensureTab_: created tab ' + name);
+      if (!sheet) console.log('ensureTab_: created tab ' + name);
     }
+    ensuredTabs_[name] = true;
   } finally {
-    try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+    try { flush_(); } finally { lock.releaseLock(); }
   }
   return true;
 }
@@ -492,6 +546,7 @@ function getHome_(p) {
 
   var dueThisWeek = 0;
   var waiting = 0;
+  var dueTasks = [];                                       // Step 3: the caller's due/overdue tasks for the card
   tasks.forEach(function (t) {
     if (t.assigneeId !== meId || !activeById[t.projectId]) return;
     var st = status_(t.status);
@@ -504,7 +559,17 @@ function getHome_(p) {
     if (st === 'waiting') waiting++;
     if (parent && status_(parent.status) === 'done') return; // subtasks of a done parent are not "due"
     var due = ymd_(t.dueDate);
-    if (due && due <= limit) dueThisWeek++;               // includes overdue
+    if (due && due <= limit) {                             // includes overdue
+      dueThisWeek++;
+      dueTasks.push({
+        id: t.id, projectId: t.projectId, projectTitle: activeById[t.projectId].title, title: t.title,
+        parentTitle: parent ? parent.title : '', dueDate: due, status: st, overdue: due < today
+      });
+    }
+  });
+  dueTasks.sort(function (a, b) {
+    if (a.dueDate !== b.dueDate) return a.dueDate < b.dueDate ? -1 : 1;
+    return String(a.title).toLowerCase() < String(b.title).toLowerCase() ? -1 : 1;
   });
 
   // Visible active projects: elders see all; everyone else owned or with a task/subtask of theirs.
@@ -547,7 +612,7 @@ function getHome_(p) {
     ok: true,
     me: publicMe_(auth.person),
     areas: areasFor_(auth.person, { projects: projects, tasks: tasks }),
-    thisWeek: { dueThisWeek: dueThisWeek, waiting: waiting },
+    thisWeek: { dueThisWeek: dueThisWeek, waiting: waiting, today: today, tasks: dueTasks.slice(0, HOME_TASKS_MAX) },
     topProject: topProject,
     device: publicDevice_(auth.device)
   };
@@ -908,8 +973,8 @@ function roleAreas_() {
     .concat([{ role: null, areas: forRoles([]) }]);
 }
 
-/** Appends a Log row. Never pass emails, codes or tokens in detail. */
-function log_(actorId, action, targetType, targetId, affectedPersonId, detail) {
+/** Appends a Log row. Never pass emails, codes or tokens in detail. projectId: project/task rows only (Step 3). */
+function log_(actorId, action, targetType, targetId, affectedPersonId, detail, projectId) {
   appendRow_('Log', {
     id: Utilities.getUuid(),
     at: isoNow_(),
@@ -917,7 +982,7 @@ function log_(actorId, action, targetType, targetId, affectedPersonId, detail) {
     action: action,
     targetType: targetType,
     targetId: targetId,
-    projectId: '',
+    projectId: projectId || '',
     affectedPersonId: affectedPersonId || '',
     detail: String(detail || '').slice(0, 500)
   });
@@ -1263,8 +1328,13 @@ function deleteDesignRequest_(p) {
 var CALENDAR_FORBIDDEN = 'The calendar is for elders and the calendar team.';
 var CALENDAR_EDIT_FORBIDDEN = 'Only elders and the calendar team can add or change events.';
 
+function isSyncedEvent_(r) {
+  return String(r.source == null ? '' : r.source).trim() === PC_SOURCE;
+}
+
 function publicEvent_(r, peopleById) {
   var by = peopleById[r.createdBy];
+  var synced = isSyncedEvent_(r);
   return {
     id: r.id,
     title: r.title,
@@ -1274,9 +1344,10 @@ function publicEvent_(r, peopleById) {
     location: r.location,
     notes: r.notes,
     createdBy: r.createdBy,
-    createdByName: by ? by.name : 'Unknown',
+    createdByName: by ? by.name : (synced ? '' : 'Unknown'),
     createdAt: r.createdAt,
-    updatedAt: r.updatedAt
+    updatedAt: r.updatedAt,
+    source: synced ? PC_SOURCE : ''           // "planningcenter" = synced, read-only in the hub
   };
 }
 
@@ -1354,7 +1425,7 @@ function saveEvent_(p) {
     var fields = { title: title, date: date, startTime: start, endTime: end, location: location, notes: notes };
     if (isNew) {
       var id = Utilities.getUuid();
-      var obj = { id: id, createdBy: auth.person.id, createdAt: now, updatedAt: now, deletedAt: '' };
+      var obj = { id: id, createdBy: auth.person.id, createdAt: now, updatedAt: now, deletedAt: '', source: '', externalId: '' };
       Object.keys(fields).forEach(function (k) { obj[k] = fields[k]; });
       appendRow_('Events', obj);
       log_(auth.person.id, 'event.add', 'event', id, '', 'title=' + title + '; date=' + date);
@@ -1362,6 +1433,7 @@ function saveEvent_(p) {
     }
     var row = findById_(table.rows, p.id);
     if (!row || row.deletedAt) return fail_('not-found', 'That event was not found. It may have been deleted.');
+    if (isSyncedEvent_(row)) return invalid_(PC_READONLY_MESSAGE);
     fields.updatedAt = now;
     updateRow_(table, row, fields);
     log_(auth.person.id, 'event.update', 'event', row.id, '', 'title=' + title + '; date=' + date);
@@ -1379,11 +1451,895 @@ function deleteEvent_(p) {
     var table = readTable_('Events');
     var row = findById_(table.rows, p.id);
     if (!row || row.deletedAt) return fail_('not-found', 'That event was not found. It may have been deleted.');
+    if (isSyncedEvent_(row)) return invalid_(PC_READONLY_MESSAGE);
     var now = isoNow_();
     updateRow_(table, row, { deletedAt: now, updatedAt: now });
     log_(g.auth.person.id, 'event.delete', 'event', row.id, '', 'title=' + row.title + '; date=' + ymd_(row.date));
     return { ok: true, id: row.id };
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* Step 3: Projects, tasks, Updates, assignment emails                  */
+/* Spec Parts 4–7. Every action: authenticate → explicit project        */
+/* permission check → (writes) inside withLock_ via safeCell_ → Log     */
+/* (with projectId) → assignment email AFTER the lock, in its own try.  */
+/* ------------------------------------------------------------------ */
+
+var PROJECT_STATUSES = ['active', 'done', 'archived'];
+var TASK_STATUSES = ['open', 'waiting', 'done'];
+var PROJECT_CREATE_ROLES = ['elder'];          // spec Part 4: elders create projects
+var PROJECT_EDIT_ROLES = ['elder'];            // plus the project's owner (Elder role merge: elders hold former pastor rights)
+var UPDATES_SCAN_ROWS = 500;                   // getUpdates reads only the last 500 Log rows …
+var UPDATES_MAX = 50;                          // … and returns the newest 50 it may show
+var HOME_TASKS_MAX = 5;                        // due/overdue tasks listed on Home's This week card
+var DEFAULT_APP_URL = 'https://xianmos007.github.io/trinity-hub/';  // email link when Settings.app_url is blank
+var PROJECTS_FORBIDDEN = 'Projects are for elders and people who have been added to a project.';
+var PROJECT_NOT_YOURS = 'You aren’t part of this project.';
+var PROJECT_EDIT_FORBIDDEN = 'Only the project owner and elders can change this project.';
+var TASK_EDIT_FORBIDDEN = 'Only the project owner and elders can edit or delete tasks. You can change the status of your own tasks.';
+var SUBTASK_FORBIDDEN = 'You can add subtasks to a task assigned to you, for yourself or unassigned.';
+
+function projectStatus_(v) {
+  var s = status_(v);
+  return PROJECT_STATUSES.indexOf(s) === -1 ? 'active' : s;
+}
+
+function taskStatus_(v) {
+  var s = status_(v);
+  return TASK_STATUSES.indexOf(s) === -1 ? 'open' : s;
+}
+
+/** One read of everything a Projects action needs. Keeps the tables so writes can use updateRow_ on the same rows. */
+function projectData_() {
+  var projectsT = readTable_('Projects');
+  var tasksT = readTable_('Tasks');
+  var people = readTable_('People').rows;
+  var d = { projectsT: projectsT, tasksT: tasksT, people: people, peopleById: indexById_(people) };
+  d.projects = projectsT.rows.filter(function (r) { return r.id; });
+  refreshTasks_(d);
+  return d;
+}
+
+/** Recomputes d.tasks = non-deleted Tasks rows (after a write changed deletedAt). */
+function refreshTasks_(d) {
+  d.tasks = d.tasksT.rows.filter(function (t) { return t.id && !t.deletedAt; });
+}
+
+function canEditProject_(pr, auth) {
+  return pr.ownerId === auth.person.id || hasAnyRole_(auth.roles, PROJECT_EDIT_ROLES);
+}
+
+/** Spec Part 4: never archived; elders see all, everyone else owns it or has a live task/subtask in it. */
+function canSeeProject_(pr, auth, tasks) {
+  if (projectStatus_(pr.status) === 'archived') return false;
+  var me = auth.person.id;
+  if (hasAnyRole_(auth.roles, PROJECT_SEE_ALL_ROLES) || pr.ownerId === me) return true;
+  for (var i = 0; i < tasks.length; i++) {
+    if (tasks[i].projectId === pr.id && tasks[i].assigneeId === me) return true;
+  }
+  return false;
+}
+
+/** getProject also opens an archived project for its owner and elders (so an archive can be undone). */
+function canOpenProject_(pr, auth, tasks) {
+  return canSeeProject_(pr, auth, tasks) || (projectStatus_(pr.status) === 'archived' && canEditProject_(pr, auth));
+}
+
+/** Live tasks of one project, skipping orphan subtasks (parent missing or deleted), sorted order ASC, createdAt ASC. */
+function projectTasks_(d, projectId) {
+  var mine = d.tasks.filter(function (t) { return t.projectId === projectId; });
+  var live = {};
+  mine.forEach(function (t) { if (!t.parentId) live[t.id] = true; });
+  return mine.filter(function (t) { return !t.parentId || live[t.parentId]; }).sort(sortTasks_);
+}
+
+function sortTasks_(a, b) {
+  return (toInt_(a.order) - toInt_(b.order)) || (parseMs_(a.createdAt) - parseMs_(b.createdAt)) || (a._row - b._row);
+}
+
+/** Spec Part 5: total === 0 ? 0 : done / total over live top-level tasks. */
+function progressOf_(tasks) {
+  var top = tasks.filter(function (t) { return !t.parentId; });
+  var done = top.filter(function (t) { return taskStatus_(t.status) === 'done'; }).length;
+  return { done: done, total: top.length, progress: top.length === 0 ? 0 : done / top.length };
+}
+
+function personRef_(byId, id) {
+  var r = byId[id];
+  return { id: id, name: r ? r.name : 'Unknown', active: !!(r && bool_(r.active)) };
+}
+
+/** Active people {id, name} by name: the assignee/owner picker. Never emails, roles or inactive rows. */
+function directory_(peopleRows) {
+  return peopleRows.filter(function (r) { return r.id && bool_(r.active); })
+    .map(function (r) { return { id: r.id, name: r.name }; })
+    .sort(function (a, b) {
+      var x = String(a.name).toLowerCase();
+      var y = String(b.name).toLowerCase();
+      return x < y ? -1 : x > y ? 1 : 0;
+    });
+}
+
+/** Project card shape (list + detail header). people = distinct {owner} ∪ {task/subtask assignees}, owner first. */
+function projectSummary_(pr, d, auth) {
+  var me = auth.person.id;
+  var tasks = projectTasks_(d, pr.id);
+  var prog = progressOf_(tasks);
+  var ids = [pr.ownerId];
+  tasks.forEach(function (t) { if (t.assigneeId && ids.indexOf(t.assigneeId) === -1) ids.push(t.assigneeId); });
+  var owner = personRef_(d.peopleById, pr.ownerId);
+  return {
+    id: pr.id,
+    title: pr.title,
+    notes: pr.notes,
+    ownerId: pr.ownerId,
+    ownerName: owner.name,
+    ownerActive: owner.active,
+    dueDate: ymd_(pr.dueDate),
+    status: projectStatus_(pr.status),
+    createdAt: pr.createdAt,
+    updatedAt: pr.updatedAt,
+    done: prog.done,
+    total: prog.total,
+    progress: prog.progress,
+    people: ids.filter(Boolean).map(function (id) { return personRef_(d.peopleById, id); }),
+    mine: pr.ownerId === me || tasks.some(function (t) { return t.assigneeId === me; }),
+    canEdit: canEditProject_(pr, auth)
+  };
+}
+
+function publicTask_(t, d, auth, canEdit) {
+  var me = auth.person.id;
+  var a = t.assigneeId ? d.peopleById[t.assigneeId] : null;
+  return {
+    id: t.id,
+    projectId: t.projectId,
+    parentId: t.parentId || '',
+    title: t.title,
+    notes: t.notes,
+    assigneeId: t.assigneeId || '',
+    assigneeName: a ? a.name : (t.assigneeId ? 'Unknown' : ''),
+    assigneeActive: !!(a && bool_(a.active)),
+    dueDate: ymd_(t.dueDate),
+    status: taskStatus_(t.status),
+    order: toInt_(t.order),
+    doneAt: t.doneAt,
+    createdAt: t.createdAt,
+    updatedAt: t.updatedAt,
+    canEdit: canEdit,                                                  // full edit + delete (owner/elder)
+    canStatus: canEdit || (!!t.assigneeId && t.assigneeId === me)      // updateTaskStatus
+  };
+}
+
+/** {project, tasks}: top-level tasks with their subtasks nested, subtask counters and per-task permissions. */
+function projectDetail_(pr, d, auth) {
+  var canEdit = canEditProject_(pr, auth);
+  var me = auth.person.id;
+  var tasks = projectTasks_(d, pr.id);
+  var kids = {};
+  tasks.forEach(function (t) { if (t.parentId) (kids[t.parentId] = kids[t.parentId] || []).push(t); });
+  var top = tasks.filter(function (t) { return !t.parentId; }).map(function (t) {
+    var o = publicTask_(t, d, auth, canEdit);
+    o.subtasks = (kids[t.id] || []).map(function (s) { return publicTask_(s, d, auth, canEdit); });
+    o.totalSubtasks = o.subtasks.length;
+    o.doneSubtasks = o.subtasks.filter(function (s) { return s.status === 'done'; }).length;
+    o.canAddSubtask = canEdit || (!!t.assigneeId && t.assigneeId === me);
+    return o;
+  });
+  return { project: projectSummary_(pr, d, auth), tasks: top };
+}
+
+/** Authenticates and requires the Projects area (elder or invited). Returns {auth, d} or {error}. */
+function requireProjectArea_(p) {
+  var auth = authenticate(p.token);
+  if (!auth) return { error: signedOut_() };
+  var d = projectData_();
+  if (!hasProjectAccess_(auth.person, d)) return { error: fail_('forbidden', PROJECTS_FORBIDDEN) };
+  return { auth: auth, d: d };
+}
+
+/** Row object as it is stored (every cell through safeCell_), so a fresh row can join d without re-reading. */
+function asStored_(name, obj, rowNum) {
+  var out = { _row: rowNum };
+  TABS[name].forEach(function (h) { out[h] = safeCell_(obj[h]); });
+  return out;
+}
+
+/** Log detail: tokens first, title last, so a title containing "; " never breaks parsing (getUpdates). */
+function detail_(tokens, title) {
+  return tokens.filter(Boolean).concat(['title=' + title]).join('; ');
+}
+
+/** listDirectory {token} → {people: [{id, name}]} (active only). Needs Projects access. */
+function listDirectory_(p) {
+  var g = requireProjectArea_(p);
+  if (g.error) return g.error;
+  return { ok: true, people: directory_(g.d.people) };
+}
+
+/**
+ * listProjects {token} → {projects, canCreate, seesAll, today}. Every non-archived project the caller may see (active and
+ * done); the client splits them into Mine / All / Done. Sorted by dueDate (no date last), then most recently updated.
+ */
+function listProjects_(p) {
+  var g = requireProjectArea_(p);
+  if (g.error) return g.error;
+  var list = g.d.projects.filter(function (pr) { return canSeeProject_(pr, g.auth, g.d.tasks); })
+    .map(function (pr) { return projectSummary_(pr, g.d, g.auth); });
+  list.sort(function (a, b) {
+    if (a.dueDate !== b.dueDate) {
+      if (!a.dueDate) return 1;
+      if (!b.dueDate) return -1;
+      return a.dueDate < b.dueDate ? -1 : 1;
+    }
+    return parseMs_(b.updatedAt) - parseMs_(a.updatedAt);
+  });
+  return {
+    ok: true,
+    projects: list,
+    canCreate: hasAnyRole_(g.auth.roles, PROJECT_CREATE_ROLES),
+    seesAll: hasAnyRole_(g.auth.roles, PROJECT_SEE_ALL_ROLES),
+    today: todayIn_(hubTimezone_())
+  };
+}
+
+/** getProject {token, id} → {project, tasks, directory, today}. Not visible → forbidden (spec Part 8 test). */
+function getProject_(p) {
+  var auth = authenticate(p.token);
+  if (!auth) return signedOut_();
+  if (typeof p.id !== 'string' || !p.id) return invalid_('Unknown project.');
+  var d = projectData_();
+  var pr = findById_(d.projects, p.id);
+  if (!pr) return fail_('not-found', 'That project was not found.');
+  if (!canOpenProject_(pr, auth, d.tasks)) return fail_('forbidden', PROJECT_NOT_YOURS);
+  var out = projectDetail_(pr, d, auth);
+  out.ok = true;
+  out.directory = directory_(d.people);
+  out.today = todayIn_(hubTimezone_());
+  return out;
+}
+
+/**
+ * saveProject {token, id?, title, notes?, dueDate?, status?, ownerId?} → {project, tasks}.
+ * Create: elders only; owner = ownerId (an active person) or the caller; status active (or the given one).
+ * Edit: owner or elder; every editable field is replaced. ownerId must be active when it changes.
+ */
+function saveProject_(p) {
+  var auth = authenticate(p.token);
+  if (!auth) return signedOut_();
+  var me = auth.person.id;
+  var isNew = p.id === undefined || p.id === null || p.id === '';
+  if (!isNew && typeof p.id !== 'string') return invalid_('Unknown project.');
+  if (isNew && !hasAnyRole_(auth.roles, PROJECT_CREATE_ROLES)) return fail_('forbidden', 'Only elders can create projects.');
+  var title = cleanLine_(p.title, TITLE_MAX);
+  if (!title) return invalid_('Please give the project a title.', 'title');
+  var notesRaw = optStr_(p.notes);
+  if (notesRaw === null) return invalid_('Notes must be text.', 'notes');
+  var notes = cleanText_(notesRaw, TEXT_MAX);
+  var dueDate = optStr_(p.dueDate);
+  if (dueDate === null || (dueDate.trim() && !validYmd_(dueDate.trim()))) {
+    return invalid_('Due date must be a date (YYYY-MM-DD) or blank.', 'dueDate');
+  }
+  dueDate = dueDate.trim();
+  var status = optStr_(p.status);
+  if (status === null || (status && PROJECT_STATUSES.indexOf(status) === -1)) {
+    return invalid_('Status must be active, done or archived.', 'status');
+  }
+  var ownerIn = optStr_(p.ownerId);
+  if (ownerIn === null) return invalid_('Unknown owner.', 'ownerId');
+
+  return withLock_(function () {
+    var d = projectData_();
+    var now = isoNow_();
+    if (isNew) {
+      var ownerId = ownerIn || me;
+      if (!assigneeOk_(d.peopleById, ownerId)) return invalid_('Pick an owner who is active on the hub.', 'ownerId');
+      var id = Utilities.getUuid();
+      var st = status || 'active';
+      var obj = { id: id, title: title, notes: notes, ownerId: ownerId, dueDate: dueDate, status: st,
+        createdAt: now, updatedAt: now };
+      var rowNum = appendRow_('Projects', obj);
+      log_(me, 'project.add', 'project', id, ownerId, detail_(['status=' + st, ownerId !== me ? 'owner' : ''], title), id);
+      var stored = asStored_('Projects', obj, rowNum);
+      d.projects.push(stored);
+      var out = projectDetail_(stored, d, auth);
+      out.ok = true;
+      return out;
+    }
+    var row = findById_(d.projects, p.id);
+    if (!row) return fail_('not-found', 'That project was not found.');
+    if (!canOpenProject_(row, auth, d.tasks)) return fail_('forbidden', PROJECT_NOT_YOURS);
+    if (!canEditProject_(row, auth)) return fail_('forbidden', PROJECT_EDIT_FORBIDDEN);
+    var newOwner = ownerIn || row.ownerId;
+    if (newOwner !== row.ownerId && !assigneeOk_(d.peopleById, newOwner)) {
+      return invalid_('Pick an owner who is active on the hub.', 'ownerId');
+    }
+    var newStatus = status || projectStatus_(row.status);
+    var tokens = [];
+    if (newStatus !== projectStatus_(row.status)) tokens.push('status=' + newStatus);
+    if (newOwner !== row.ownerId) tokens.push('owner');
+    if (dueDate !== ymd_(row.dueDate)) tokens.push('due');
+    updateRow_(d.projectsT, row, { title: title, notes: notes, dueDate: dueDate, status: newStatus, ownerId: newOwner,
+      updatedAt: now });
+    log_(me, 'project.update', 'project', row.id, newOwner, detail_(tokens, title), row.id);
+    var res = projectDetail_(row, d, auth);
+    res.ok = true;
+    return res;
+  });
+}
+
+/**
+ * saveTask {token, id?, projectId (create), parentId?, title, notes?, assigneeId?, dueDate?, status?} → {project, tasks, task, email}.
+ * Owner/elders: create and edit anything, assign any active person. Non-editor assignees: create only a subtask under
+ * their own top-level task, assigned to themselves or unassigned (spec Part 4). Subtasks are 1 level deep (spec Part 5).
+ * Assignment email (spec Part 7) is sent after the lock; notifiedAssigneeId is always set on assign and cleared on unassign.
+ */
+function saveTask_(p) {
+  var auth = authenticate(p.token);
+  if (!auth) return signedOut_();
+  var me = auth.person.id;
+  var isNew = p.id === undefined || p.id === null || p.id === '';
+  if (!isNew && typeof p.id !== 'string') return invalid_('Unknown task.');
+  if (isNew && (typeof p.projectId !== 'string' || !p.projectId)) return invalid_('Unknown project.', 'projectId');
+  var title = cleanLine_(p.title, TITLE_MAX);
+  if (!title) return invalid_('Please give the task a title.', 'title');
+  var notesRaw = optStr_(p.notes);
+  if (notesRaw === null) return invalid_('Notes must be text.', 'notes');
+  var notes = cleanText_(notesRaw, TEXT_MAX);
+  var dueDate = optStr_(p.dueDate);
+  if (dueDate === null || (dueDate.trim() && !validYmd_(dueDate.trim()))) {
+    return invalid_('Due date must be a date (YYYY-MM-DD) or blank.', 'dueDate');
+  }
+  dueDate = dueDate.trim();
+  var status = optStr_(p.status);
+  if (status === null || (status && TASK_STATUSES.indexOf(status) === -1)) {
+    return invalid_('Status must be open, waiting or done.', 'status');
+  }
+  var assigneeId = optStr_(p.assigneeId);
+  if (assigneeId === null) return invalid_('Unknown assignee.', 'assigneeId');
+  var parentIn = p.parentId === undefined ? undefined : optStr_(p.parentId);
+  if (parentIn === null) return invalid_('Unknown parent task.', 'parentId');
+
+  var mail = null;
+  var result = withLock_(function () {
+    var d = projectData_();
+    var row = null;
+    if (!isNew) {
+      row = findById_(d.tasks, p.id);
+      if (!row) return fail_('not-found', 'That task was not found. It may have been deleted.');
+    }
+    var pr = findById_(d.projects, isNew ? p.projectId : row.projectId);
+    if (!pr) return fail_('not-found', 'That project was not found.');
+    if (!canOpenProject_(pr, auth, d.tasks)) return fail_('forbidden', PROJECT_NOT_YOURS);
+    if (projectStatus_(pr.status) === 'archived') return invalid_('This project is archived. Make it active to change its tasks.');
+    var canEdit = canEditProject_(pr, auth);
+    var parentId = isNew ? (parentIn || '') : (parentIn === undefined ? (row.parentId || '') : parentIn);
+    var parent = parentId ? findById_(d.tasks, parentId) : null;
+
+    // Explicit permission check for people who aren't the owner or an elder.
+    if (!canEdit) {
+      if (!isNew) return fail_('forbidden', TASK_EDIT_FORBIDDEN);
+      if (!parent || parent.parentId || parent.projectId !== pr.id || parent.assigneeId !== me ||
+          (assigneeId !== '' && assigneeId !== me)) {
+        return fail_('forbidden', SUBTASK_FORBIDDEN);
+      }
+    }
+    // Assignee: '' or an active person (an unchanged inactive assignee may stay on an edit).
+    if (assigneeId && (isNew || assigneeId !== row.assigneeId) && !assigneeOk_(d.peopleById, assigneeId)) {
+      return invalid_('Pick someone who is active on the hub.', 'assigneeId');
+    }
+    // 1-level-deep subtasks (spec Part 5).
+    if (parentId) {
+      if (!parent) return invalid_('That parent task was not found.', 'parentId');
+      if (parent.parentId) return invalid_('Subtasks can’t have their own subtasks.', 'parentId');
+      if (parent.projectId !== pr.id) return invalid_('The parent task is in a different project.', 'parentId');
+      if (!isNew && parentId === row.id) return invalid_('A task can’t be its own subtask.', 'parentId');
+      if (!isNew && parentId !== (row.parentId || '') &&
+          d.tasks.some(function (t) { return t.parentId === row.id; })) {
+        return invalid_('This task has subtasks, so it can’t become a subtask.', 'parentId');
+      }
+    }
+
+    var now = isoNow_();
+    var oldStatus = isNew ? '' : taskStatus_(row.status);
+    var newStatus = status || (isNew ? 'open' : oldStatus);
+    var doneAt = newStatus === 'done' ? (oldStatus === 'done' ? row.doneAt : now) : '';
+    var oldAssignee = isNew ? '' : (row.assigneeId || '');
+    var prevNotified = isNew ? '' : (row.notifiedAssigneeId || '');
+    var tokens = [parentId ? 'subtask' : ''];
+    if (isNew || newStatus !== oldStatus) tokens.push('status=' + newStatus);
+    if (assigneeId !== oldAssignee) tokens.push(assigneeId ? 'assigned' : 'unassigned');
+
+    var fields = { parentId: parentId, title: title, notes: notes, assigneeId: assigneeId,
+      notifiedAssigneeId: assigneeId,            // always set on assign (even self/opt-out); '' when unassigned
+      dueDate: dueDate, status: newStatus, doneAt: doneAt, updatedAt: now };
+    var saved;
+    if (isNew || parentId !== (row.parentId || '')) fields.order = nextOrder_(d, pr.id, parentId);
+    if (isNew) {
+      var obj = { id: Utilities.getUuid(), projectId: pr.id, deletedAt: '', createdAt: now };
+      Object.keys(fields).forEach(function (k) { obj[k] = fields[k]; });
+      var rowNum = appendRow_('Tasks', obj);
+      saved = asStored_('Tasks', obj, rowNum);
+      d.tasksT.rows.push(saved);
+    } else {
+      updateRow_(d.tasksT, row, fields);
+      saved = row;
+    }
+    refreshTasks_(d);
+    updateRow_(d.projectsT, pr, { updatedAt: now });
+    log_(me, isNew ? 'task.add' : 'task.update', 'task', saved.id, assigneeId, detail_(tokens, title), pr.id);
+
+    // Spec Part 7 send rules (the quota check happens right before sending, outside the lock).
+    if (assigneeId && assigneeId !== me && assigneeId !== prevNotified) {
+      var who = d.peopleById[assigneeId];
+      mail = {
+        to: who ? normEmail_(who.email) : '',
+        ok: !!(who && bool_(who.active) && bool_(who.assignmentEmails)),
+        firstName: who ? String(who.name).split(' ')[0] : '',
+        taskTitle: title, parentTitle: parent ? parent.title : '', projectTitle: pr.title, projectId: pr.id,
+        dueDate: dueDate, actorName: auth.person.name
+      };
+    }
+    var out = projectDetail_(pr, d, auth);
+    out.ok = true;
+    out.task = publicTask_(saved, d, auth, canEdit);
+    out.email = 'none';
+    return out;
+  });
+
+  if (result.ok && mail) result.email = mail.ok ? sendAssignmentEmail_(mail) : 'off';
+  return result;
+}
+
+/** Next order value in (projectId, parentId): max + 1 over every row in that group (deleted rows included). */
+function nextOrder_(d, projectId, parentId) {
+  var max = 0;
+  d.tasksT.rows.forEach(function (t) {
+    if (t.projectId === projectId && (t.parentId || '') === parentId) max = Math.max(max, toInt_(t.order));
+  });
+  return max + 1;
+}
+
+/**
+ * updateTaskStatus {token, id, status} → {project, tasks, task}. Field-whitelisted: only status (and doneAt) change.
+ * Allowed for the task's assignee, the project owner and elders.
+ */
+function updateTaskStatus_(p) {
+  var auth = authenticate(p.token);
+  if (!auth) return signedOut_();
+  if (typeof p.id !== 'string' || !p.id) return invalid_('Unknown task.');
+  if (typeof p.status !== 'string' || TASK_STATUSES.indexOf(p.status) === -1) {
+    return invalid_('Status must be open, waiting or done.', 'status');
+  }
+  var me = auth.person.id;
+  return withLock_(function () {
+    var d = projectData_();
+    var row = findById_(d.tasks, p.id);
+    if (row && row.parentId && !findById_(d.tasks, row.parentId)) row = null;   // orphan subtask = deleted
+    if (!row) return fail_('not-found', 'That task was not found. It may have been deleted.');
+    var pr = findById_(d.projects, row.projectId);
+    if (!pr) return fail_('not-found', 'That project was not found.');
+    if (!canOpenProject_(pr, auth, d.tasks)) return fail_('forbidden', PROJECT_NOT_YOURS);
+    var canEdit = canEditProject_(pr, auth);
+    if (!canEdit && !(row.assigneeId && row.assigneeId === me)) {
+      return fail_('forbidden', 'Only the person it is assigned to, the project owner and elders can change its status.');
+    }
+    if (projectStatus_(pr.status) === 'archived') return invalid_('This project is archived. Make it active to change its tasks.');
+    var now = isoNow_();
+    var oldStatus = taskStatus_(row.status);
+    if (p.status !== oldStatus) {
+      updateRow_(d.tasksT, row, { status: p.status, doneAt: p.status === 'done' ? now : '', updatedAt: now });
+      updateRow_(d.projectsT, pr, { updatedAt: now });
+      log_(me, 'task.status', 'task', row.id, row.assigneeId, detail_([row.parentId ? 'subtask' : '', 'status=' + p.status], row.title), pr.id);
+    }
+    var out = projectDetail_(pr, d, auth);
+    out.ok = true;
+    out.task = publicTask_(row, d, auth, canEdit);
+    return out;
+  });
+}
+
+/** deleteTask {token, id} → {project, tasks, deleted}. Owner or elder. Soft delete; cascades to the task's subtasks. */
+function deleteTask_(p) {
+  var auth = authenticate(p.token);
+  if (!auth) return signedOut_();
+  if (typeof p.id !== 'string' || !p.id) return invalid_('Unknown task.');
+  return withLock_(function () {
+    var d = projectData_();
+    var row = findById_(d.tasks, p.id);
+    if (!row) return fail_('not-found', 'That task was not found. It may have been deleted.');
+    var pr = findById_(d.projects, row.projectId);
+    if (!pr) return fail_('not-found', 'That project was not found.');
+    if (!canOpenProject_(pr, auth, d.tasks)) return fail_('forbidden', PROJECT_NOT_YOURS);
+    if (!canEditProject_(pr, auth)) return fail_('forbidden', TASK_EDIT_FORBIDDEN);
+    var now = isoNow_();
+    var n = 0;
+    d.tasks.forEach(function (t) {
+      if (t.id === row.id || t.parentId === row.id) {
+        updateRow_(d.tasksT, t, { deletedAt: now, updatedAt: now });
+        n++;
+      }
+    });
+    refreshTasks_(d);
+    updateRow_(d.projectsT, pr, { updatedAt: now });
+    log_(auth.person.id, 'task.delete', 'task', row.id, row.assigneeId,
+      detail_([row.parentId ? 'subtask' : '', n > 1 ? 'subtasks=' + (n - 1) : ''], row.title), pr.id);
+    var out = projectDetail_(pr, d, auth);
+    out.ok = true;
+    out.deleted = n;
+    return out;
+  });
+}
+
+/**
+ * getUpdates {token} → {updates, today}. Reads only the last 500 Log rows; keeps targetType project|task rows whose
+ * projectId is a project the caller can see right now (never archived; never person/device/settings/design/event rows);
+ * returns the newest 50. Names and titles are resolved from the current rows; emails never appear.
+ */
+function getUpdates_(p) {
+  var g = requireProjectArea_(p);
+  if (g.error) return g.error;
+  var d = g.d;
+  var visible = {};
+  d.projects.forEach(function (pr) { if (canSeeProject_(pr, g.auth, d.tasks)) visible[pr.id] = pr; });
+  var taskById = indexById_(d.tasksT.rows.filter(function (t) { return t.id; }));
+  var rows = readLogTail_(UPDATES_SCAN_ROWS).filter(function (r) {
+    return (r.targetType === 'project' || r.targetType === 'task') && !!visible[r.projectId];
+  });
+  rows.sort(function (a, b) { return (parseMs_(b.at) - parseMs_(a.at)) || (b._row - a._row); });
+  var updates = rows.slice(0, UPDATES_MAX).map(function (r) {
+    var detail = String(r.detail || '');
+    var at = detail.indexOf('title=');
+    var tokens = (at === -1 ? detail : detail.slice(0, at)).split(';')
+      .map(function (s) { return s.trim(); }).filter(Boolean);
+    var loggedTitle = at === -1 ? '' : detail.slice(at + 6);
+    var statusTok = tokens.filter(function (s) { return s.indexOf('status=') === 0; })[0];
+    var pr = visible[r.projectId];
+    var t = r.targetType === 'task' ? taskById[r.targetId] : null;
+    var actor = personRef_(d.peopleById, r.actorId);
+    var asg = r.affectedPersonId ? personRef_(d.peopleById, r.affectedPersonId) : null;
+    return {
+      id: r.id,
+      at: r.at,
+      action: r.action,
+      kind: r.targetType,
+      targetId: r.targetId,
+      projectId: r.projectId,
+      projectTitle: pr.title,
+      title: r.targetType === 'project' ? pr.title : (t ? t.title : loggedTitle),
+      subtask: tokens.indexOf('subtask') !== -1,
+      status: statusTok ? statusTok.slice(7) : '',
+      assigned: tokens.indexOf('assigned') !== -1,
+      unassigned: tokens.indexOf('unassigned') !== -1,
+      ownerChanged: tokens.indexOf('owner') !== -1,
+      actorId: r.actorId,
+      actorName: actor.name,
+      personId: asg ? asg.id : '',
+      personName: asg ? asg.name : ''
+    };
+  });
+  return { ok: true, updates: updates, today: todayIn_(hubTimezone_()) };
+}
+
+/** The last n Log rows (lock-free read of just that range). */
+function readLogTail_(n) {
+  var sheet = getSheet_('Log');
+  var headers = TABS.Log;
+  var last = sheet.getLastRow();
+  if (last < 2) return [];
+  var start = Math.max(2, last - n + 1);
+  var values = sheet.getRange(start, 1, last - start + 1, headers.length).getValues();
+  return values.map(function (v, i) {
+    var obj = { _row: start + i };
+    for (var c = 0; c < headers.length; c++) obj[headers[c]] = readCell_(v[c]);
+    return obj;
+  }).filter(function (r) { return r.id; });
+}
+
+/* ---- Assignment emails (spec Part 7) ---- */
+
+/** Link base for emails: Settings.app_url when it is a real https page URL, else the GitHub Pages address. */
+function appUrl_() {
+  var u = String(setting_('app_url', '') || '').trim().replace(/#.*$/, '');
+  // The Apps Script /exec URL is not the app; never send people there.
+  if (!/^https:\/\/[^\s<>"'`]+$/i.test(u) || /script\.google(usercontent)?\.com/i.test(u)) u = DEFAULT_APP_URL;
+  return u;
+}
+
+/** Remaining daily email quota (TEST_MODE: TEST_MAIL_QUOTA), or null if Google won't say. */
+function mailQuota_() {
+  if (TEST_MODE) return TEST_MAIL_QUOTA;
+  try {
+    return MailApp.getRemainingDailyQuota();
+  } catch (e) {
+    console.error('mailQuota_: ' + e);
+    return null;
+  }
+}
+
+/**
+ * Sends one "New task" email. Returns 'sent' | 'paused' (quota below 300 — sign-in codes come first) | 'failed'.
+ * Never throws: an email problem must never fail a task save.
+ */
+function sendAssignmentEmail_(m) {
+  try {
+    if (!isEmail_(m.to)) return 'failed';
+    var q = mailQuota_();
+    if (q === null || q < QUOTA_WARN_BELOW) {
+      console.log('Assignment email paused: daily email quota is low (' + q + ' left).');
+      return 'paused';
+    }
+    var appName = appName_();
+    var due = m.dueDate ? Utilities.formatDate(new Date(m.dueDate + 'T12:00:00Z'), 'UTC', 'EEE, MMM d, yyyy') : 'No due date';
+    var lines = [
+      'Hi ' + (m.firstName || 'there') + ',',
+      '',
+      m.actorName + ' assigned you a task in ' + appName + '.',
+      '',
+      'Project: ' + m.projectTitle,
+      'Task: ' + m.taskTitle
+    ];
+    if (m.parentTitle) lines.push('Part of: ' + m.parentTitle);
+    lines.push('Due: ' + due, 'Assigned by: ' + m.actorName, '',
+      'Open ' + appName + ' from your Home Screen to view this task (or open in browser: ' +
+      appUrl_() + '#project/' + m.projectId + ').');
+    sendEmail_(m.to, 'New task: ' + m.taskTitle, lines.join('\n'));
+    return 'sent';
+  } catch (e) {
+    console.error('Assignment email failed: ' + e);
+    return 'failed';
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Planning Center feed (Cristian, Dec 10 2026)                         */
+/* Read-only copy of the church's Planning Center calendar into Events. */
+/* The token is read from Script Properties and never logged or stored. */
+/* ------------------------------------------------------------------ */
+
+var PC_FIELDS = ['title', 'date', 'startTime', 'endTime', 'location', 'notes'];
+
+/**
+ * Run ONCE from the editor (Run › setupPlanningCenterSync) after adding PC_APP_ID and PC_SECRET under
+ * Project Settings › Script properties. Removes any existing syncPlanningCenter trigger, creates one hourly trigger,
+ * then runs one sync straight away and logs the counts.
+ */
+function setupPlanningCenterSync() {
+  if (!pcCredentials_()) {
+    console.log('Planning Center: NOT set up. Add PC_APP_ID and PC_SECRET under Project Settings › Script properties, ' +
+      'then run setupPlanningCenterSync again.');
+    return 'not configured';
+  }
+  var removed = 0;
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'syncPlanningCenter') { ScriptApp.deleteTrigger(t); removed++; }
+  });
+  ScriptApp.newTrigger('syncPlanningCenter').timeBased().everyHours(1).create();
+  console.log('Planning Center: hourly sync trigger created' + (removed ? ' (replaced ' + removed + ' old trigger' +
+    (removed === 1 ? '' : 's') + ').' : '.'));
+  console.log('Planning Center: running the first sync now…');
+  var r = syncPlanningCenter();
+  if (r && r.ok && !r.skipped) {
+    console.log('Planning Center: it worked. ' + r.fetched + ' events from Planning Center between ' + r.from + ' and ' +
+      r.to + ': ' + r.inserted + ' added, ' + r.updated + ' updated, ' + r.deleted + ' removed, ' + r.unchanged +
+      ' unchanged. It will now sync every hour.');
+  } else {
+    console.log('Planning Center: the first sync did not finish (the hub was busy). The hourly trigger will try again.');
+  }
+  return r;
+}
+
+/**
+ * Hourly trigger target (also safe to run by hand). Missing Script Properties → one log line, no error.
+ * Any Planning Center/HTTP error → one log line, no Sheet changes, and the error is rethrown so Apps Script's
+ * trigger-failure email tells Cristian. Returns {ok, skipped?, from, to, fetched, inserted, updated, deleted, unchanged}.
+ */
+function syncPlanningCenter() {
+  var r;
+  try {
+    r = syncPlanningCenter_();
+  } catch (err) {
+    console.error('syncPlanningCenter: failed, nothing changed. ' + (err && err.message ? err.message : err));
+    throw err;
+  }
+  if (r.skipped) return r;
+  if (!r.ok) {
+    console.error('syncPlanningCenter: the hub was busy, nothing changed; the next run will catch up.');
+    return r;
+  }
+  console.log('syncPlanningCenter: window ' + r.from + '..' + r.to + ' fetched=' + r.fetched + ' inserted=' + r.inserted +
+    ' updated=' + r.updated + ' deleted=' + r.deleted + ' unchanged=' + r.unchanged);
+  return r;
+}
+
+function syncPlanningCenter_() {
+  var creds = pcCredentials_();
+  if (!creds) {
+    console.log('syncPlanningCenter: skipped (PC_APP_ID / PC_SECRET not set in Script properties).');
+    return { ok: true, skipped: true };
+  }
+  if (!ensureTab_('Events')) return busy_();
+  var tz = hubTimezone_();
+  var today = todayIn_(tz);
+  var from = addDaysYmd_(today, -PC_SYNC_PAST_DAYS);
+  var to = addDaysYmd_(today, PC_SYNC_AHEAD_DAYS);
+
+  // Ask for one extra UTC day on each side, then keep only instances whose LOCAL date (Settings.timezone) is in
+  // from..to — so the window is exact in the hub's timezone without any offset arithmetic.
+  var q = function (k, v) { return encodeURIComponent(k) + '=' + encodeURIComponent(v); };
+  var url = PC_API_BASE + '/calendars/' + PC_CALENDAR_ID + '/event_instances?' + [
+    q('where[starts_at][gte]', addDaysYmd_(from, -1) + 'T00:00:00Z'),
+    q('where[starts_at][lte]', addDaysYmd_(to, 1) + 'T23:59:59Z'),
+    q('per_page', String(PC_PER_PAGE)),
+    q('order', 'starts_at')
+  ].join('&');
+
+  // Fetch every page first (outside the lock). Any failure throws before a single Sheet write.
+  var instances = [];
+  for (var pages = 0; url; pages++) {
+    if (pages >= PC_MAX_PAGES) throw new Error('more than ' + PC_MAX_PAGES + ' pages from Planning Center; stopped.');
+    var page = fetchJson_(url, creds);
+    if (!page || !Array.isArray(page.data)) throw new Error('unexpected reply from Planning Center.');
+    instances = instances.concat(page.data);
+    url = page.links && typeof page.links.next === 'string' ? page.links.next : '';
+  }
+
+  var mapped = {};
+  var order = [];
+  instances.forEach(function (inst) {
+    var ev = mapPcInstance_(inst, tz);
+    if (!ev || ev.date < from || ev.date > to || mapped[ev.externalId]) return;
+    mapped[ev.externalId] = ev;
+    order.push(ev.externalId);
+  });
+
+  var counts = withLock_(function () { return upsertPcEvents_(mapped, order, from, to); });
+  if (counts.ok) { counts.from = from; counts.to = to; }
+  return counts;
+}
+
+/**
+ * One Planning Center event instance → Events fields (or null if unusable). Times are converted from UTC to
+ * Settings.timezone. all_day_event → blank start/end. An end on a later local date (multi-day event) → blank endTime,
+ * so endTime ≥ startTime always holds. location null → "". notes always "".
+ */
+function mapPcInstance_(inst, tz) {
+  if (!inst || inst.id === undefined || inst.id === null || inst.id === '') return null;
+  var a = inst.attributes || inst;
+  var start = new Date(String(a.starts_at || ''));
+  if (isNaN(start.getTime())) return null;
+  var allDay = a.all_day_event === true;
+  var end = a.ends_at ? new Date(String(a.ends_at)) : null;
+  var date = Utilities.formatDate(start, tz, 'yyyy-MM-dd');
+  var endTime = '';
+  if (!allDay && end && !isNaN(end.getTime()) && end.getTime() > start.getTime() &&
+      Utilities.formatDate(end, tz, 'yyyy-MM-dd') === date) {
+    endTime = Utilities.formatDate(end, tz, 'HH:mm');
+  }
+  return {
+    externalId: String(inst.id).slice(0, 100),
+    title: cleanLine_(String(a.name == null ? '' : a.name), TITLE_MAX) || 'Untitled event',
+    date: date,
+    startTime: allDay ? '' : Utilities.formatDate(start, tz, 'HH:mm'),
+    endTime: endTime,
+    location: cleanLine_(a.location == null ? '' : String(a.location), LOCATION_MAX),
+    notes: ''
+  };
+}
+
+/**
+ * Upsert by externalId. Call inside the lock. Only synced rows (source "planningcenter") are ever read for matching
+ * or changed; manual rows are never touched. Inserts new instances, updates changed fields (reviving a soft-deleted
+ * row that came back), and soft-deletes synced rows dated inside from..to whose instance was not returned.
+ */
+function upsertPcEvents_(mapped, order, from, to) {
+  var table = readTable_('Events');
+  var now = isoNow_();
+  var counts = { ok: true, fetched: order.length, inserted: 0, updated: 0, deleted: 0, unchanged: 0 };
+  var byExt = {};
+  table.rows.forEach(function (r) {
+    if (!r.id || !isSyncedEvent_(r) || !pcRowInScope_(r)) return;
+    var ext = String(r.externalId || '').replace(/^'/, '');
+    if (!ext) return;
+    var cur = byExt[ext];
+    if (!cur || (cur.deletedAt && !r.deletedAt)) byExt[ext] = r;   // prefer a live row
+  });
+
+  var fresh = [];
+  var seen = {};
+  order.forEach(function (ext) {
+    var ev = mapped[ext];
+    seen[ext] = true;
+    var row = byExt[ext];
+    if (!row) {
+      var obj = { id: Utilities.getUuid(), createdBy: '', createdAt: now, updatedAt: now, deletedAt: '',
+        source: PC_SOURCE, externalId: ext };
+      PC_FIELDS.forEach(function (k) { obj[k] = ev[k]; });
+      fresh.push(obj);
+      counts.inserted++;
+      return;
+    }
+    var patch = {};
+    PC_FIELDS.forEach(function (k) { if (!sameCell_(row[k], ev[k])) patch[k] = ev[k]; });
+    if (row.deletedAt) patch.deletedAt = '';
+    if (Object.keys(patch).length) {
+      patch.updatedAt = now;
+      updateRow_(table, row, patch);
+      counts.updated++;
+    } else {
+      counts.unchanged++;
+    }
+  });
+
+  Object.keys(byExt).forEach(function (ext) {
+    var row = byExt[ext];
+    if (seen[ext] || row.deletedAt) return;
+    var d = ymd_(row.date);
+    if (!d || d < from || d > to) return;            // outside the window: Planning Center wasn't asked about it
+    updateRow_(table, row, { deletedAt: now, updatedAt: now });
+    counts.deleted++;
+  });
+
+  appendRows_('Events', fresh);
+  return counts;
+}
+
+/**
+ * Which synced rows a sync may touch: live runs ignore __test__ rows and runTests touches only __test__ rows,
+ * so a test sync can never soft-delete the real Planning Center rows (and the hourly trigger never sees test rows).
+ */
+function pcRowInScope_(r) {
+  var isTestRow = String(r.externalId || '').indexOf(TEST_PREFIX) === 0;
+  return TEST_MODE ? isTestRow : !isTestRow;
+}
+
+/** Stored cell vs the value we would write (safeCell_ may add a leading ' that the Sheet can strip). */
+function sameCell_(stored, value) {
+  var s = safeCell_(value);
+  stored = String(stored == null ? '' : stored);
+  return stored === s || stored === s.replace(/^'/, '');
+}
+
+/** PC_APP_ID + PC_SECRET from Script Properties, or null if either is missing. TEST_MODE: TEST_PC_CREDS (fake). */
+function pcCredentials_() {
+  if (TEST_MODE) return TEST_PC_CREDS;
+  var props = PropertiesService.getScriptProperties();
+  var appId = String(props.getProperty('PC_APP_ID') || '').trim();
+  var secret = String(props.getProperty('PC_SECRET') || '').trim();
+  return appId && secret ? { appId: appId, secret: secret } : null;
+}
+
+/**
+ * GET a Planning Center JSON page (Basic auth). Only api.planningcenteronline.com URLs get the credentials.
+ * TEST_MODE: never touches the network — records the URL and serves TEST_PC_PAGES[offset / per_page].
+ * Errors carry the HTTP status only (never the token or the response body).
+ */
+function fetchJson_(url, creds) {
+  if (String(url).indexOf('https://api.planningcenteronline.com/') !== 0) {
+    throw new Error('refusing to send Planning Center credentials to another host.');
+  }
+  if (TEST_MODE) {
+    TEST_PC_FETCHES.push(url);
+    var m = /[?&]offset=(\d+)/.exec(url);
+    var page = TEST_PC_PAGES[m ? Math.floor(Number(m[1]) / PC_PER_PAGE) : 0];
+    return page ? JSON.parse(JSON.stringify(page)) : { data: [], links: {} };
+  }
+  var res = UrlFetchApp.fetch(url, {
+    method: 'get',
+    headers: {
+      Authorization: 'Basic ' + Utilities.base64Encode(creds.appId + ':' + creds.secret),
+      Accept: 'application/json'
+    },
+    muteHttpExceptions: true,
+    followRedirects: false
+  });
+  var code = res.getResponseCode();
+  if (code !== 200) {
+    throw new Error('Planning Center answered HTTP ' + code +
+      (code === 401 || code === 403 ? ' (check PC_APP_ID / PC_SECRET in Script properties).' : '.'));
+  }
+  return JSON.parse(res.getContentText());
 }
 
 /* ------------------------------------------------------------------ */
@@ -1418,8 +2374,8 @@ function authenticate(token) {
 
   var lastSeenMs = parseMs_(device.lastSeenAt);
   if (!lastSeenMs || nowMs - lastSeenMs >= TOKEN_TOUCH_MS) {
-    var lock = LockService.getScriptLock();
-    if (lock.tryLock(LOCK_WAIT_MS)) {
+    var lock = scriptLock_(LOCK_WAIT_MS);
+    if (lock) {
       try {
         var fresh = readTable_('Devices');
         var row = null;
@@ -1431,7 +2387,7 @@ function authenticate(token) {
           });
         }
       } finally {
-        try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+        try { flush_(); } finally { lock.releaseLock(); }
       }
     }
     // If the lock is busy, skip the touch; it will happen on a later call.
@@ -1672,6 +2628,19 @@ function appendRow_(name, obj) {
   return r;
 }
 
+/** Appends many rows in one write (every cell through safeCell_). Call inside the lock. */
+function appendRows_(name, objs) {
+  if (!objs.length) return;
+  var sheet = getSheet_(name);
+  var headers = TABS[name];
+  var first = sheet.getLastRow() + 1;
+  var short = first + objs.length - 1 - sheet.getMaxRows();
+  if (short > 0) sheet.insertRowsAfter(sheet.getMaxRows(), short + 50);
+  var range = sheet.getRange(first, 1, objs.length, headers.length);
+  range.setNumberFormat('@');
+  range.setValues(objs.map(function (o) { return headers.map(function (h) { return safeCell_(o[h]); }); }));
+}
+
 /** Writes patch fields onto an existing row (and mirrors them on the in-memory row object). */
 function updateRow_(table, row, patch) {
   Object.keys(patch).forEach(function (k) {
@@ -1694,13 +2663,30 @@ function pruneCodes_(nowMs) {
 }
 
 function withLock_(fn) {
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(LOCK_WAIT_MS)) return fail_('busy', 'The hub is busy. Please try again in a moment.');
+  var lock = scriptLock_(LOCK_WAIT_MS);
+  if (!lock) return fail_('busy', 'The hub is busy. Please try again in a moment.');
   try {
     return fn();
   } finally {
-    try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+    try { flush_(); } finally { lock.releaseLock(); }
   }
+}
+
+/**
+ * Lock + flush wrappers. Live (TEST_MODE false): the real script lock via tryLock, and a real SpreadsheetApp.flush()
+ * before every releaseLock — the same discipline as before. TEST_MODE only: both are no-ops, because runTests() is
+ * single-threaded and holds the real script lock once for its whole run (per-call locks + flushes made 127 checks
+ * take ~25 minutes). scriptLock_ returns the held lock, or null when busy.
+ */
+var NOOP_LOCK_ = { releaseLock: function () {} };
+function scriptLock_(waitMs) {
+  if (TEST_MODE) return NOOP_LOCK_;
+  var lock = LockService.getScriptLock();
+  return lock.tryLock(waitMs) ? lock : null;
+}
+
+function flush_() {
+  if (!TEST_MODE) SpreadsheetApp.flush();
 }
 
 function setting_(key, fallback) {
@@ -1764,13 +2750,21 @@ function runTests() {
   });
   Object.keys(TABS).forEach(getSheet_);
 
+  // Speed fix (Dec 10, 2026): hold the real script lock ONCE for the whole run. While TEST_MODE is on, the per-call
+  // lock and flush wrappers are no-ops (scriptLock_ / flush_), and the app's live calls simply wait or get "busy".
+  var runLock = LockService.getScriptLock();
+  if (!runLock.tryLock(30000)) throw new Error('runTests: the hub is busy right now; try again in a minute.');
+
   TEST_MODE = true;
   sentEmails = [];
   TEST_CLOCK_OFFSET_MS = 0;
   var results = [];
 
+  // Each result is logged as soon as it is known, so progress shows in the execution log while the suite runs.
   function check(name, cond, detail) {
-    results.push({ name: name, pass: !!cond, detail: cond ? '' : JSON.stringify(detail) });
+    var r = { name: name, pass: !!cond, detail: cond ? '' : JSON.stringify(detail) };
+    results.push(r);
+    Logger.log((r.pass ? 'PASS  ' : 'FAIL  ') + r.name + (r.pass ? '' : '  ' + r.detail));
   }
   function advance(ms) { TEST_CLOCK_OFFSET_MS += ms; }
   function lastCodeFor(email) {
@@ -1809,7 +2803,7 @@ function runTests() {
       p.active = true; p.assignmentEmails = true; p.createdAt = now; p.updatedAt = now;
       appendRow_('People', p);
     });
-    SpreadsheetApp.flush();
+    flush_();
 
     // Crypto sanity.
     var codesOk = true;
@@ -1922,7 +2916,7 @@ function runTests() {
       id: TEST_PREFIX + 'inj', name: '=1+1', email: TEST_PREFIX + 'inj@example.test', roles: '',
       active: false, assignmentEmails: false, createdAt: now, updatedAt: now
     });
-    SpreadsheetApp.flush();
+    flush_();
     var cell = getSheet_('People').getRange(injRow, 2);
     check('formula-injection string stored as text', cell.getFormula() === '' && String(cell.getDisplayValue()).indexOf('=1+1') !== -1,
       { formula: cell.getFormula(), display: cell.getDisplayValue() });
@@ -1950,7 +2944,7 @@ function runTests() {
       p.active = true; p.assignmentEmails = true; p.createdAt = now2; p.updatedAt = now2;
       appendRow_('People', p);
     });
-    SpreadsheetApp.flush();
+    flush_();
     var tokP1 = signIn(emailP1).verify.token;
     var tokP2 = signIn(emailP2).verify.token;
     var tokM1 = signIn(emailM1).verify.token;
@@ -1994,7 +2988,7 @@ function runTests() {
     task('t10', 'proj1', '', 'waiting', day(7));   // today+7 boundary → due and waiting
     task('t11', 'proj1', '', 'open', day(8));      // later
     task('t12', 'proj1', '', 'open', day(0), { assignee: pP2 }); // someone else's
-    SpreadsheetApp.flush();
+    flush_();
     var hM1 = getHome_({ token: tokM1 });
     check('getHome dueThisWeek (open/waiting, ≤ today+7 incl. overdue, skips done-parent subtasks, deleted, archived)',
       hM1.ok && hM1.thisWeek.dueThisWeek === 4, hM1.thisWeek);
@@ -2200,7 +3194,7 @@ function runTests() {
       p.active = true; p.assignmentEmails = true; p.createdAt = now4; p.updatedAt = now4;
       appendRow_('People', p);
     });
-    SpreadsheetApp.flush();
+    flush_();
     var sG = signIn(emailG);
     var tokG = sG.verify.token;
     var tokDs = signIn(emailDs).verify.token;
@@ -2223,11 +3217,11 @@ function runTests() {
       dueDate: '', status: 'active', createdAt: now4, updatedAt: now4 });
     task('t20', 'proj2', '', 'open', '', { assignee: pG });                  // proj2 is archived
     task('t21', 'proj4', '', 'open', '', { assignee: pG, deleted: true });   // soft-deleted
-    SpreadsheetApp.flush();
+    flush_();
     check('task in an archived project, or a deleted task, is not an invitation',
       keysOf(me_({ token: tokG }).areas) === 'community_groups' && !hasProjectAccess_(findById_(readTable_('People').rows, pG)));
     task('t22', 'proj4', '', 'open', day(2), { assignee: pG });
-    SpreadsheetApp.flush();
+    flush_();
     var meG1 = me_({ token: tokG });
     var hG1 = getHome_({ token: tokG });
     check('assigned a task in a live project → me + getHome areas include projects and updates',
@@ -2236,7 +3230,7 @@ function runTests() {
     var calBefore = keysOf(me_({ token: tokCal }).areas);
     appendRow_('Projects', { id: TEST_PREFIX + 'proj5', title: TEST_PREFIX + 'Project 5', notes: '', ownerId: pCal,
       dueDate: '', status: 'done', createdAt: now4, updatedAt: now4 });
-    SpreadsheetApp.flush();
+    flush_();
     check('owning a non-archived (done) project is an invitation',
       calBefore === 'calendar' && keysOf(me_({ token: tokCal }).areas) === 'projects,updates,calendar', calBefore);
 
@@ -2406,6 +3400,351 @@ function runTests() {
     check('event changes logged as targetType event, no notes in detail',
       eLogs.length === 2 && eLogs.every(function (r) { return r.targetType === 'event' && r.detail.indexOf('=1+1') === -1; }), eLogs);
 
+    /* ---------------- Planning Center feed (fetch seam: fixture pages + fake credentials, no network) ---------------- */
+    var tzPc = hubTimezone_();
+    // Expected local date/time worked out independently of mapPcInstance_: shift the UTC instant by the zone offset.
+    var localOf = function (iso) {
+      var z = /^([+-])(\d{2})(\d{2})$/.exec(Utilities.formatDate(new Date(iso), tzPc, 'Z'));
+      var off = z ? (z[1] === '-' ? -1 : 1) * (Number(z[2]) * 60 + Number(z[3])) : 0;
+      var s = new Date(new Date(iso).getTime() + off * 60000).toISOString();
+      return { date: s.slice(0, 10), time: s.slice(11, 16) };
+    };
+    var pcBase = PC_API_BASE + '/calendars/' + PC_CALENDAR_ID + '/event_instances';
+    var pcInst = function (id, name, startIso, endIso, allDay, location) {
+      return { type: 'EventInstance', id: TEST_PREFIX + id, attributes: { name: TEST_PREFIX + name,
+        starts_at: startIso, ends_at: endIso, all_day_event: allDay, location: location } };
+    };
+    var s1 = day(3) + 'T15:30:00Z', s1e = day(3) + 'T17:00:00Z';
+    var s2 = day(5) + 'T05:00:00Z';
+    var s3 = day(4) + 'T01:00:00Z', s3e = day(4) + 'T02:00:00Z';   // evening before, in zones west of UTC
+    var pcWorship = pcInst('pc1', 'Sunday worship', s1, s1e, false, TEST_PREFIX + 'Church - 1 Example Avenue, Sample City');
+    var pcAllDay = pcInst('pc2', 'Office closed', s2, day(6) + 'T05:00:00Z', true, null);
+    var pcEvening = pcInst('pc3', 'Evening prayer', s3, s3e, false, '');
+    TEST_PC_CREDS = { appId: 'test-app-id', secret: 'test-secret' };   // fake placeholders, never sent anywhere
+    TEST_PC_FETCHES = [];
+    TEST_PC_PAGES = [
+      { data: [pcWorship, pcAllDay], links: { next: pcBase + '?offset=' + PC_PER_PAGE } },
+      { data: [pcEvening], links: {} }
+    ];
+    var manualBefore = JSON.stringify(findById_(readTable_('Events').rows, e2.event.id));
+    var pcRows = function () {
+      var out = {};
+      readTable_('Events').rows.forEach(function (r) {
+        if (String(r.externalId).indexOf(TEST_PREFIX) === 0) out[r.externalId.slice(TEST_PREFIX.length)] = r;
+      });
+      return out;
+    };
+    var sync1 = syncPlanningCenter();
+    var pr1 = pcRows();
+    var w1 = pr1.pc1 || {}, w2 = pr1.pc2 || {}, w3 = pr1.pc3 || {};
+    check('Planning Center sync inserts mapped events across pages (source + externalId set, no network)',
+      sync1.ok && sync1.inserted === 3 && sync1.updated === 0 && sync1.deleted === 0 && TEST_PC_FETCHES.length === 2 &&
+      TEST_PC_FETCHES[0].indexOf(pcBase + '?') === 0 && TEST_PC_FETCHES[0].indexOf('per_page=100') !== -1 &&
+      TEST_PC_FETCHES[0].indexOf(encodeURIComponent('where[starts_at][gte]') + '=') !== -1 &&
+      [w1, w2, w3].every(function (r) { return r.source === PC_SOURCE && r.createdBy === '' && r.notes === '' && !r.deletedAt; }),
+      { sync: sync1, fetches: TEST_PC_FETCHES });
+    var L1 = localOf(s1), L1e = localOf(s1e), L2 = localOf(s2), L3 = localOf(s3), L3e = localOf(s3e);
+    check('Planning Center times converted to Settings.timezone; all-day → blank times; null location → blank',
+      ymd_(w1.date) === L1.date && hm_(w1.startTime) === L1.time && hm_(w1.endTime) === L1e.time &&
+      w1.title === TEST_PREFIX + 'Sunday worship' && String(w1.location).indexOf('1 Example Avenue') !== -1 &&
+      ymd_(w2.date) === L2.date && w2.startTime === '' && w2.endTime === '' && w2.location === '' &&
+      ymd_(w3.date) === L3.date && hm_(w3.startTime) === L3.time &&
+      (L3e.date === L3.date ? hm_(w3.endTime) === L3e.time : w3.endTime === ''), { tz: tzPc, w1: w1, w2: w2, w3: w3 });
+    var pcList = listEvents_({ token: tokCal });
+    var pcL1 = pcList.ok ? findById_(pcList.events, w1.id) : null;
+    var pcLm = pcList.ok ? findById_(pcList.events, e2.event.id) : null;
+    check('listEvents returns source ("planningcenter" for synced, "" for manual)',
+      pcL1 && pcL1.source === PC_SOURCE && pcLm && pcLm.source === '', [pcL1, pcLm]);
+    var w1Id = w1.id || TEST_PREFIX + 'missing';
+    var pcSave = saveEvent_({ token: tokE, id: w1Id, title: TEST_PREFIX + 'Hijack', date: day(3) });
+    var pcDel = deleteEvent_({ token: tokCal, id: w1Id });
+    var w1Still = pcRows().pc1 || {};
+    check('saveEvent / deleteEvent refuse a Planning Center row (validation-error), row unchanged',
+      pcSave.error === 'validation-error' && pcSave.message === PC_READONLY_MESSAGE && pcDel.error === 'validation-error' &&
+      w1Still.title === TEST_PREFIX + 'Sunday worship' && !w1Still.deletedAt, [pcSave, pcDel]);
+    advance(1000);
+    pcWorship.attributes.name = TEST_PREFIX + 'Sunday worship (Lessons and Carols)';
+    TEST_PC_PAGES = [{ data: [pcWorship, pcEvening], links: {} }];        // pc2 vanished from Planning Center
+    var sync2 = syncPlanningCenter();
+    var pr2 = pcRows();
+    check('second sync updates a changed title and soft-deletes a vanished instance',
+      sync2.ok && sync2.inserted === 0 && sync2.updated === 1 && sync2.deleted === 1 && sync2.unchanged === 1 &&
+      pr2.pc1 && pr2.pc1.title === TEST_PREFIX + 'Sunday worship (Lessons and Carols)' && !pr2.pc1.deletedAt &&
+      pr2.pc1.id === w1.id && pr2.pc2 && !!pr2.pc2.deletedAt && pr2.pc3 && pr2.pc3.updatedAt === w3.updatedAt, sync2);
+    check('Planning Center sync never touches manual rows',
+      JSON.stringify(findById_(readTable_('Events').rows, e2.event.id)) === manualBefore);
+    TEST_PC_CREDS = null;                                                  // = PC_APP_ID / PC_SECRET not set
+    var pcFetchCount = TEST_PC_FETCHES.length;
+    var pcRowCount = readTable_('Events').rows.length;
+    var sync3 = syncPlanningCenter();
+    check('sync with PC_APP_ID / PC_SECRET missing skips without error (no fetch, no writes)',
+      sync3 && sync3.ok === true && sync3.skipped === true && TEST_PC_FETCHES.length === pcFetchCount &&
+      readTable_('Events').rows.length === pcRowCount, sync3);
+
+    /* ---------------- Step 3: Projects, tasks, Updates, assignment emails ---------------- */
+    var s3E = TEST_PREFIX + 's3E', s3O = TEST_PREFIX + 's3O', s3A = TEST_PREFIX + 's3A';
+    var s3B = TEST_PREFIX + 's3B', s3Q = TEST_PREFIX + 's3Q';
+    var emailS3E = TEST_PREFIX + 'step3.elder@example.test';
+    var emailS3O = TEST_PREFIX + 'step3.owner@example.test';
+    var emailS3A = TEST_PREFIX + 'step3.assignee@example.test';
+    var emailS3B = TEST_PREFIX + 'step3.design@example.test';
+    var emailS3Q = TEST_PREFIX + 'step3.optout@example.test';
+    var now3 = isoNow_();
+    [
+      { id: s3E, name: TEST_PREFIX + 'Elder Three', email: emailS3E, roles: 'elder' },
+      { id: s3O, name: TEST_PREFIX + 'Owner Three', email: emailS3O, roles: '' },
+      { id: s3A, name: TEST_PREFIX + 'Assignee Three', email: emailS3A, roles: '' },
+      { id: s3B, name: TEST_PREFIX + 'Design Three', email: emailS3B, roles: 'design' },
+      { id: s3Q, name: TEST_PREFIX + 'Quiet Three', email: emailS3Q, roles: '', assignmentEmails: false }
+    ].forEach(function (p) {
+      p.active = true;
+      if (p.assignmentEmails === undefined) p.assignmentEmails = true;
+      p.createdAt = now3; p.updatedAt = now3;
+      appendRow_('People', p);
+    });
+    flush_();
+    var tok3E = signIn(emailS3E).verify.token;
+    var tok3O = signIn(emailS3O).verify.token;
+    var tok3A = signIn(emailS3A).verify.token;
+    var tok3B = signIn(emailS3B).verify.token;
+    check('step 3 test people signed in', !!(tok3E && tok3O && tok3A && tok3B));
+    var taskRow = function (id) { return findById_(readTable_('Tasks').rows, id) || {}; };
+    var idOf = function (res) { return res && res.ok && res.task ? res.task.id : TEST_PREFIX + 'missing'; };
+    var newTaskMails = function () {
+      return sentEmails.filter(function (m) { return m.subject.indexOf('New task: ') === 0; });
+    };
+    var allForbidden = function (list) { return list.every(function (r) { return !r.ok && r.error === 'forbidden'; }); };
+    var allInvalid = function (list) { return list.every(function (r) { return !r.ok && r.error === 'validation-error'; }); };
+
+    // Invitation-only access: an uninvited person gets nothing from the Projects actions.
+    check('uninvited person: listProjects / listDirectory / getUpdates refused (forbidden)',
+      allForbidden([listProjects_({ token: tok3B }), listDirectory_({ token: tok3B }), getUpdates_({ token: tok3B })]));
+    var spA = saveProject_({ token: tok3A, title: TEST_PREFIX + 'Nope' });
+    check('non-elder creating a project refused (forbidden)', spA.error === 'forbidden', spA);
+    check('saveProject validates title, dueDate, status and an inactive owner', allInvalid([
+      saveProject_({ token: tok3E, title: '  ' }),
+      saveProject_({ token: tok3E, title: TEST_PREFIX + 'x', dueDate: '2026-02-30' }),
+      saveProject_({ token: tok3E, title: TEST_PREFIX + 'x', status: 'paused' }),
+      saveProject_({ token: tok3E, title: TEST_PREFIX + 'x', ownerId: pM1 })            // pM1 was deactivated above
+    ]));
+
+    // Elders create projects (owner defaults to the elder, or an active person they pick).
+    var P1 = saveProject_({ token: tok3E, title: TEST_PREFIX + 'Christmas Eve', notes: 'Candles', dueDate: day(10), ownerId: s3O });
+    var p1 = P1.ok ? P1.project.id : TEST_PREFIX + 'missing';
+    check('elder creates a project for an owner (active, no tasks → progress 0)',
+      P1.ok && P1.project.ownerId === s3O && P1.project.status === 'active' && P1.project.total === 0 &&
+      P1.project.progress === 0 && P1.tasks.length === 0 && P1.project.dueDate === day(10), P1);
+    var P2 = saveProject_({ token: tok3E, title: TEST_PREFIX + 'Elders only', dueDate: day(20) });
+    var p2 = P2.ok ? P2.project.id : TEST_PREFIX + 'missing2';
+    check('project owner defaults to the elder who creates it', P2.ok && P2.project.ownerId === s3E && P2.project.canEdit, P2);
+    check('owning a project is an invitation (owner gets projects/updates)',
+      keysOf(me_({ token: tok3O }).areas) === 'projects,updates');
+
+    // getProject visibility (spec Part 8: design-team person requesting unassigned project refused).
+    var gB = getProject_({ token: tok3B, id: p1 });
+    check('design-team person requesting a project they are not in → forbidden', !gB.ok && gB.error === 'forbidden', gB);
+    var gA0 = getProject_({ token: tok3A, id: p1 });
+    var gO2 = getProject_({ token: tok3O, id: p2 });
+    check('member not in a project → getProject forbidden (also an owner asking for someone else\'s project)',
+      gA0.error === 'forbidden' && gO2.error === 'forbidden', [gA0, gO2]);
+    check('getProject unknown id → not-found', getProject_({ token: tok3E, id: TEST_PREFIX + 'ghost' }).error === 'not-found');
+
+    // Assignment emails (spec Part 7).
+    var m0 = newTaskMails().length;
+    var T1 = saveTask_({ token: tok3O, projectId: p1, title: TEST_PREFIX + 'Service slides', assigneeId: s3A,
+      dueDate: day(2), notes: '=1+1' });
+    var t1 = idOf(T1);
+    var mT1 = newTaskMails().slice(m0);
+    var mailBase = appUrl_();
+    check('assignment email sent to the assignee (subject, project, task, assigner, #project link)',
+      T1.ok && T1.email === 'sent' && mT1.length === 1 && mT1[0].to === emailS3A &&
+      mT1[0].subject === 'New task: ' + TEST_PREFIX + 'Service slides' &&
+      mT1[0].body.indexOf('Project: ' + TEST_PREFIX + 'Christmas Eve') !== -1 &&
+      mT1[0].body.indexOf('Assigned by: ' + TEST_PREFIX + 'Owner Three') !== -1 &&
+      mT1[0].body.indexOf(mailBase + '#project/' + p1) !== -1, { email: T1.email, mails: mT1 });
+    var appUrlSetting = String(setting_('app_url', '') || '').trim().replace(/#.*$/, '');
+    check('email link base: Settings.app_url, else the GitHub Pages fallback (never the /exec URL)',
+      /^https:\/\//.test(mailBase) && mailBase.indexOf('script.google') === -1 &&
+      (mailBase === DEFAULT_APP_URL || mailBase === appUrlSetting), mailBase);
+    check('notifiedAssigneeId set on assign', taskRow(t1).notifiedAssigneeId === s3A, taskRow(t1));
+    var t1Cell = taskRow(t1)._row ? getSheet_('Tasks').getRange(taskRow(t1)._row, TABS.Tasks.indexOf('notes') + 1) : null;
+    check('task notes formula stored as text', t1Cell && t1Cell.getFormula() === '', t1Cell ? t1Cell.getFormula() : 'no row');
+    var T1b = saveTask_({ token: tok3O, id: t1, title: TEST_PREFIX + 'Service slides v2', assigneeId: s3A, dueDate: day(2), notes: '' });
+    var T1c = updateTaskStatus_({ token: tok3O, id: t1, status: 'waiting' });
+    check('duplicate assignment email suppressed (edit + status change keep the same assignee)',
+      T1b.ok && T1b.email === 'none' && T1c.ok && newTaskMails().length === m0 + 1, [T1b.email, newTaskMails().length]);
+
+    // The assignment is the invitation (spec Part 4).
+    check('being assigned a task is the invitation (assignee now gets projects/updates)',
+      keysOf(me_({ token: tok3A }).areas) === 'projects,updates');
+    var lpA = listProjects_({ token: tok3A });
+    check('assignee listProjects: only the projects they are in, marked mine; cannot create',
+      lpA.ok && lpA.projects.map(function (x) { return x.id; }).join() === p1 && lpA.projects[0].mine === true &&
+      lpA.canCreate === false && lpA.seesAll === false, lpA);
+    var lpE = listProjects_({ token: tok3E });
+    var lpEIds = lpE.ok ? lpE.projects.map(function (x) { return x.id; }) : [];
+    check('elder listProjects: every non-archived project; can create',
+      lpE.ok && lpEIds.indexOf(p1) !== -1 && lpEIds.indexOf(p2) !== -1 && lpE.canCreate === true && lpE.seesAll === true, lpEIds);
+    var gA = getProject_({ token: tok3A, id: p1 });
+    var gAt1 = gA.ok ? findById_(gA.tasks, t1) : null;
+    check('assignee getProject: read-only project; own task: status + add subtask, no edit',
+      gA.ok && gA.project.canEdit === false && gAt1 && gAt1.canEdit === false && gAt1.canStatus === true &&
+      gAt1.canAddSubtask === true, gAt1);
+    var dirIds = gA.ok ? gA.directory.map(function (x) { return x.id; }) : [];
+    check('directory: active people {id, name} only (no emails, no inactive people)',
+      gA.ok && dirIds.indexOf(s3B) !== -1 && dirIds.indexOf(pM1) === -1 && JSON.stringify(gA).indexOf('@') === -1 &&
+      gA.directory.every(function (x) { return Object.keys(x).join() === 'id,name'; }), gA.directory);
+    var ldA = listDirectory_({ token: tok3A });
+    check('listDirectory works once invited (same shape)', ldA.ok && ldA.people.length === gA.directory.length, ldA);
+
+    // Self-assign, opt-out, unassign, quota guard, reassign.
+    var m1 = newTaskMails().length;
+    var T2 = saveTask_({ token: tok3O, projectId: p1, title: TEST_PREFIX + 'Order candles', assigneeId: s3O });
+    var T3 = saveTask_({ token: tok3O, projectId: p1, title: TEST_PREFIX + 'Volunteer schedule', assigneeId: s3Q });
+    var t2 = idOf(T2), t3 = idOf(T3);
+    check('no email for a self-assign or an opted-out assignee; notifiedAssigneeId still set',
+      T2.ok && T2.email === 'none' && T3.ok && T3.email === 'off' && newTaskMails().length === m1 &&
+      taskRow(t2).notifiedAssigneeId === s3O && taskRow(t3).notifiedAssigneeId === s3Q, [T2.email, T3.email]);
+    var T3u = saveTask_({ token: tok3O, id: t3, title: TEST_PREFIX + 'Volunteer schedule', assigneeId: '' });
+    check('unassigning clears notifiedAssigneeId', T3u.ok && taskRow(t3).notifiedAssigneeId === '' && taskRow(t3).assigneeId === '', taskRow(t3));
+    TEST_MAIL_QUOTA = QUOTA_WARN_BELOW - 1;
+    var T4 = saveTask_({ token: tok3O, projectId: p1, title: TEST_PREFIX + 'Print programs', assigneeId: s3A, dueDate: day(-1) });
+    TEST_MAIL_QUOTA = 1500;
+    var t4 = idOf(T4);
+    check('quota guard: under 300 left, the assignment email pauses (task still saved, notifiedAssigneeId set)',
+      T4.ok && T4.email === 'paused' && newTaskMails().length === m1 && taskRow(t4).notifiedAssigneeId === s3A, T4.email);
+    var T3r = saveTask_({ token: tok3O, id: t3, title: TEST_PREFIX + 'Volunteer schedule', assigneeId: s3A });
+    check('reassigning to someone new emails them once', T3r.ok && T3r.email === 'sent' && newTaskMails().length === m1 + 1, T3r.email);
+    check('inactive assignee rejected', saveTask_({ token: tok3O, projectId: p1, title: TEST_PREFIX + 'x', assigneeId: pM1 }).error === 'validation-error');
+    check('saveTask validates title, dueDate and status', allInvalid([
+      saveTask_({ token: tok3O, projectId: p1, title: ' ' }),
+      saveTask_({ token: tok3O, projectId: p1, title: TEST_PREFIX + 'x', dueDate: '12/24/2026' }),
+      saveTask_({ token: tok3O, projectId: p1, title: TEST_PREFIX + 'x', status: 'blocked' })
+    ]));
+
+    // Subtask rules (spec Part 5).
+    var S1 = saveTask_({ token: tok3O, projectId: p1, parentId: t1, title: TEST_PREFIX + 'Lyrics to designer', assigneeId: s3A });
+    var s1 = idOf(S1);
+    check('subtasks are one level deep (no subtask of a subtask, same project, not its own parent, no reparenting a parent)',
+      S1.ok && S1.task.parentId === t1 && allInvalid([
+        saveTask_({ token: tok3O, projectId: p1, parentId: s1, title: TEST_PREFIX + 'x' }),
+        saveTask_({ token: tok3E, projectId: p2, parentId: t1, title: TEST_PREFIX + 'x' }),
+        saveTask_({ token: tok3O, id: t1, parentId: t1, title: TEST_PREFIX + 'x', assigneeId: s3A }),
+        saveTask_({ token: tok3O, id: t1, parentId: t2, title: TEST_PREFIX + 'x', assigneeId: s3A })
+      ]), S1);
+
+    // Non-editor assignee (spec Part 4).
+    var SA1 = saveTask_({ token: tok3A, projectId: p1, parentId: t1, title: TEST_PREFIX + 'Sermon title slide', assigneeId: s3A });
+    var SA2 = saveTask_({ token: tok3A, projectId: p1, parentId: t1, title: TEST_PREFIX + 'Final check' });
+    check('non-editor assignee adds subtasks under their own task (to self or unassigned)',
+      SA1.ok && SA2.ok && SA1.task.parentId === t1 && SA2.task.assigneeId === '', [SA1, SA2]);
+    var SAx = saveTask_({ token: tok3A, projectId: p1, parentId: t1, title: TEST_PREFIX + 'Outsider', assigneeId: s3B });
+    check('non-editor assignee assigning a subtask to an outsider refused (forbidden); outsider stays uninvited',
+      SAx.error === 'forbidden' && keysOf(me_({ token: tok3B }).areas) === 'design_requests' &&
+      !readTable_('Tasks').rows.some(function (t) { return t.title === TEST_PREFIX + 'Outsider'; }), SAx);
+    check('non-editor assignee cannot add top-level tasks, subtasks on others\' tasks, edit, delete or change others\' status',
+      allForbidden([
+        saveTask_({ token: tok3A, projectId: p1, title: TEST_PREFIX + 'x' }),
+        saveTask_({ token: tok3A, projectId: p1, parentId: t2, title: TEST_PREFIX + 'x' }),
+        saveTask_({ token: tok3A, id: t1, title: TEST_PREFIX + 'Hijack', assigneeId: s3A }),
+        deleteTask_({ token: tok3A, id: t1 }),
+        updateTaskStatus_({ token: tok3A, id: t2, status: 'done' }),
+        saveProject_({ token: tok3A, id: p1, title: TEST_PREFIX + 'Hijack' })
+      ]));
+    check('outsider cannot touch a project they are not in',
+      allForbidden([updateTaskStatus_({ token: tok3B, id: t1, status: 'done' }), deleteTask_({ token: tok3B, id: t1 }),
+        saveTask_({ token: tok3B, projectId: p1, parentId: t1, title: TEST_PREFIX + 'x' })]));
+    check('order is sequential per (project, parent)',
+      [t1, t2, t3, t4].map(function (id) { return toInt_(taskRow(id).order); }).join() === '1,2,3,4' &&
+      [s1, idOf(SA1), idOf(SA2)].map(function (id) { return toInt_(taskRow(id).order); }).join() === '1,2,3');
+
+    // updateTaskStatus: field-whitelisted, doneAt.
+    var stDone = updateTaskStatus_({ token: tok3A, id: s1, status: 'done', title: TEST_PREFIX + 'ignored', assigneeId: s3B });
+    var s1Row = taskRow(s1);
+    check('assignee marks own subtask done: doneAt set, other fields ignored (whitelist)',
+      stDone.ok && s1Row.status === 'done' && !!s1Row.doneAt && s1Row.title === TEST_PREFIX + 'Lyrics to designer' &&
+      s1Row.assigneeId === s3A, s1Row);
+    var stOpen = updateTaskStatus_({ token: tok3A, id: s1, status: 'open' });
+    check('reopening clears doneAt', stOpen.ok && taskRow(s1).doneAt === '' && taskRow(s1).status === 'open', taskRow(s1));
+    check('updateTaskStatus rejects an unknown status', updateTaskStatus_({ token: tok3A, id: s1, status: 'finished' }).error === 'validation-error');
+
+    // Progress math + subtask counter.
+    updateTaskStatus_({ token: tok3O, id: t2, status: 'done' });
+    [s1, idOf(SA1), idOf(SA2)].forEach(function (id) { updateTaskStatus_({ token: tok3O, id: id, status: 'done' }); });
+    var T5 = saveTask_({ token: tok3O, projectId: p1, title: TEST_PREFIX + 'Gone', status: 'done' });
+    deleteTask_({ token: tok3O, id: idOf(T5) });
+    var gP = getProject_({ token: tok3O, id: p1 });
+    var gPt1 = gP.ok ? findById_(gP.tasks, t1) : null;
+    check('progress = done / total over live top-level tasks (subtasks and deleted tasks excluded)',
+      gP.ok && gP.project.done === 1 && gP.project.total === 4 && gP.project.progress === 0.25 && gP.project.canEdit === true, gP.project);
+    check('subtask counter = doneSubtasks of totalSubtasks; parent is not auto-completed',
+      gPt1 && gPt1.totalSubtasks === 3 && gPt1.doneSubtasks === 3 && gPt1.status === 'waiting', gPt1);
+    var lpO = listProjects_({ token: tok3O });
+    var card = lpO.ok ? findById_(lpO.projects, p1) : null;
+    check('project card: progress, x of y, people = owner first + assignees',
+      card && card.done === 1 && card.total === 4 && card.people.length === 2 && card.people[0].id === s3O &&
+      card.people[1].id === s3A && card.ownerName === TEST_PREFIX + 'Owner Three', card);
+
+    // Owner edits the project.
+    var eP = saveProject_({ token: tok3O, id: p1, title: TEST_PREFIX + 'Christmas Eve service', dueDate: day(9), notes: '' });
+    check('owner can edit their project', eP.ok && eP.project.title === TEST_PREFIX + 'Christmas Eve service' &&
+      eP.project.ownerId === s3O && eP.project.dueDate === day(9), eP);
+
+    // getHome This week.
+    var hA = getHome_({ token: tok3A });
+    var hT4 = hA.ok ? findById_(hA.thisWeek.tasks, t4) : null;
+    check('getHome This week lists the caller\'s due/overdue tasks with the project title',
+      hT4 && hT4.overdue === true && hT4.projectId === p1 && hT4.projectTitle === TEST_PREFIX + 'Christmas Eve service' &&
+      hA.thisWeek.today === today && hA.thisWeek.tasks.length <= HOME_TASKS_MAX, hA.thisWeek);
+
+    // Delete cascades.
+    var D1 = deleteTask_({ token: tok3O, id: t1 });
+    var gone = [t1, s1, idOf(SA1), idOf(SA2)].map(taskRow);
+    check('deleteTask soft-deletes the task and its subtasks (rows kept); progress drops them',
+      D1.ok && D1.deleted === 4 && gone.every(function (r) { return !!r.id && !!r.deletedAt; }) &&
+      D1.project.total === 3 && D1.project.done === 1, D1.project);
+    check('deleted task → not-found on status / edit / delete',
+      updateTaskStatus_({ token: tok3O, id: s1, status: 'open' }).error === 'not-found' &&
+      saveTask_({ token: tok3O, id: t1, title: TEST_PREFIX + 'x' }).error === 'not-found' &&
+      deleteTask_({ token: tok3O, id: t1 }).error === 'not-found');
+
+    // Updates scoping (spec Part 4): only project/task rows of projects the caller can see now.
+    saveTask_({ token: tok3E, projectId: p2, title: TEST_PREFIX + 'Elders agenda' });
+    var uA = getUpdates_({ token: tok3A });
+    var uE = getUpdates_({ token: tok3E });
+    check('getUpdates: assignee sees only their projects\' project/task changes',
+      uA.ok && uA.updates.length > 0 && uA.updates.every(function (u) {
+        return u.projectId === p1 && (u.kind === 'project' || u.kind === 'task');
+      }), uA.ok ? uA.updates.length : uA);
+    var uAssigned = uA.ok ? uA.updates.filter(function (u) { return u.action === 'task.add' && u.targetId === t1; })[0] : null;
+    check('getUpdates: newest first; assignment item names who assigned whom; no emails',
+      uA.ok && uA.updates.every(function (u, i, a) { return i === 0 || parseMs_(a[i - 1].at) >= parseMs_(u.at); }) &&
+      uAssigned && uAssigned.assigned === true && uAssigned.personId === s3A &&
+      uAssigned.personName === TEST_PREFIX + 'Assignee Three' && uAssigned.actorName === TEST_PREFIX + 'Owner Three' &&
+      JSON.stringify(uA).indexOf('@') === -1, uAssigned);
+    check('getUpdates: elder sees both projects, and never person/device/design/event rows',
+      uE.ok && uE.updates.some(function (u) { return u.projectId === p2; }) &&
+      uE.updates.some(function (u) { return u.projectId === p1; }) &&
+      uE.updates.every(function (u) { return u.kind === 'project' || u.kind === 'task'; }) && uE.updates.length <= UPDATES_MAX);
+    var logs3 = readTable_('Log').rows.filter(function (r) { return r.projectId === p1; });
+    check('project/task changes logged with projectId; detail never has notes or emails',
+      logs3.length >= 15 && logs3.every(function (r) {
+        return (r.targetType === 'project' || r.targetType === 'task') && r.detail.indexOf('=1+1') === -1 &&
+          r.detail.indexOf('Candles') === -1 && r.detail.indexOf('@') === -1;
+      }), logs3.length);
+
+    // Archiving hides the project everywhere and ends the invitation.
+    var arch = saveProject_({ token: tok3E, id: p1, title: TEST_PREFIX + 'Christmas Eve service', status: 'archived',
+      dueDate: day(9), notes: '' });
+    var lpE2 = listProjects_({ token: tok3E });
+    check('archived project: hidden from lists, Updates and the invitation',
+      arch.ok && lpE2.ok && !findById_(lpE2.projects, p1) && getUpdates_({ token: tok3A }).error === 'forbidden' &&
+      keysOf(me_({ token: tok3A }).areas) === '' &&
+      getUpdates_({ token: tok3E }).updates.every(function (u) { return u.projectId !== p1; }), arch);
+    check('archived project: elders can still open it (to restore), others cannot; its tasks are frozen',
+      getProject_({ token: tok3E, id: p1 }).ok && getProject_({ token: tok3A, id: p1 }).error === 'forbidden' &&
+      saveTask_({ token: tok3E, projectId: p1, title: TEST_PREFIX + 'x' }).error === 'validation-error');
+
     // Safety: no real mail was sent.
     check('all emails captured in TEST_MODE', sentEmails.every(function (m) { return m.to.indexOf(TEST_PREFIX) === 0; }));
   } catch (err) {
@@ -2415,22 +3754,28 @@ function runTests() {
       TEST_MODE = false;
       TEST_CLOCK_OFFSET_MS = 0;
       sentEmails = [];
+      TEST_PC_PAGES = [];
+      TEST_PC_CREDS = null;
+      TEST_PC_FETCHES = [];
+      TEST_MAIL_QUOTA = 1500;
+      try { SpreadsheetApp.flush(); } finally { runLock.releaseLock(); }
     }
   }
 
+  // Every line was already logged as it ran; repeat only the failures next to the summary.
   var passed = results.filter(function (r) { return r.pass; }).length;
   results.forEach(function (r) {
-    Logger.log((r.pass ? 'PASS  ' : 'FAIL  ') + r.name + (r.pass ? '' : '  ' + r.detail));
+    if (!r.pass) Logger.log('FAIL  ' + r.name + '  ' + r.detail);
   });
   var summary = passed + '/' + results.length + ' tests passed';
   Logger.log(summary);
   return summary;
 }
 
-/** Removes every __test__ row from People, Codes, Devices, Log, Projects and Tasks. */
+/** Removes every __test__ row from People, Codes, Devices, Log, Projects, Tasks, DesignRequests and Events. */
 function cleanupTestData_() {
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(30000)) throw new Error('cleanupTestData_: busy');
+  var lock = scriptLock_(30000);   // no-op inside runTests (TEST_MODE), which already holds the script lock
+  if (!lock) throw new Error('cleanupTestData_: busy');
   try {
     var people = readTable_('People');
     var testIds = {};
@@ -2444,7 +3789,8 @@ function cleanupTestData_() {
     // (pastor.* = names used by runs before the Elder role merge, so their leftover Codes are cleaned too.)
     ['member.a', 'member.b', 'elder.c', 'pastor.c', 'member.d', 'nobody', 'inj',
      'elder.p1', 'elder.p1b', 'elder.p2', 'pastor.p1', 'pastor.p1b', 'pastor.p2', 'member.m1', 'member.m2', 'member.m2b', 'new.n1', 'dup.x',
-     'leader.g', 'design.ds', 'design.ds2', 'calendar.cal', 'elder.e'].forEach(function (n) {
+     'leader.g', 'design.ds', 'design.ds2', 'calendar.cal', 'elder.e',
+     'step3.elder', 'step3.owner', 'step3.assignee', 'step3.design', 'step3.optout'].forEach(function (n) {
       testEmailHashes[hmac_('email:' + TEST_PREFIX + n + '@example.test')] = true;
     });
     var isTest = function (v) { return String(v).indexOf(TEST_PREFIX) === 0 || !!testIds[v]; };
@@ -2453,11 +3799,18 @@ function cleanupTestData_() {
     deleteWhere_('Devices', function (r) {
       return isTest(r.personId) || r.label.indexOf(TEST_PREFIX) === 0;
     });
-    deleteWhere_('Log', function (r) {
-      return isTest(r.actorId) || isTest(r.targetId) || isTest(r.affectedPersonId);
+    // Step 3 tests create projects through saveProject (UUID ids, __test__ titles, __test__ owners).
+    var testProjects = {};
+    readTable_('Projects').rows.forEach(function (r) {
+      if (isTest(r.id) || isTest(r.ownerId) || String(r.title).indexOf(TEST_PREFIX) === 0) testProjects[r.id] = true;
     });
-    deleteWhere_('Tasks', function (r) { return r.id.indexOf(TEST_PREFIX) === 0 || r.projectId.indexOf(TEST_PREFIX) === 0; });
-    deleteWhere_('Projects', function (r) { return r.id.indexOf(TEST_PREFIX) === 0; });
+    deleteWhere_('Log', function (r) {
+      return isTest(r.actorId) || isTest(r.targetId) || isTest(r.affectedPersonId) || !!testProjects[r.projectId];
+    });
+    deleteWhere_('Tasks', function (r) {
+      return isTest(r.id) || isTest(r.projectId) || !!testProjects[r.projectId] || String(r.title).indexOf(TEST_PREFIX) === 0;
+    });
+    deleteWhere_('Projects', function (r) { return !!testProjects[r.id]; });
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     if (ss.getSheetByName('DesignRequests')) {
       deleteWhere_('DesignRequests', function (r) {
@@ -2465,16 +3818,33 @@ function cleanupTestData_() {
       });
     }
     if (ss.getSheetByName('Events')) {
-      deleteWhere_('Events', function (r) { return isTest(r.createdBy) || String(r.title).indexOf(TEST_PREFIX) === 0; });
+      deleteWhere_('Events', function (r) {
+        return isTest(r.createdBy) || String(r.title).indexOf(TEST_PREFIX) === 0 ||
+          String(r.externalId || '').indexOf(TEST_PREFIX) === 0;
+      });
     }
   } finally {
-    try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+    try { flush_(); } finally { lock.releaseLock(); }
   }
 }
 
+/**
+ * Deletes every row matching pred in bulk: one deleteRows call per contiguous run, bottom-up so row numbers stay
+ * valid (was one deleteRow per row — the slowest part of runTests).
+ */
 function deleteWhere_(name, pred) {
   var t = readTable_(name);
-  for (var i = t.rows.length - 1; i >= 0; i--) {
-    if (pred(t.rows[i])) t.sheet.deleteRow(t.rows[i]._row);
+  var rows = t.rows.filter(pred).map(function (r) { return r._row; });   // ascending
+  if (!rows.length) return 0;
+  // Sheets refuses to delete every row under the frozen header, so keep spare rows below.
+  if (t.sheet.getMaxRows() - rows.length < 2) t.sheet.insertRowsAfter(t.sheet.getMaxRows(), 50);
+  var i = rows.length - 1;
+  while (i >= 0) {
+    var end = rows[i];
+    var start = end;
+    while (i > 0 && rows[i - 1] === start - 1) { i--; start--; }
+    t.sheet.deleteRows(start, end - start + 1);
+    i--;
   }
+  return rows.length;
 }

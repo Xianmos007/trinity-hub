@@ -1,8 +1,9 @@
 # Trinity Hub API
 
 Single source of truth for the request/response shapes between `app.js` and `gas/Code.gs`.
-Keep all three in lockstep. **Current build: Step 2 + Part 4 pulled forward** (sign-in + roles, Home, Me, People and
-roles, Design requests, Calendar, invitation-only Projects areas — docs/part4-mini-spec.md). Step 3 (Projects screens/actions) is not built yet.
+Keep all three in lockstep. **Current build: Step 3** (sign-in + roles, Home, Me, People and roles, Design requests,
+Calendar with the Planning Center feed, and now Projects, tasks/subtasks, Updates and assignment emails). Step 4 (PWA
+polish) is not built yet.
 
 ## Transport
 
@@ -13,7 +14,9 @@ roles, Design requests, Calendar, invitation-only Projects areas — docs/part4-
 - Body larger than **32 KB** → `validation-error`.
 - `action` must be in the server allowlist (Step 1: `requestCode`, `verifyCode`, `me`, `signOut`; Step 2: `getHome`,
   `updatePreferences`, `listPeopleAdmin`, `savePerson`, `deactivatePerson`, `revokeDevice`; Part 4: `listDesignRequests`,
-  `saveDesignRequest`, `updateDesignStatus`, `deleteDesignRequest`, `listEvents`, `saveEvent`, `deleteEvent`); anything else → `validation-error`.
+  `saveDesignRequest`, `updateDesignStatus`, `deleteDesignRequest`, `listEvents`, `saveEvent`, `deleteEvent`; Step 3:
+  `listDirectory`, `listProjects`, `getProject`, `saveProject`, `saveTask`, `updateTaskStatus`, `deleteTask`,
+  `getUpdates`); anything else → `validation-error`.
 - Every response is JSON: `{ ok: true, ... }` or `{ ok: false, error: "<code>", message?: "..." }`.
   `doPost` has a top-level try/catch, so the server never returns a Google HTML error page on purpose.
   If Google returns HTML anyway, the client's `res.json()` try/catch maps it to `bad-response`.
@@ -23,16 +26,16 @@ roles, Design requests, Calendar, invitation-only Projects areas — docs/part4-
 
 | error | Meaning | Used by |
 |---|---|---|
-| `signed-out` | Token missing, unknown, revoked, expired (90-day sliding / 180-day absolute) or person inactive. Client clears its token and shows sign-in. | `me`, `signOut`, every Step 2 and Part 4 action |
+| `signed-out` | Token missing, unknown, revoked, expired (90-day sliding / 180-day absolute) or person inactive. Client clears its token and shows sign-in. | `me`, `signOut`, every Step 2, Part 4 and Step 3 action |
 | `invalid-code` | Code wrong, malformed, or (indistinguishably) the email isn't an active person. May include `triesLeft`. | `verifyCode` |
 | `code-expired` | Latest code for this email is past 10 minutes, already used, or superseded. | `verifyCode` |
 | `too-many-tries` | 5 wrong tries on the latest code; it is now dead (6th+ try also returns this). | `verifyCode` |
 | `rate-limited` | 60-second resend cooldown, or 3 codes for this email in the last hour. Includes `retryAfterSec`. | `requestCode` |
-| `busy` | Could not get the script lock within 10 s (also: couldn't lock to create a missing DesignRequests/Events tab). Retry. | `requestCode`, `verifyCode`, `signOut`, `updatePreferences`, `savePerson`, `deactivatePerson`, `revokeDevice`, every Part 4 action |
-| `validation-error` | Bad JSON, payload > 32 KB, unknown action, malformed email, or a bad field: empty name, unknown role, non-boolean flag, duplicate email (Step 2); empty title, bad date/time, end before start, bad link, inactive assignee, unknown status (Part 4). May include `field`. | all |
+| `busy` | Could not get the script lock within 10 s (also: couldn't lock to create a missing DesignRequests/Events tab). Retry. | `requestCode`, `verifyCode`, `signOut`, `updatePreferences`, `savePerson`, `deactivatePerson`, `revokeDevice`, every Part 4 action, Step 3 writes |
+| `validation-error` | Bad JSON, payload > 32 KB, unknown action, malformed email, or a bad field: empty name, unknown role, non-boolean flag, duplicate email (Step 2); empty title, bad date/time, end before start, bad link, inactive assignee, unknown status (Part 4); inactive owner/assignee, bad subtask parent, task change in an archived project (Step 3). May include `field`. | all |
 | `server-error` | Unexpected exception caught by doPost's top-level try/catch. Retry. (Not in the spec's canonical list; added as the catch-all.) | all |
-| `forbidden` | Signed in, but the person's **current** roles don't allow it (roles are re-read on every call): not an elder (Step 2 admin), no area role (Part 4), not allowed to edit/delete that request, no elder/calendar role when changing the calendar. `message` says who may. | `listPeopleAdmin`, `savePerson`, `deactivatePerson`, `revokeDevice`, every Part 4 action |
-| `not-found` | The `id` / `deviceId` doesn't exist (or the request/event is soft-deleted). | `savePerson` (edit), `deactivatePerson`, `revokeDevice`, Part 4 edit/status/delete actions |
+| `forbidden` | Signed in, but the person's **current** roles don't allow it (roles are re-read on every call): not an elder (Step 2 admin), no area role (Part 4), not allowed to edit/delete that request, no elder/calendar role when changing the calendar; no Projects access, not part of that project, or not its owner/an elder (Step 3). `message` says who may. | `listPeopleAdmin`, `savePerson`, `deactivatePerson`, `revokeDevice`, every Part 4 and Step 3 action |
+| `not-found` | The `id` / `deviceId` doesn't exist (or the request/event/task is soft-deleted). | `savePerson` (edit), `deactivatePerson`, `revokeDevice`, Part 4 edit/status/delete actions, Step 3 `getProject` and writes |
 | `cannot-remove-last-elder` | The change would leave fewer than 1 active elder (role removal or deactivation). A row still storing the legacy `pastor` role counts as an elder. (Was `cannot-remove-last-pastor` before the Dec 10 Elder role merge.) | `savePerson`, `deactivatePerson` |
 
 Client-only codes (never sent by the server, produced in `app.js`): `network` (fetch threw), `bad-response`
@@ -244,13 +247,21 @@ Success:
   "ok": true,
   "me": { …Me },
   "areas": [ …Area ],
-  "thisWeek": { "dueThisWeek": 3, "waiting": 2 },
+  "thisWeek": { "dueThisWeek": 3, "waiting": 2, "today": "2026-12-10", "tasks": [ …WeekTask ] },
   "topProject": { "id": "…", "title": "…", "dueDate": "2026-12-24", "done": 7, "total": 12, "progress": 0.5833 },
   "device": { …Device }
 }
 ```
 `topProject` is `null` when the person can see no active project. Empty Projects/Tasks tabs give
-`thisWeek: { dueThisWeek: 0, waiting: 0 }` and `topProject: null`.
+`thisWeek: { dueThisWeek: 0, waiting: 0, today, tasks: [] }` and `topProject: null`.
+
+Step 3 addition: `thisWeek.today` (hub-timezone date) and `thisWeek.tasks`, the first 5 of the tasks counted in
+`dueThisWeek`, sorted by due date then title. The client lists them on the This week card (each opens its project) and
+shows "+N more in Projects" when `dueThisWeek` is larger.
+```ts
+WeekTask = { id, projectId, projectTitle, title, parentTitle /* "" for a top-level task */, dueDate, status /* open|waiting */,
+             overdue: boolean /* dueDate < today */ }
+```
 
 Errors: `signed-out`, `server-error`.
 
@@ -449,7 +460,12 @@ explicit role check against the person's **current** roles (→ `forbidden` with
 | Tab | Columns |
 |---|---|
 | **DesignRequests** | id, title, details, neededBy (`YYYY-MM-DD` or ""), requesterId, assigneeId (or ""), status (`open` \| `taken` \| `done`), fileLinks (plain text, one http(s) link per line — no uploads), createdAt, updatedAt, deletedAt (soft delete, "" while live) |
-| **Events** | id, title, date (`YYYY-MM-DD`), startTime (`HH:MM` 24 h or ""), endTime (`HH:MM` or ""), location, notes, createdBy, createdAt, updatedAt, deletedAt (soft delete) |
+| **Events** | id, title, date (`YYYY-MM-DD`), startTime (`HH:MM` 24 h or ""), endTime (`HH:MM` or ""), location, notes, createdBy, createdAt, updatedAt, deletedAt (soft delete), source (`""` = added in the hub, `planningcenter` = synced), externalId (Planning Center event instance id; `""` for hub rows) |
+
+Planning Center feed (Dec 10, 2026): `source` and `externalId` were added after the Events tab went live. `ensureTab_()`
+now also appends **missing trailing headers** to an existing tab (under the script lock, once per execution; existing rows
+read `""` = manual). So the live Sheet picks up the two columns on the first Calendar call or sync — no `initHub` re-run.
+A tab whose existing headers don't match the expected prefix still throws (nothing is overwritten).
 
 `initHub()` now creates all **9** tabs. On an existing Sheet (7 tabs) there is no need to re-run it: the first Part 4 call
 creates a missing DesignRequests / Events tab with its headers (bold, frozen row 1, plain-text columns) via `ensureTab_()`,
@@ -494,8 +510,9 @@ Event = {
   startTime: string,          // "HH:MM" or "" (= all day)
   endTime: string,            // "HH:MM" or ""
   location: string, notes: string,
-  createdBy: string, createdByName: string,
-  createdAt: string, updatedAt: string
+  createdBy: string, createdByName: string,   // both "" for Planning Center events
+  createdAt: string, updatedAt: string,
+  source: "" | "planningcenter"               // "planningcenter" = synced: read-only in the hub, shown with a badge
 }
 ```
 
@@ -576,7 +593,8 @@ Success:
   malformed or impossible date, a reversed range or a longer one → `validation-error` (`field: "from"`). The area-role check
   runs first, so callers without a role still get `forbidden`.
 
-`events`: non-deleted events with `from ≤ date ≤ to`, sorted by `date`, then `startTime` (all-day first), then `createdAt`.
+`events`: non-deleted events with `from ≤ date ≤ to` (hub-added and Planning Center ones alike, each with `source`),
+sorted by `date`, then `startTime` (all-day first), then `createdAt`.
 The response echoes the `from`/`to` window it used. `today` is the date in `Settings.timezone`. `canEdit` = caller is elder
 or calendar (today that is everyone in the area).
 
@@ -596,7 +614,8 @@ Add `"id": "…"` to edit (all fields replaced). Success: `{ "ok": true, "event"
 
 Rules: `title` required (≤ 200). `date` required, a real `YYYY-MM-DD`. Times blank or `HH:MM` (24 h). An end time needs a
 start time; `endTime ≥ startTime` when both are present. `location` ≤ 200, `notes` ≤ 2000. Log: `event.add` / `event.update`,
-targetType `event`, detail = title + date (never notes).
+targetType `event`, detail = title + date (never notes). New events get `source: ""`, `externalId: ""`. Editing a row whose
+`source` is `planningcenter` → `validation-error` "Planning Center events are edited in Planning Center." (nothing written).
 Errors: `validation-error` (`field`: `title`, `date`, `startTime`, `endTime`, `location`, `notes`), `forbidden`, `not-found`, `signed-out`, `busy`.
 
 ### `deleteEvent` (elder, calendar)
@@ -604,7 +623,37 @@ Errors: `validation-error` (`field`: `title`, `date`, `startTime`, `endTime`, `l
 ```json
 { "action": "deleteEvent", "token": "…", "id": "…" }
 ```
-Success: `{ "ok": true, "id": "…" }`. Soft delete. Log: `event.delete`. Errors: `forbidden`, `not-found`, `signed-out`, `busy`.
+Success: `{ "ok": true, "id": "…" }`. Soft delete. Log: `event.delete`. A Planning Center row → `validation-error`
+"Planning Center events are edited in Planning Center." Errors: `validation-error`, `forbidden`, `not-found`, `signed-out`, `busy`.
+
+### Planning Center feed (Cristian, Dec 10, 2026)
+
+Not a client action: Apps Script functions run from the editor or an hourly trigger. Calendar id `121340` (Trinity's one
+Planning Center calendar, "Trinity Community Church") is the named constant `PC_CALENDAR_ID`.
+
+- **Credentials:** Script Properties `PC_APP_ID` and `PC_SECRET` (a Planning Center Personal Access Token). Never in code,
+  docs, fixtures or logs. If either is missing, `syncPlanningCenter()` logs one "skipped" line and returns without error.
+- **`setupPlanningCenterSync()`** (run once): if the credentials are missing it logs how to add them and stops. Otherwise it
+  removes any existing `syncPlanningCenter` triggers, creates one hourly time-driven trigger, runs one sync and logs the counts.
+- **`syncPlanningCenter()`** (hourly): window = today − 7 days through today + 180 days in `Settings.timezone`.
+  `GET https://api.planningcenteronline.com/calendar/v2/calendars/121340/event_instances` with
+  `where[starts_at][gte]`, `where[starts_at][lte]` (one extra UTC day each side), `per_page=100`, `order=starts_at`, header
+  `Authorization: Basic base64(PC_APP_ID:PC_SECRET)`; follows `links.next` until it's gone (cap 50 pages). Only
+  `https://api.planningcenteronline.com/` URLs ever get the header. Instances whose **local** date falls outside the window are
+  ignored. All pages are fetched before any Sheet write; any HTTP/parse error logs one line (status code only) and rethrows
+  (so Apps Script's trigger-failure email reports it), with nothing changed.
+- **Mapping:** title = `name` (one line, ≤ 200; blank → "Untitled event"); date/startTime/endTime = `starts_at`/`ends_at`
+  converted to `Settings.timezone`; `all_day_event` → blank times; an end on a later local date (multi-day) → blank endTime;
+  location = as returned, one line ≤ 200, `null` → ""; notes ""; createdBy ""; source `planningcenter`; externalId = instance id.
+- **Upsert** (inside the script lock, every write through `safeCell_()`): match synced rows by `externalId`; insert new ones
+  (one bulk write); update changed fields (+ `updatedAt`; a previously soft-deleted row that comes back is revived); soft-delete
+  synced rows dated inside the window whose instance wasn't returned. Rows with `source` "" (hub-added) are never read for
+  matching or changed. Synced rows with a `__test__` externalId are invisible to live syncs, and test syncs see only those.
+- **Logging:** one execution-log line per run with counts only (`fetched`, `inserted`, `updated`, `deleted`, `unchanged`).
+  No Log-tab rows (an hourly feed would flood it).
+
+Client: synced events show a small "Planning Center" badge in the Upcoming card, the month day list and the week view, and
+are never tappable to edit (for anyone, editors included). Hub-added events behave as before.
 
 ### Log actions written in Part 4
 
@@ -620,16 +669,212 @@ Success: `{ "ok": true, "id": "…" }`. Soft delete. Log: `event.delete`. Errors
 
 Step 3's `getUpdates` must return only `project` / `task` rows (never design, event or admin logs).
 
+## Step 3 actions: Projects, tasks, Updates, assignment emails
+
+Uses the existing Projects, Tasks and Log tabs (spec Part 5), so there is **no `initHub`/`setupHub` re-run**. Every action
+needs `token` and runs `authenticate(token)` first (→ `signed-out`), then an explicit project permission check against the
+person's **current** roles and the current Projects/Tasks rows. Writes go through `safeCell_()` inside the script lock with
+`SpreadsheetApp.flush()` before release, and each write appends one Log row with `projectId` set. Assignment emails are sent
+**after** the lock is released, in their own try/catch.
+
+### Permissions (spec Part 4, Elder role merge)
+
+| Who | Can |
+|---|---|
+| Elder (incl. stored legacy `pastor`) | Projects access always. Create projects (owner = self or any active person). See and open every non-archived project. Edit any project and its tasks, assign anyone active, delete tasks. Can still open an archived project (to set it back to active). |
+| Project owner | Projects access. Edit their project (title, notes, due date, status, owner) and anything in it; assign any active person; delete tasks. |
+| Assignee (non-editor) | Projects access while they have a live task/subtask in a non-archived project. See only those projects (read-only header). `updateTaskStatus` on tasks/subtasks assigned to them. Add subtasks **under their own top-level task**, assigned to themselves or unassigned. Nothing else. |
+| Everyone else | No Projects/Updates area: `listProjects`, `listDirectory`, `getUpdates` → `forbidden`; `getProject` and every write on a project they aren't in → `forbidden` (`"You aren’t part of this project."`). |
+
+"Visible" project = status isn't `archived` AND (caller is an elder OR owns it OR is assignee of a non-deleted task or
+subtask in it). Being assigned is the invitation: Projects/Updates appear in `areas` on the next `getHome`/`me`.
+
+### Shapes
+
+```ts
+PersonRef = { id: string, name: string, active: boolean }   // never an email
+DirectoryPerson = { id: string, name: string }               // active people only, sorted by name
+
+ProjectSummary = {
+  id, title, notes,
+  ownerId, ownerName, ownerActive: boolean,
+  dueDate: string,                 // "YYYY-MM-DD" or ""
+  status: "active" | "done" | "archived",
+  createdAt, updatedAt,            // UTC ISO
+  done: number, total: number,     // live top-level tasks (subtasks and deleted tasks excluded)
+  progress: number,                // total === 0 ? 0 : done / total
+  people: PersonRef[],             // distinct {owner} ∪ {task/subtask assignees}, owner first
+  mine: boolean,                   // caller owns it or has a live task/subtask in it
+  canEdit: boolean                 // caller is the owner or an elder
+}
+
+Task = {
+  id, projectId, parentId /* "" for top-level */, title, notes,
+  assigneeId /* "" = not assigned */, assigneeName, assigneeActive: boolean,
+  dueDate: string /* "YYYY-MM-DD" or "" */, status: "open" | "waiting" | "done",
+  order: number, doneAt, createdAt, updatedAt,
+  canEdit: boolean,                // full edit + delete (owner/elder)
+  canStatus: boolean               // may call updateTaskStatus (owner/elder, or it's assigned to the caller)
+}
+TopTask = Task & {
+  subtasks: Task[],                // live subtasks, order ASC then createdAt ASC
+  totalSubtasks: number, doneSubtasks: number,   // "x of y" counter; parent status is never auto-completed
+  canAddSubtask: boolean           // owner/elder, or the task is assigned to the caller
+}
+ProjectDetail = { project: ProjectSummary, tasks: TopTask[] }   // returned by getProject and every write
+```
+
+`notifiedAssigneeId` and `deletedAt` are never returned.
+
+### `listDirectory`
+
+Request: `{ "action": "listDirectory", "token": "…" }` → `{ ok: true, people: DirectoryPerson[] }`.
+Needs Projects access (else `forbidden`). Used for the owner picker on a new project (an existing project gets the
+directory from `getProject`).
+
+### `listProjects`
+
+Request: `{ "action": "listProjects", "token": "…" }`
+
+Success:
+```json
+{ "ok": true, "projects": [ …ProjectSummary ], "canCreate": true, "seesAll": true, "today": "2026-12-10" }
+```
+Every **visible** project (active and done; never archived), sorted by `dueDate` (no date last) then newest `updatedAt`.
+The client splits them: **Mine** = active and `mine`; **All** = all active (shown only when `seesAll`, i.e. elders);
+**Done** = status `done`. `canCreate` (elders) shows the + button. Errors: `signed-out`, `forbidden` (no Projects access).
+
+### `getProject`
+
+Request: `{ "action": "getProject", "token": "…", "id": "<projectId>" }`
+
+Success: `{ ok: true, project, tasks, directory: DirectoryPerson[], today }` (`ProjectDetail` + directory + today).
+Errors: `validation-error` (no id), `not-found`, `forbidden` (not visible to the caller — spec Part 8 test "design-team
+person requesting unassigned project refused"). Archived projects open only for their owner and elders.
+
+### `saveProject`
+
+Request (no `id` = create):
+```json
+{ "action": "saveProject", "token": "…", "id": "…?", "title": "Christmas Eve service", "notes": "…",
+  "dueDate": "2026-12-24", "status": "active", "ownerId": "…" }
+```
+Success: `{ ok: true, project, tasks }` (`ProjectDetail`).
+
+- Create: elders only (`forbidden` otherwise). `ownerId` defaults to the caller and must be an active person. `status`
+  defaults to `active`.
+- Edit: owner or elder (`forbidden` otherwise). Every editable field is replaced (send them all; omitted `notes`/`dueDate`
+  become blank; omitted `status`/`ownerId` keep the current value). A changed owner must be active.
+- Validation: title required (≤ 200, one line), notes ≤ 2000, `dueDate` a real `YYYY-MM-DD` or blank, `status` in
+  `active | done | archived`. Setting `archived` hides it from every list, Home and Updates, and ends invitations that
+  depended on it.
+
+### `saveTask`
+
+Request (no `id` = create; `projectId` required on create; `parentId` makes it a subtask):
+```json
+{ "action": "saveTask", "token": "…", "id": "…?", "projectId": "…", "parentId": "…?", "title": "Service slides",
+  "notes": "", "assigneeId": "…", "dueDate": "2026-12-20", "status": "open" }
+```
+Success: `{ ok: true, project, tasks, task: Task, email: "none" | "sent" | "off" | "paused" | "failed" }`.
+
+- Owner/elder: create and edit any task or subtask; assignee may be any **active** person or `""`. An unchanged inactive
+  assignee may stay on an edit.
+- Non-editor: may only **create a subtask** whose parent is a top-level task in that project assigned to them, with
+  `assigneeId` = themselves or `""` → else `forbidden` (spec Part 8 test "non-editor assignee assigning subtask to outsider
+  refused"). Editing any task → `forbidden` (use `updateTaskStatus`).
+- Subtasks are one level deep (spec Part 5): parent must exist, be live, be top-level, be in the same project, not be the
+  task itself, and a task that has subtasks can't be moved under another task → `validation-error` `field: "parentId"`.
+  On edit an omitted `parentId` keeps the current one.
+- `order` = max + 1 within (projectId, parentId) on create or when the parent changes. `doneAt` is set when the status
+  becomes `done` and cleared when it leaves `done`. Archived project → `validation-error`.
+- `email` reports the assignment email (spec Part 7): `none` (no new assignee to notify: unassigned, self-assigned, or the
+  same person as `notifiedAssigneeId`), `off` (assignee has assignment emails off), `paused` (daily email quota < 300
+  left, or Google wouldn't report it), `sent`, `failed` (send threw; the task is still saved).
+
+### `updateTaskStatus`
+
+Request: `{ "action": "updateTaskStatus", "token": "…", "id": "<taskId>", "status": "done" }`
+
+Success: `{ ok: true, project, tasks, task }`. Field-whitelisted: only `status` (and `doneAt`, `updatedAt`) change; any
+other payload field is ignored. Allowed for the task's assignee, the project owner and elders (`forbidden` otherwise).
+Deleted task (or a subtask of a deleted task) → `not-found`; archived project → `validation-error`. No email.
+The client uses it for the optimistic round checks (flip immediately, revert + toast on error).
+
+### `deleteTask`
+
+Request: `{ "action": "deleteTask", "token": "…", "id": "<taskId>" }` → `{ ok: true, project, tasks, deleted: n }`.
+Owner or elder only. Soft delete: sets `deletedAt` on the task and all of its subtasks (`deleted` counts them). Rows are
+kept; deleted tasks leave every list, count, progress figure and visibility check.
+
+### `getUpdates`
+
+Request: `{ "action": "getUpdates", "token": "…" }`
+
+Success:
+```json
+{ "ok": true, "today": "2026-12-10", "updates": [ {
+  "id": "…", "at": "2026-12-10T15:04:05.000Z", "action": "task.add", "kind": "task",
+  "targetId": "…", "projectId": "…", "projectTitle": "Christmas Eve service", "title": "Service slides",
+  "subtask": false, "status": "open", "assigned": true, "unassigned": false, "ownerChanged": false,
+  "actorId": "…", "actorName": "…", "personId": "…", "personName": "…" } ] }
+```
+Reads only the last 500 Log rows; keeps rows with `targetType` `project` or `task` whose `projectId` is visible to the
+caller **now** (so archiving a project, or losing your last task in it, removes its history from your feed); returns the
+newest 50. Never returns person, device, settings, design or event rows, and never an email. Names and the current
+task/project title are resolved at read time (the logged title is the fallback for a task row that no longer exists).
+`personId`/`personName` = the project owner (project rows) or the task's assignee (task rows), "" if none.
+Needs Projects access (else `forbidden`). The client groups items by the phone's day and links each to `#project/{id}`.
+
+### Assignment emails (spec Part 7)
+
+Sent by `saveTask` after the Sheet write (outside the lock) when **all** hold: `assigneeId` is non-empty, isn't the
+caller, differs from the stored `notifiedAssigneeId`, the assignee is active with `assignmentEmails` on, and
+`MailApp.getRemainingDailyQuota() >= 300` (below that, assignment emails pause so sign-in codes keep working).
+`notifiedAssigneeId` is **always** set to `assigneeId` on save (even for self-assign, opt-out or paused quota) and cleared
+to `""` on unassign, so a later unrelated edit or status change never sends a surprise email. Errors are caught and
+logged; they never fail the save. In `TEST_MODE` the email goes to `sentEmails[]` and the quota comes from
+`TEST_MAIL_QUOTA`.
+
+- Subject: `New task: {task title}`
+- Body: greeting, "{assigner} assigned you a task in {app name}.", `Project:`, `Task:`, `Part of:` (subtasks), `Due:`,
+  `Assigned by:`, then "Open {app name} from your Home Screen to view this task (or open in browser:
+  {app_url}#project/{projectId})."
+- Link base: `Settings.app_url` when it is an `https://` page URL; if it is blank, malformed, or the Apps Script `/exec`
+  URL, the fallback `https://xianmos007.github.io/trinity-hub/` is used — no Sheet edit needed.
+
+### Log actions written in Step 3
+
+All with `projectId` set. `detail` = `;`-separated tokens, then `title=…` last (never notes, emails, codes or tokens).
+`affectedPersonId` = the project owner (project rows) or the task's assignee (task rows).
+
+| action | targetType | detail tokens |
+|---|---|---|
+| `project.add` | `project` | `status=…`, `owner` (owner isn't the creator) |
+| `project.update` | `project` | `status=…` (changed), `owner` (changed), `due` (changed) |
+| `task.add` | `task` | `subtask`, `status=…`, `assigned` |
+| `task.update` | `task` | `subtask`, `status=…` (changed), `assigned` / `unassigned` (changed) |
+| `task.status` | `task` | `subtask`, `status=…` |
+| `task.delete` | `task` | `subtask`, `subtasks=n` (cascade) |
+
 ## Client routes
 
-Hash routes: `#home`, `#projects`, `#updates`, `#me`, `#people`, `#design`, `#calendar`. Any other hash (e.g. Step 3's
-`#project/{id}`) shows Home without rewriting the hash, so it survives sign-in. Guards (the server refuses anyway):
+Hash routes: `#home`, `#projects`, `#project/{id}`, `#updates`, `#me`, `#people`, `#design`, `#calendar`. Any unknown
+hash shows Home. The hash is not rewritten while signed out, so `#project/{id}` (the assignment email link) survives
+sign-in and opens the project afterwards. Guards (the server refuses anyway):
 - `#people`: people who aren't elders are redirected to `#me`.
-- `#projects`, `#updates`, `#design`, `#calendar`: redirected to `#home` unless `areas` includes `projects`, `updates`,
-  `design_requests`, `calendar` respectively.
+- `#projects`, `#project/{id}`, `#updates`, `#design`, `#calendar`: redirected to `#home` unless `areas` includes
+  `projects`, `projects`, `updates`, `design_requests`, `calendar` respectively. `#project` with no id shows `#projects`.
 
 The Projects and Updates tabs in the bottom bar are drawn only when `areas` includes them. Home tiles: Projects, Design requests
-and Calendar are live when present; the rest are "Coming soon". Projects and Updates are still empty-state placeholders until Step 3.
+and Calendar are live when present; the rest are "Coming soon". The This week card's top project links to `#project/{id}`.
+
+Step 3 screens: Projects list (Mine / All (elders) / Done segments, + for elders, cards with due date, owner, progress bar,
+avatar stack and "x of y"), project detail (dark header with owner, people count, progress and Edit for owner/elders; task
+cards with round check, due date, Waiting pill, assignee initials; tap to expand subtasks, notes, assignee chip, Edit/Details
+and Add subtask), bottom sheets for project and task/subtask (non-editor assignees get a read-only summary + status
+only, and Add subtask under their own task with a "Not assigned / you" picker), and Updates grouped by day. Round checks are
+optimistic (flip now, revert + toast on error); submit buttons disable with a spinner while saving.
 
 ## Client storage (localStorage, all namespaced `trinity_hub_v1_`)
 
@@ -668,10 +913,32 @@ design and calendar lists (empty states). Calendar view fix: `&view=week` opens 
 Month). The mock `listEvents` honours `from`/`to` like the server. Two extra fixtures sit outside the default window (20 days
 back, 75 days ahead), so paging to those months shows the range fetch.
 
+Planning Center feed: three calendar fixtures are `source: "planningcenter"` ("Sunday worship" in 2 days, "Choir rehearsal"
+in 4, "Christmas Eve services" in 12, with a placeholder long address), so `&screen=calendar` shows the badge in the
+Upcoming card, the month day list and `&view=week`. They aren't tappable; the mock `saveEvent`/`deleteEvent` refuse them like
+the server.
+
+Step 3 additions: in-memory fixtures for all eight Projects actions with the same permission rules as the server
+(5 placeholder projects — 4 active, 1 done — and 16 tasks/subtasks with dates relative to today, plus Log rows behind
+Updates). Screens: `&screen=projects`, `&screen=project` (opens "Christmas Eve service"; `&project=mock-project-2` etc.
+picks another), `&screen=updates`. Who you are matters: `&as=elder` sees All and can create/edit; `&as=member` ("Team
+Member", no roles) is invited through two tasks, sees only those projects read-only, can tick their own tasks and add
+subtasks under "Greeters and ushers"; `&as=design` / `&as=calendar` are uninvited (no Projects/Updates tabs or tile; fixtures
+reset on reload, so the invitation itself is checked by runTests and on the phone). Other switches:
+`&empty=1` (empty lists, empty Updates, empty This week), `&fail=status` (`updateTaskStatus` answers `busy` to see the
+optimistic check revert + toast), `&quota=low` (assignment emails come back `paused`).
+
 ## Tests (`runTests()` in gas/Code.gs)
 
 Run from the Apps Script editor. `TEST_MODE = true` routes every email into `sentEmails[]` (no quota used);
 a test clock offset simulates time passing. All test rows use the `__test__` prefix and `cleanupTestData_()` runs in `finally`.
+
+Speed (Dec 10, 2026): `runTests()` takes the real script lock **once** for the whole run (the live app's writes wait or get
+`busy` meanwhile; reads keep working). While `TEST_MODE` is on, the lock wrapper (`scriptLock_`) and flush wrapper (`flush_`)
+used by `withLock_`, `authenticate`, `ensureTab_` and `cleanupTestData_` are no-ops; live they are the real `tryLock` and
+`SpreadsheetApp.flush()` before every release, exactly as before. `cleanupTestData_()` deletes matching rows with one
+`deleteRows` per contiguous run instead of one `deleteRow` per row. Each PASS/FAIL line is logged as soon as it is known;
+the end repeats any failures and the `N/M tests passed` summary.
 
 Step 1 cases (implemented): wrong code · expired code · 6th try blocked · 4th code/hr rate-limited (plus 60 s cooldown) ·
 prior code invalidated on resend · revoked token rejected · deactivated user token rejected · formula-injection string
@@ -716,6 +983,15 @@ elder and by calendar works · elder can edit any event · `listEvents` excludes
 range returns an event inside it and not one outside it · half/reversed/malformed/over-long ranges → `validation-error` ·
 a range call without an area role is still `forbidden` · event logs carry no notes.
 
+Planning Center feed cases (implemented; `fetchJson_` serves fixture pages in `TEST_MODE`, credentials are fake
+placeholders, no network): first sync inserts 3 mapped events across 2 pages (query has `per_page=100` and the encoded
+`where[starts_at][gte]`; source/externalId set, createdBy/notes blank) · times converted to `Settings.timezone` (expected
+values computed independently from the zone offset; includes an instance whose UTC date differs from its local date),
+all-day → blank times, `null` location → blank · `listEvents` returns `source` for synced and manual rows · `saveEvent` and
+`deleteEvent` refuse a synced row (`validation-error`, row unchanged) · second sync updates a changed title (same row id),
+soft-deletes a vanished instance, leaves an unchanged one alone · a manual row is byte-for-byte untouched by both syncs ·
+missing credentials → skipped, no fetch, no writes.
+
 Changed Step 1/2 expectations (required by the Part 4 areas rule, nothing else changed): a design-only person signing in now
 gets `design_requests` only (was `projects,design_requests`); a no-role person with no project gets `areas: []` (was
 `[projects]`); `roleAreas` "Everyone" lists Projects + Updates as `inviteOnly`.
@@ -725,5 +1001,30 @@ Test isolation: while `TEST_MODE` is on, the last-elder guard counts only `__tes
 Events rows from `__test__` people with `__test__` titles; `cleanupTestData_()` removes them along with `__test__` People,
 Codes, Devices and Log rows. `runTests()` first creates the DesignRequests / Events tabs if they're missing.
 
-Pending for Step 3 (project suite, not built yet): design-team person requesting unassigned project refused ·
-non-editor assignee assigning subtask to outsider refused · duplicate assignment email suppressed.
+Step 3 cases (implemented; same TEST_MODE speed discipline — no per-call lock/flush, bulk cleanup; projects created
+through `saveProject` get UUID ids, so `cleanupTestData_()` also removes projects with a `__test__` title or owner and
+their tasks and Log rows): uninvited person refused by `listProjects` / `listDirectory` / `getUpdates` · non-elder
+creating a project refused · `saveProject` validation (title, date, status, inactive owner) · elder creates a project for
+an owner (progress 0) and defaults owner to self · owning a project is an invitation · **design-team person requesting a
+project they're not in → `forbidden`**, also for a member and for an owner asking for another project; unknown id →
+`not-found` · **assignment email** sent to the assignee with subject, project, assigner and `#project/{id}` link; link
+base is `Settings.app_url` or the GitHub Pages fallback, never the `/exec` URL · `notifiedAssigneeId` set on assign; task
+notes formula stored as text · **duplicate assignment email suppressed** (edit and status change with the same assignee) ·
+being assigned is the invitation (areas gain projects/updates) · assignee `listProjects` shows only their project, marked
+mine, can't create; elder sees all and can create · assignee `getProject`: read-only project, own task `canStatus` +
+`canAddSubtask`, no `canEdit` · directory is active `{id, name}` only, no emails · no email for self-assign or an
+opted-out assignee (but `notifiedAssigneeId` still set) · unassigning clears `notifiedAssigneeId` · **quota guard**: under
+300 left the email pauses, the task still saves, `notifiedAssigneeId` still set · reassigning emails the new person once ·
+inactive assignee and bad title/date/status rejected · **subtask rules** (no subtask of a subtask, parent in another
+project, own parent, reparenting a task that has subtasks) · non-editor assignee adds subtasks under their own task (to
+self or unassigned) · **non-editor assignee assigning a subtask to an outsider refused**, nothing written, outsider stays
+uninvited · non-editor can't add top-level tasks, subtasks on others' tasks, edit, delete, change others' status or edit the
+project · outsider can't touch the project · `order` sequential per (project, parent) · `updateTaskStatus` whitelist and
+`doneAt` set/cleared, bad status rejected · **progress math** = done / total over live top-level tasks (subtasks and
+deleted excluded) · subtask counter, parent not auto-completed · project card `people` owner-first + assignees, "x of y" ·
+owner edits their project · `getHome` This week lists the caller's overdue task with its project · `deleteTask` cascades
+to subtasks (rows kept), progress drops them, deleted → `not-found` · **Updates scoping**: assignee sees only their
+project's project/task rows, newest first, assignment item names actor and assignee, no emails; elder sees both test
+projects and never admin/design/event rows · Log rows carry `projectId`, no notes or emails in `detail` · archiving hides
+the project from lists and Updates and ends the invitation; elders can still open it, others can't, its tasks are frozen
+· every captured email went to a `__test__` address.

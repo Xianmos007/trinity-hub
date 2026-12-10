@@ -1,4 +1,5 @@
-/* Trinity Hub — front end (Step 1: sign-in; Step 2: Home, Me, People and roles, tab bar).
+/* Trinity Hub — front end (Step 1: sign-in; Step 2: Home, Me, People and roles, tab bar; Part 4: Design requests,
+   Calendar; Step 3: Projects list + detail, tasks/subtasks, Updates, This week tasks).
    API shapes: docs/api.md. All user-supplied text is rendered with textContent only. */
 (function () {
   "use strict";
@@ -92,8 +93,8 @@
     { key: "calendar", title: "Calendar", roles: ["elder", "calendar"], state: "built" },
     { key: "journey_class", title: "Journey Class", roles: ["elder"], state: "soon" }
   ];
-  // Mock people "invited" to a project (assigned a task). The design and calendar mock people are not.
-  const MOCK_INVITED = { "mock-person-5": true };
+  // Invitation (Projects/Updates for non-elders) is computed from the project fixtures like the server does: owning a
+  // non-archived project or having a live task in one. "Team Member" starts invited; the design and calendar people don't.
   const MOCK_DAY = 24 * 60 * 60 * 1000;
   const mockIso = function (daysAgo) { return new Date(Date.now() - daysAgo * MOCK_DAY).toISOString(); };
   function mockDevice(id, label, created, seen, revoked, current) {
@@ -127,7 +128,7 @@
   /** Areas for a person (personId) or, with forRoleTable, the "What each role sees" view (inviteOnly flags). */
   function mockAreasFor(roles, personId, forRoleTable) {
     const auto = mockHas(roles, ["elder"]);
-    const access = auto || !!MOCK_INVITED[personId] || !!forRoleTable;
+    const access = auto || (!!personId && mockInvited(personId)) || !!forRoleTable;
     return MOCK_AREA_CONFIG.filter(function (a) {
       return a.invite ? access : mockHas(roles, a.roles);
     }).map(function (a) {
@@ -165,10 +166,15 @@
       location: "Youth room", notes: "Pizza at 6:30, games after." },
     { id: "mock-event-4", title: "Decorating the sanctuary", date: mockYmd(1), startTime: "", endTime: "",
       location: "Sanctuary", notes: "" },
+    // Planning Center feed: source "planningcenter" = synced (badge, not editable). Placeholder address, not a real one.
     { id: "mock-event-5", title: "Choir rehearsal", date: mockYmd(4), startTime: "19:00", endTime: "",
-      location: "", notes: "" },
+      location: "", notes: "", source: "planningcenter", createdBy: "" },
     { id: "mock-event-6", title: "Christmas Eve services", date: mockYmd(12), startTime: "17:00", endTime: "20:15",
-      location: "Sanctuary", notes: "Two services: 5:00 and 7:00." },
+      location: "Sample Church - 100 Example Avenue, Sample City, FL 00000", notes: "",
+      source: "planningcenter", createdBy: "" },
+    { id: "mock-event-10", title: "Sunday worship", date: mockYmd(2), startTime: "10:30", endTime: "12:00",
+      location: "Sample Church - 100 Example Avenue, Sample City, FL 00000", notes: "",
+      source: "planningcenter", createdBy: "" },
     // -20 and +75 are outside the default window (today − 7 … +62): they load only when you page to that month/week.
     { id: "mock-event-7", title: "Volunteer thank-you dinner", date: mockYmd(-20), startTime: "18:00", endTime: "20:00",
       location: "Fellowship hall", notes: "" },
@@ -176,7 +182,176 @@
       location: "Retreat center", notes: "" },
     { id: "mock-event-9", title: "Baptism Sunday", date: mockYmd(75), startTime: "10:30", endTime: "12:00",
       location: "Sanctuary", notes: "" }
-  ].map(function (e, i) { return Object.assign({ createdBy: "mock-person-4", createdAt: mockIso(20 - i), updatedAt: mockIso(5) }, e); });
+  ].map(function (e, i) {
+    return Object.assign({ createdBy: "mock-person-4", createdAt: mockIso(20 - i), updatedAt: mockIso(5), source: "" }, e);
+  });
+
+  // Step 3 fixtures: projects, tasks/subtasks and the Log rows behind Updates (placeholders; dates relative to today).
+  // Assignees are Lead Elder, Sample Elder and Team Member only, so the design/calendar people stay uninvited.
+  const mockProjects = MOCK_EMPTY ? [] : [
+    { id: "mock-project-1", title: "Christmas Eve service", notes: "Two services. Candles at the late one.",
+      ownerId: "mock-person-1", dueDate: mockYmd(5), status: "active" },
+    { id: "mock-project-2", title: "Advent sermon graphics", notes: "", ownerId: "mock-person-2", dueDate: mockYmd(11),
+      status: "active" },
+    { id: "mock-project-3", title: "Community Groups launch", notes: "", ownerId: "mock-person-1", dueDate: mockYmd(32),
+      status: "active" },
+    { id: "mock-project-4", title: "Fall retreat recap", notes: "", ownerId: "mock-person-2", dueDate: mockYmd(-30),
+      status: "done" },
+    { id: "mock-project-5", title: "Elders planning day", notes: "", ownerId: "mock-person-2", dueDate: "", status: "active" }
+  ].map(function (p, i) { return Object.assign({ createdAt: mockIso(30 - i), updatedAt: mockIso(i) }, p); });
+  const mockTasks = MOCK_EMPTY ? [] : [
+    ["mock-task-1", "mock-project-1", "", "Order candles", "mock-person-2", mockYmd(-3), "done"],
+    ["mock-task-2", "mock-project-1", "", "Service slides", "mock-person-1", mockYmd(2), "open"],
+    ["mock-task-3", "mock-project-1", "mock-task-2", "Lyrics to the designer", "mock-person-1", "", "done"],
+    ["mock-task-4", "mock-project-1", "mock-task-2", "Sermon title slide", "mock-person-2", "", "open"],
+    ["mock-task-5", "mock-project-1", "mock-task-2", "Final check", "", "", "open"],
+    ["mock-task-6", "mock-project-1", "", "Volunteer schedule", "mock-person-1", mockYmd(4), "waiting"],
+    ["mock-task-7", "mock-project-1", "", "Print programs", "mock-person-1", mockYmd(-1), "open"],
+    ["mock-task-8", "mock-project-1", "", "Greeters and ushers", "mock-person-5", mockYmd(3), "open"],
+    ["mock-task-9", "mock-project-1", "mock-task-8", "Text the greeters", "mock-person-5", mockYmd(1), "open"],
+    ["mock-task-10", "mock-project-2", "", "Week 4 graphic", "mock-person-2", mockYmd(6), "open"],
+    ["mock-task-11", "mock-project-2", "", "Week 3 graphic", "mock-person-2", mockYmd(-2), "done"],
+    ["mock-task-12", "mock-project-3", "", "Leader training night", "mock-person-1", mockYmd(20), "open"],
+    ["mock-task-13", "mock-project-3", "", "Sign-up page", "mock-person-5", mockYmd(12), "done"],
+    ["mock-task-14", "mock-project-3", "", "Host welcome emails", "mock-person-6", mockYmd(25), "open"],
+    ["mock-task-15", "mock-project-4", "", "Photos to the slideshow", "mock-person-2", mockYmd(-31), "done"],
+    ["mock-task-16", "mock-project-5", "", "Budget draft", "mock-person-2", mockYmd(9), "open"]
+  ].map(function (r, i) {
+    return { id: r[0], projectId: r[1], parentId: r[2], title: r[3], notes: i === 1 ? "Both services. Lyrics in the shared folder." : "",
+      assigneeId: r[4], notifiedAssigneeId: r[4], dueDate: r[5], status: r[6], order: i + 1,
+      doneAt: r[6] === "done" ? mockIso(1) : "", deletedAt: "", createdAt: mockIso(20 - i * 0.1), updatedAt: mockIso(1) };
+  });
+  // Updates rows, newest first after sorting. kind/action/tokens mirror the server's getUpdates items.
+  const mockLog = MOCK_EMPTY ? [] : [
+    { at: mockIso(0.02), actorId: "mock-person-2", action: "task.add", kind: "task", targetId: "mock-task-7",
+      projectId: "mock-project-1", personId: "mock-person-1", assigned: true, status: "open" },
+    { at: mockIso(0.2), actorId: "mock-person-5", action: "task.status", kind: "task", targetId: "mock-task-13",
+      projectId: "mock-project-3", personId: "mock-person-5", status: "done" },
+    { at: mockIso(0.8), actorId: "mock-person-1", action: "task.status", kind: "task", targetId: "mock-task-6",
+      projectId: "mock-project-1", personId: "mock-person-1", status: "waiting" },
+    { at: mockIso(1.4), actorId: "mock-person-1", action: "task.add", kind: "task", targetId: "mock-task-9",
+      projectId: "mock-project-1", personId: "mock-person-5", assigned: true, subtask: true, status: "open" },
+    { at: mockIso(2), actorId: "mock-person-1", action: "task.update", kind: "task", targetId: "mock-task-8",
+      projectId: "mock-project-1", personId: "mock-person-5", assigned: true },
+    { at: mockIso(3), actorId: "mock-person-2", action: "project.add", kind: "project", targetId: "mock-project-5",
+      projectId: "mock-project-5", personId: "mock-person-2", status: "active" },
+    { at: mockIso(4), actorId: "mock-person-2", action: "project.add", kind: "project", targetId: "mock-project-2",
+      projectId: "mock-project-2", personId: "mock-person-2", status: "active" },
+    { at: mockIso(6), actorId: "mock-person-2", action: "project.update", kind: "project", targetId: "mock-project-4",
+      projectId: "mock-project-4", personId: "mock-person-2", status: "done" }
+  ].map(function (u, i) { return Object.assign({ id: "mock-log-" + i, subtask: false, status: "", assigned: false, unassigned: false, ownerChanged: false, title: "" }, u); });
+
+  function mockLiveTasks() { return mockTasks.filter(function (t) { return !t.deletedAt; }); }
+  function mockProject(id) { return mockProjects.filter(function (p) { return p.id === id; })[0] || null; }
+  function mockTask(id) { return mockLiveTasks().filter(function (t) { return t.id === id; })[0] || null; }
+  function mockInvited(personId) {
+    const live = {};
+    let yes = false;
+    mockProjects.forEach(function (p) {
+      if (p.status === "archived") return;
+      live[p.id] = true;
+      if (p.ownerId === personId) yes = true;
+    });
+    return yes || mockLiveTasks().some(function (t) { return t.assigneeId === personId && live[t.projectId]; });
+  }
+  function mockCanEditProject(p, me) { return p.ownerId === me.id || mockHas(me.roles, ["elder"]); }
+  function mockCanSeeProject(p, me) {
+    if (p.status === "archived") return false;
+    if (mockHas(me.roles, ["elder"]) || p.ownerId === me.id) return true;
+    return mockLiveTasks().some(function (t) { return t.projectId === p.id && t.assigneeId === me.id; });
+  }
+  function mockCanOpenProject(p, me) { return mockCanSeeProject(p, me) || (p.status === "archived" && mockCanEditProject(p, me)); }
+  function mockProjectTasks(pid) {
+    const mine = mockLiveTasks().filter(function (t) { return t.projectId === pid; });
+    const tops = {};
+    mine.forEach(function (t) { if (!t.parentId) tops[t.id] = true; });
+    return mine.filter(function (t) { return !t.parentId || tops[t.parentId]; })
+      .sort(function (a, b) { return (a.order - b.order) || (a.createdAt < b.createdAt ? -1 : 1); });
+  }
+  function mockRef(id) {
+    const p = mockPerson(id);
+    return { id: id, name: p ? p.name : "Unknown", active: !!(p && p.active) };
+  }
+  function mockSummary(p, me) {
+    const tasks = mockProjectTasks(p.id);
+    const top = tasks.filter(function (t) { return !t.parentId; });
+    const done = top.filter(function (t) { return t.status === "done"; }).length;
+    const ids = [p.ownerId];
+    tasks.forEach(function (t) { if (t.assigneeId && ids.indexOf(t.assigneeId) === -1) ids.push(t.assigneeId); });
+    const owner = mockRef(p.ownerId);
+    return Object.assign(mockClone(p), {
+      ownerName: owner.name, ownerActive: owner.active, done: done, total: top.length,
+      progress: top.length ? done / top.length : 0, people: ids.map(mockRef),
+      mine: p.ownerId === me.id || tasks.some(function (t) { return t.assigneeId === me.id; }),
+      canEdit: mockCanEditProject(p, me)
+    });
+  }
+  function mockPublicTask(t, me, canEdit) {
+    const a = t.assigneeId ? mockPerson(t.assigneeId) : null;
+    const o = mockClone(t);
+    delete o.notifiedAssigneeId;
+    delete o.deletedAt;
+    return Object.assign(o, {
+      assigneeName: a ? a.name : (t.assigneeId ? "Unknown" : ""), assigneeActive: !!(a && a.active),
+      canEdit: canEdit, canStatus: canEdit || (!!t.assigneeId && t.assigneeId === me.id)
+    });
+  }
+  function mockDetail(p, me) {
+    const canEdit = mockCanEditProject(p, me);
+    const tasks = mockProjectTasks(p.id);
+    const top = tasks.filter(function (t) { return !t.parentId; }).map(function (t) {
+      const o = mockPublicTask(t, me, canEdit);
+      o.subtasks = tasks.filter(function (s) { return s.parentId === t.id; }).map(function (s) { return mockPublicTask(s, me, canEdit); });
+      o.totalSubtasks = o.subtasks.length;
+      o.doneSubtasks = o.subtasks.filter(function (s) { return s.status === "done"; }).length;
+      o.canAddSubtask = canEdit || (!!t.assigneeId && t.assigneeId === me.id);
+      return o;
+    });
+    return { ok: true, project: mockSummary(p, me), tasks: top };
+  }
+  function mockDirectory() {
+    return mockPeople.filter(function (p) { return p.active; }).map(function (p) { return { id: p.id, name: p.name }; })
+      .sort(function (a, b) { return a.name.localeCompare(b.name); });
+  }
+  function mockLogAdd(me, action, kind, targetId, projectId, personId, extra) {
+    mockLog.push(Object.assign({ id: "mock-log-" + (++mockSeq), at: new Date().toISOString(), actorId: me.id, action: action,
+      kind: kind, targetId: targetId, projectId: projectId, personId: personId || "", subtask: false, status: "",
+      assigned: false, unassigned: false, ownerChanged: false, title: "" }, extra || {}));
+  }
+  /** getHome's thisWeek + topProject from the fixtures (same rules as the server). */
+  function mockThisWeek(me) {
+    const today = mockYmd(0);
+    const limit = mockYmd(7);
+    const active = {};
+    mockProjects.forEach(function (p) { if (p.status === "active") active[p.id] = p; });
+    let due = 0;
+    let waiting = 0;
+    const list = [];
+    mockLiveTasks().forEach(function (t) {
+      if (t.assigneeId !== me.id || !active[t.projectId] || t.status === "done") return;
+      const parent = t.parentId ? mockTask(t.parentId) : null;
+      if (t.parentId && !parent) return;
+      if (t.status === "waiting") waiting++;
+      if (parent && parent.status === "done") return;
+      if (t.dueDate && t.dueDate <= limit) {
+        due++;
+        list.push({ id: t.id, projectId: t.projectId, projectTitle: active[t.projectId].title, title: t.title,
+          parentTitle: parent ? parent.title : "", dueDate: t.dueDate, status: t.status, overdue: t.dueDate < today });
+      }
+    });
+    list.sort(function (a, b) { return a.dueDate < b.dueDate ? -1 : a.dueDate > b.dueDate ? 1 : a.title.localeCompare(b.title); });
+    let top = null;
+    Object.keys(active).forEach(function (id) {
+      const p = active[id];
+      if (!mockCanSeeProject(p, me)) return;
+      if (!top || (p.dueDate && (!top.dueDate || p.dueDate < top.dueDate))) top = p;
+    });
+    const s = top ? mockSummary(top, me) : null;
+    return {
+      thisWeek: { dueThisWeek: due, waiting: waiting, today: today, tasks: list.slice(0, 5) },
+      topProject: s ? { id: s.id, title: s.title, dueDate: s.dueDate, done: s.done, total: s.total, progress: s.progress } : null
+    };
+  }
 
   function mockPublicDesign(r, me) {
     const req = mockPerson(r.requesterId);
@@ -190,7 +365,7 @@
   }
   function mockPublicEvent(e) {
     const by = mockPerson(e.createdBy);
-    return Object.assign(mockClone(e), { createdByName: by ? by.name : "Unknown" });
+    return Object.assign(mockClone(e), { createdByName: by ? by.name : (e.source === "planningcenter" ? "" : "Unknown") });
   }
   function mockLinks(v) {
     const lines = String(v || "").split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
@@ -242,15 +417,14 @@
       case "getHome": {
         const me = mockAuth(body);
         if (!me) return SIGNED_OUT;
-        const empty = params.get("empty") === "1";
         const dev = me.devices.filter(function (d) { return d.current; })[0] || mockDevice("mock-dev-x", "Browser", 1, 0);
+        const wk = mockThisWeek(me); // &empty=1 empties the fixtures, so this is zeros / null then
         return {
           ok: true,
           me: mockPublicMe(me),
           areas: mockAreasFor(me.roles, me.id),
-          thisWeek: empty ? { dueThisWeek: 0, waiting: 0 } : { dueThisWeek: 3, waiting: 2 },
-          topProject: empty ? null
-            : { id: "mock-project-1", title: "Christmas Eve service", dueDate: "2026-12-24", done: 7, total: 12, progress: 7 / 12 },
+          thisWeek: wk.thisWeek,
+          topProject: wk.topProject,
           device: { id: dev.id, label: dev.label, createdAt: dev.createdAt, lastSeenAt: dev.lastSeenAt, revoked: false }
         };
       }
@@ -447,6 +621,8 @@
         if (!canEdit) return { ok: false, error: "forbidden", message: "Only elders and the calendar team can add or change events." };
         const NOT_FOUND = { ok: false, error: "not-found", message: "That event was not found. It may have been deleted." };
         const live = function (id) { return mockEvents.filter(function (e) { return e.id === id && !e.deletedAt; })[0] || null; };
+        const PC_READONLY = { ok: false, error: "validation-error", message: "Planning Center events are edited in Planning Center." };
+        if (body.id && live(body.id) && live(body.id).source === "planningcenter") return PC_READONLY;
         if (body.action === "deleteEvent") {
           const e = live(body.id);
           if (!e) return NOT_FOUND;
@@ -466,7 +642,7 @@
         const fields = { title: title, date: body.date, startTime: start, endTime: end,
           location: String(body.location || "").trim(), notes: String(body.notes || "").trim(), updatedAt: now };
         if (!body.id) {
-          const e = Object.assign({ id: "mock-event-" + (++mockSeq), createdBy: me.id, createdAt: now }, fields);
+          const e = Object.assign({ id: "mock-event-" + (++mockSeq), createdBy: me.id, createdAt: now, source: "" }, fields);
           mockEvents.push(e);
           return { ok: true, event: mockPublicEvent(e) };
         }
@@ -475,13 +651,177 @@
         Object.assign(e, fields);
         return { ok: true, event: mockPublicEvent(e) };
       }
+      /* ---- Step 3: Projects, tasks, Updates (same permission rules as gas/Code.gs) ---- */
+      case "listDirectory":
+      case "listProjects":
+      case "getProject":
+      case "saveProject":
+      case "saveTask":
+      case "updateTaskStatus":
+      case "deleteTask":
+      case "getUpdates":
+        return mockProjects_(body);
       default:
         return { ok: false, error: "validation-error", message: "Unknown action." };
     }
   }
 
+  /** Step 3 mock actions. &fail=status makes updateTaskStatus answer busy (to see the optimistic check revert);
+      &quota=low makes assignment emails come back "paused". */
+  function mockProjects_(body) {
+    const me = mockAuth(body);
+    if (!me) return { ok: false, error: "signed-out", message: "Please sign in again." };
+    const bad = function (message, field) { return { ok: false, error: "validation-error", message: message, field: field }; };
+    const FORBIDDEN_AREA = { ok: false, error: "forbidden", message: "Projects are for elders and people who have been added to a project." };
+    const NOT_YOURS = { ok: false, error: "forbidden", message: "You aren’t part of this project." };
+    const TASK_GONE = { ok: false, error: "not-found", message: "That task was not found. It may have been deleted." };
+    const PROJECT_GONE = { ok: false, error: "not-found", message: "That project was not found." };
+    const elder = mockHas(me.roles, ["elder"]);
+    const access = elder || mockInvited(me.id);
+    const now = new Date().toISOString();
+    const activePerson = function (id) { const p = mockPerson(id); return !!(p && p.active); };
+    const withDetail = function (p, extra) { return Object.assign(mockDetail(p, me), extra || {}); };
+
+    if (body.action === "listDirectory") return access ? { ok: true, people: mockDirectory() } : FORBIDDEN_AREA;
+    if (body.action === "listProjects") {
+      if (!access) return FORBIDDEN_AREA;
+      const list = mockProjects.filter(function (p) { return mockCanSeeProject(p, me); }).map(function (p) { return mockSummary(p, me); })
+        .sort(function (a, b) {
+          if (a.dueDate !== b.dueDate) return !a.dueDate ? 1 : !b.dueDate ? -1 : a.dueDate < b.dueDate ? -1 : 1;
+          return a.updatedAt < b.updatedAt ? 1 : -1;
+        });
+      return { ok: true, projects: list, canCreate: elder, seesAll: elder, today: mockYmd(0) };
+    }
+    if (body.action === "getUpdates") {
+      if (!access) return FORBIDDEN_AREA;
+      const updates = mockLog.filter(function (u) { const p = mockProject(u.projectId); return !!p && mockCanSeeProject(p, me); })
+        .sort(function (a, b) { return a.at < b.at ? 1 : -1; }).slice(0, 50).map(function (u) {
+          const p = mockProject(u.projectId);
+          const t = u.kind === "task" ? mockTasks.filter(function (x) { return x.id === u.targetId; })[0] : null;
+          return Object.assign(mockClone(u), { projectTitle: p.title, title: u.kind === "project" ? p.title : (t ? t.title : u.title),
+            actorName: mockRef(u.actorId).name, personName: u.personId ? mockRef(u.personId).name : "" });
+        });
+      return { ok: true, updates: updates, today: mockYmd(0) };
+    }
+    if (body.action === "getProject") {
+      const p = mockProject(body.id);
+      if (!p) return PROJECT_GONE;
+      if (!mockCanOpenProject(p, me)) return NOT_YOURS;
+      return withDetail(p, { directory: mockDirectory(), today: mockYmd(0) });
+    }
+    if (body.action === "saveProject") {
+      const isNew = !body.id;
+      if (isNew && !elder) return { ok: false, error: "forbidden", message: "Only elders can create projects." };
+      const title = String(body.title || "").replace(/\s+/g, " ").trim();
+      if (!title) return bad("Please give the project a title.", "title");
+      const due = String(body.dueDate || "").trim();
+      if (due && !MOCK_YMD_RE.test(due)) return bad("Due date must be a date (YYYY-MM-DD) or blank.", "dueDate");
+      if (body.status && ["active", "done", "archived"].indexOf(body.status) === -1) return bad("Status must be active, done or archived.", "status");
+      const fields = { title: title, notes: String(body.notes || "").trim(), dueDate: due, updatedAt: now };
+      if (isNew) {
+        const ownerId = body.ownerId || me.id;
+        if (!activePerson(ownerId)) return bad("Pick an owner who is active on the hub.", "ownerId");
+        const p = Object.assign({ id: "mock-project-" + (++mockSeq), ownerId: ownerId, status: body.status || "active", createdAt: now }, fields);
+        mockProjects.push(p);
+        mockLogAdd(me, "project.add", "project", p.id, p.id, ownerId, { status: p.status, ownerChanged: ownerId !== me.id });
+        return withDetail(p);
+      }
+      const p = mockProject(body.id);
+      if (!p) return PROJECT_GONE;
+      if (!mockCanOpenProject(p, me)) return NOT_YOURS;
+      if (!mockCanEditProject(p, me)) return { ok: false, error: "forbidden", message: "Only the project owner and elders can change this project." };
+      const owner = body.ownerId || p.ownerId;
+      if (owner !== p.ownerId && !activePerson(owner)) return bad("Pick an owner who is active on the hub.", "ownerId");
+      const st = body.status || p.status;
+      mockLogAdd(me, "project.update", "project", p.id, p.id, owner, { status: st !== p.status ? st : "", ownerChanged: owner !== p.ownerId });
+      Object.assign(p, fields, { ownerId: owner, status: st });
+      return withDetail(p);
+    }
+    if (body.action === "saveTask") {
+      const isNew = !body.id;
+      const row = isNew ? null : mockTask(body.id);
+      if (!isNew && !row) return TASK_GONE;
+      const p = mockProject(isNew ? body.projectId : row.projectId);
+      if (!p) return PROJECT_GONE;
+      if (!mockCanOpenProject(p, me)) return NOT_YOURS;
+      if (p.status === "archived") return bad("This project is archived. Make it active to change its tasks.");
+      const title = String(body.title || "").replace(/\s+/g, " ").trim();
+      if (!title) return bad("Please give the task a title.", "title");
+      const due = String(body.dueDate || "").trim();
+      if (due && !MOCK_YMD_RE.test(due)) return bad("Due date must be a date (YYYY-MM-DD) or blank.", "dueDate");
+      const status = body.status || (row ? row.status : "open");
+      if (["open", "waiting", "done"].indexOf(status) === -1) return bad("Status must be open, waiting or done.", "status");
+      const assigneeId = String(body.assigneeId || "");
+      const canEdit = mockCanEditProject(p, me);
+      const parentId = isNew ? String(body.parentId || "") : row.parentId;
+      const parent = parentId ? mockTask(parentId) : null;
+      if (!canEdit) {
+        if (!isNew) return { ok: false, error: "forbidden", message: "Only the project owner and elders can edit or delete tasks. You can change the status of your own tasks." };
+        if (!parent || parent.parentId || parent.projectId !== p.id || parent.assigneeId !== me.id || (assigneeId && assigneeId !== me.id)) {
+          return { ok: false, error: "forbidden", message: "You can add subtasks to a task assigned to you, for yourself or unassigned." };
+        }
+      }
+      if (parentId && !parent) return bad("That parent task was not found.", "parentId");
+      if (parent && parent.parentId) return bad("Subtasks can’t have their own subtasks.", "parentId");
+      if (assigneeId && (isNew || assigneeId !== row.assigneeId) && !activePerson(assigneeId)) return bad("Pick someone who is active on the hub.", "assigneeId");
+      const prevNotified = row ? row.notifiedAssigneeId : "";
+      const oldAssignee = row ? row.assigneeId : "";
+      const fields = { title: title, notes: String(body.notes || "").trim(), assigneeId: assigneeId, notifiedAssigneeId: assigneeId,
+        dueDate: due, status: status, doneAt: status === "done" ? (row && row.status === "done" ? row.doneAt : now) : "", updatedAt: now };
+      let t = row;
+      if (isNew) {
+        const order = mockTasks.filter(function (x) { return x.projectId === p.id && x.parentId === parentId; })
+          .reduce(function (m, x) { return Math.max(m, x.order); }, 0) + 1;
+        t = Object.assign({ id: "mock-task-" + (++mockSeq), projectId: p.id, parentId: parentId, order: order, deletedAt: "", createdAt: now }, fields);
+        mockTasks.push(t);
+      } else {
+        Object.assign(t, fields);
+      }
+      p.updatedAt = now;
+      mockLogAdd(me, isNew ? "task.add" : "task.update", "task", t.id, p.id, assigneeId, { subtask: !!parentId,
+        status: isNew || (row && status !== row.status) ? status : "", assigned: !!assigneeId && assigneeId !== oldAssignee,
+        unassigned: !assigneeId && !!oldAssignee, title: title });
+      let email = "none";
+      if (assigneeId && assigneeId !== me.id && assigneeId !== prevNotified) {
+        const who = mockPerson(assigneeId);
+        email = !(who && who.active && who.assignmentEmails) ? "off" : params.get("quota") === "low" ? "paused" : "sent";
+      }
+      return withDetail(p, { task: mockPublicTask(t, me, canEdit), email: email });
+    }
+    if (body.action === "updateTaskStatus") {
+      if (["open", "waiting", "done"].indexOf(body.status) === -1) return bad("Status must be open, waiting or done.", "status");
+      const t = mockTask(body.id);
+      if (!t || (t.parentId && !mockTask(t.parentId))) return TASK_GONE;
+      const p = mockProject(t.projectId);
+      if (!p) return PROJECT_GONE;
+      if (!mockCanOpenProject(p, me)) return NOT_YOURS;
+      const canEdit = mockCanEditProject(p, me);
+      if (!canEdit && t.assigneeId !== me.id) return { ok: false, error: "forbidden", message: "Only the person it is assigned to, the project owner and elders can change its status." };
+      if (p.status === "archived") return bad("This project is archived. Make it active to change its tasks.");
+      if (params.get("fail") === "status") return { ok: false, error: "busy", message: "The hub is busy. Please try again in a moment." };
+      if (body.status !== t.status) {
+        Object.assign(t, { status: body.status, doneAt: body.status === "done" ? now : "", updatedAt: now });
+        p.updatedAt = now;
+        mockLogAdd(me, "task.status", "task", t.id, p.id, t.assigneeId, { subtask: !!t.parentId, status: body.status, title: t.title });
+      }
+      return withDetail(p, { task: mockPublicTask(t, me, canEdit) });
+    }
+    // deleteTask
+    const t = mockTask(body.id);
+    if (!t) return TASK_GONE;
+    const p = mockProject(t.projectId);
+    if (!p) return PROJECT_GONE;
+    if (!mockCanOpenProject(p, me)) return NOT_YOURS;
+    if (!mockCanEditProject(p, me)) return { ok: false, error: "forbidden", message: "Only the project owner and elders can edit or delete tasks. You can change the status of your own tasks." };
+    let n = 0;
+    mockLiveTasks().forEach(function (x) { if (x.id === t.id || x.parentId === t.id) { x.deletedAt = now; n++; } });
+    p.updatedAt = now;
+    mockLogAdd(me, "task.delete", "task", t.id, p.id, t.assigneeId, { subtask: !!t.parentId, title: t.title });
+    return withDetail(p, { deleted: n });
+  }
+
   function mockApi(body) {
-    const delay = /^(getHome|listPeopleAdmin|listDesignRequests|listEvents)$/.test(body.action) ? 700 : 450;
+    const delay = /^(getHome|listPeopleAdmin|listDesignRequests|listEvents|listProjects|getProject|getUpdates)$/.test(body.action) ? 700 : 450;
     return new Promise(function (resolve) {
       setTimeout(function () { resolve(mockHandle(body)); }, delay);
     });
@@ -490,10 +830,10 @@
   /* ---------------- DOM helpers ---------------- */
 
   const $ = function (id) { return document.getElementById(id); };
-  const views = ["viewLoading", "viewError", "viewSignIn", "viewHome", "viewProjects", "viewUpdates", "viewMe", "viewPeople",
-    "viewDesign", "viewCalendar"];
+  const views = ["viewLoading", "viewError", "viewSignIn", "viewHome", "viewProjects", "viewProject", "viewUpdates", "viewMe",
+    "viewPeople", "viewDesign", "viewCalendar"];
   // Views that belong to the signed-in app: they get the bottom tab bar. Only Home keeps the brand top bar.
-  const TAB_VIEWS = { viewHome: true, viewProjects: true, viewUpdates: true, viewMe: true, viewPeople: true,
+  const TAB_VIEWS = { viewHome: true, viewProjects: true, viewProject: true, viewUpdates: true, viewMe: true, viewPeople: true,
     viewDesign: true, viewCalendar: true };
 
   function show(viewId) {
@@ -829,8 +1169,14 @@
   const state = { me: null, areas: [], device: null, home: null, homeAt: 0, people: null,
     design: null, designFilter: "open", cal: null,
     // Calendar view: "month" | "week", and the selected day (null = today). ?mock=1&view=week opens Week.
-    calView: MOCK && params.get("view") === "week" ? "week" : "month", calDay: null };
+    calView: MOCK && params.get("view") === "week" ? "week" : "month", calDay: null,
+    // Step 3: listProjects result, Mine/All/Done filter, open project (getProject result), expanded task ids,
+    // the owner picker directory for new projects, and the getUpdates result.
+    projects: null, projFilter: "mine", project: null, expanded: {}, directory: null, updates: null };
   const HOME_STALE_MS = 60 * 1000;
+  let projSeq = 0;
+  let projDetailSeq = 0;
+  let updSeq = 0;
   let homeSeq = 0;
   let peopleSeq = 0;
   let designSeq = 0;
@@ -869,7 +1215,16 @@
     state.cal = null;
     state.calView = "month";
     state.calDay = null;
+    state.projects = null;
+    state.projFilter = "mine";
+    state.project = null;
+    state.expanded = {};
+    state.directory = null;
+    state.updates = null;
     calPending = {};
+    projSeq++;
+    projDetailSeq++;
+    updSeq++;
     homeSeq++;
     peopleSeq++;
     designSeq++;
@@ -891,22 +1246,34 @@
     state.people = null;
     state.design = null;
     state.cal = null;
+    state.projects = null;
+    state.project = null;
+    state.directory = null;
+    state.updates = null;
     applySession(res);
     route();
   }
 
-  /* ---------------- router (#home, #projects, #updates, #me, #people, #design, #calendar) ---------------- */
+  /* ---------------- router (#home, #projects, #project/{id}, #updates, #me, #people, #design, #calendar) ---------------- */
 
-  const ROUTES = { home: "viewHome", projects: "viewProjects", updates: "viewUpdates", me: "viewMe", people: "viewPeople",
-    design: "viewDesign", calendar: "viewCalendar" };
+  const ROUTES = { home: "viewHome", projects: "viewProjects", project: "viewProject", updates: "viewUpdates", me: "viewMe",
+    people: "viewPeople", design: "viewDesign", calendar: "viewCalendar" };
   // Routes that need an area from the server's list (the server refuses the data anyway).
-  const ROUTE_AREAS = { projects: "projects", updates: "updates", design: "design_requests", calendar: "calendar" };
+  const ROUTE_AREAS = { projects: "projects", project: "projects", updates: "updates", design: "design_requests", calendar: "calendar" };
   // Which tab is highlighted for each route (area screens are reached from Home).
-  const ROUTE_TABS = { people: "me", design: "home", calendar: "home" };
+  const ROUTE_TABS = { people: "me", design: "home", calendar: "home", project: "projects" };
 
   function currentRoute() {
     const h = location.hash.replace(/^#\/?/, "").split("/")[0];
+    if (h === "project" && !routeParam()) return "projects";
     return ROUTES[h] ? h : "home";
+  }
+
+  /** The {id} in #project/{id} ("" if none or malformed). The hash survives sign-in, so email links deep-link. */
+  function routeParam() {
+    const parts = location.hash.replace(/^#\/?/, "").split("/");
+    if (parts[0] !== "project" || !parts[1]) return "";
+    try { return decodeURIComponent(parts[1]).slice(0, 100); } catch (e) { return ""; }
   }
 
   function setHash(name) {
@@ -930,6 +1297,9 @@
     else if (name === "people") loadPeople();
     else if (name === "design") loadDesign();
     else if (name === "calendar") loadCalendar();
+    else if (name === "projects") loadProjects();
+    else if (name === "project") loadProject(routeParam());
+    else if (name === "updates") loadUpdates();
   }
 
   window.addEventListener("hashchange", route);
@@ -1000,11 +1370,13 @@
         (waiting ? waiting + " waiting on others" : "nothing waiting");
     }
     $("weekLine").textContent = line;
+    renderWeekTasks(wk);
 
     const tp = h.topProject;
     $("weekProject").hidden = !tp;
     $("weekEmpty").hidden = !!tp;
     if (tp) {
+      $("weekProject").href = "#project/" + encodeURIComponent(tp.id);
       const total = Number(tp.total) || 0;
       const done = Number(tp.done) || 0;
       const pct = Math.max(0, Math.min(1, Number(tp.progress) || 0));
@@ -1028,6 +1400,32 @@
       : "No areas yet. Projects shows up here once someone adds you to a project, and team areas appear when an elder adds you to a team.";
     $("homeSkel").hidden = true;
     $("homeBody").hidden = false;
+  }
+
+  /** This week card: the caller's due/overdue tasks and subtasks (getHome thisWeek.tasks, max 5), each opening its project. */
+  function renderWeekTasks(wk) {
+    const box = $("weekTasks");
+    box.textContent = "";
+    const tasks = Array.isArray(wk.tasks) ? wk.tasks : [];
+    const today = YMD_RE.test(String(wk.today || "")) ? wk.today : localYmd();
+    tasks.forEach(function (t) {
+      const a = el("a", "week-task");
+      a.href = "#project/" + encodeURIComponent(t.projectId);
+      const txt = el("span", "grow");
+      txt.appendChild(el("span", "name", t.title));
+      txt.appendChild(el("span", "sub", (t.parentTitle ? t.parentTitle + " · " : "") + t.projectTitle));
+      a.appendChild(txt);
+      const when = t.overdue ? "Overdue" : dayHeading(t.dueDate, today);
+      a.appendChild(el("span", "week-due" + (t.overdue ? " late" : ""), when));
+      box.appendChild(a);
+    });
+    const more = (Number(wk.dueThisWeek) || 0) - tasks.length;
+    if (more > 0) {
+      const m = el("a", "week-more", "+" + more + " more in Projects");
+      m.href = "#projects";
+      box.appendChild(m);
+    }
+    box.hidden = !tasks.length;
   }
 
   /** Draws the area tiles the server sent (never Updates, which is a tab). Returns how many tiles were drawn. */
@@ -1911,8 +2309,9 @@
     }
     const list = el("div", "events");
     next.forEach(function (e) {
-      const row = el(canEdit ? "button" : "div", "event");
-      if (canEdit) {
+      const editable = canEdit && !isSyncedEvent(e);
+      const row = el(editable ? "button" : "div", "event");
+      if (editable) {
         row.type = "button";
         row.addEventListener("click", function () { openEventSheet(e); });
       }
@@ -1921,9 +2320,10 @@
       const mid = el("span", "grow");
       mid.appendChild(el("span", "name", e.title));
       mid.appendChild(el("span", "sub", fmtEventTime(e) + (e.location ? " · " + e.location : "")));
+      if (isSyncedEvent(e)) mid.appendChild(pcBadge());
       row.appendChild(t);
       row.appendChild(mid);
-      if (canEdit) row.appendChild(icon("chev", "chev"));
+      if (editable) row.appendChild(icon("chev", "chev"));
       list.appendChild(row);
     });
     box.appendChild(list);
@@ -1980,9 +2380,14 @@
     }
   }
 
+  /** Planning Center feed: synced events are read-only here (edited in Planning Center) and carry a small badge. */
+  function isSyncedEvent(e) { return !!e && e.source === "planningcenter"; }
+  function pcBadge() { return el("span", "ev-src", "Planning Center"); }
+
   function eventRow(e, canEdit) {
-    const row = el(canEdit ? "button" : "div", "event");
-    if (canEdit) {
+    const editable = canEdit && !isSyncedEvent(e);
+    const row = el(editable ? "button" : "div", "event");
+    if (editable) {
       row.type = "button";
       row.addEventListener("click", function () { openEventSheet(e); });
     }
@@ -1997,9 +2402,10 @@
     mid.appendChild(el("span", "name", e.title));
     if (e.location) mid.appendChild(el("span", "sub", e.location));
     if (e.notes) mid.appendChild(el("span", "ev-notes", e.notes));
+    if (isSyncedEvent(e)) mid.appendChild(pcBadge());
     row.appendChild(t);
     row.appendChild(mid);
-    if (canEdit) row.appendChild(icon("chev", "chev"));
+    if (editable) row.appendChild(icon("chev", "chev"));
     return row;
   }
 
@@ -2037,6 +2443,7 @@
   });
 
   function openEventSheet(e) {
+    if (isSyncedEvent(e)) return; // Planning Center events are edited in Planning Center (the server refuses too)
     eventEditing = e || null;
     $("eventSheetTitle").textContent = e ? "Edit event" : "New event";
     $("efTitle").value = e ? e.title : "";
@@ -2117,13 +2524,836 @@
     });
   });
 
+  /* ---------------- Projects (#projects, #project/{id}) — Step 3 ---------------- */
+
+  const TASK_STATUS_LABEL = { open: "Open", waiting: "Waiting", done: "Done" };
+  const statusPending = {};   // task id → status being saved (optimistic check toggles in flight)
+  let taskEditing = null;     // task sheet: {mode: "new"|"newSub"|"edit", task, parent, statusOnly}
+  let projectEditing = null;  // project sheet: project being edited (null = new)
+
+  function projToday() {
+    const t = (state.project && state.project.today) || (state.projects && state.projects.today) || "";
+    return YMD_RE.test(String(t)) ? t : localYmd();
+  }
+
+  function isOverdue(t, today) { return t.status !== "done" && YMD_RE.test(String(t.dueDate || "")) && t.dueDate < today; }
+
+  function dueText(t, today) {
+    if (!YMD_RE.test(String(t.dueDate || ""))) return "";
+    if (isOverdue(t, today)) return "Overdue · " + fmtDay(t.dueDate);
+    if (t.dueDate === today) return "Due today";
+    return "Due " + fmtDay(t.dueDate);
+  }
+
+  function personName(id, name, active) {
+    if (state.me && id === state.me.id) return "You";
+    return (name || "Unknown") + (active === false ? " (inactive)" : "");
+  }
+
+  function setBar(wrap, bar, progress, label) {
+    const pct = Math.max(0, Math.min(1, Number(progress) || 0));
+    wrap.setAttribute("aria-valuenow", String(Math.round(pct * 100)));
+    wrap.setAttribute("aria-label", label);
+    bar.style.transform = "scaleX(" + pct + ")";
+  }
+
+  /* ---- list ---- */
+
+  async function loadProjects() {
+    const seq = ++projSeq;
+    if (state.projects) renderProjects();
+    else {
+      $("projSkel").hidden = false;
+      $("projList").hidden = true;
+      $("projSeg").hidden = true;
+    }
+    const res = await api("listProjects", { token: token() });
+    if (seq !== projSeq) return;
+    if (res.ok) {
+      state.projects = res;
+      if (!$("viewProjects").hidden) renderProjects();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (res.error === "forbidden") { leaveArea(res); return; }
+    if (!state.projects) showListError($("projSkel"), $("projList"), res, loadProjects);
+    else toast(messageFor(res));
+  }
+
+  function renderProjects() {
+    const d = state.projects || {};
+    const all = Array.isArray(d.projects) ? d.projects : [];
+    if (state.projFilter === "all" && !d.seesAll) state.projFilter = "mine";
+    const f = state.projFilter;
+    $("addProjectBtn").hidden = !d.canCreate;
+    const seg = $("projSeg");
+    Array.prototype.forEach.call(seg.querySelectorAll("button"), function (b) {
+      b.hidden = b.dataset.v === "all" && !d.seesAll;        // All is for elders (spec Part 6)
+      b.setAttribute("aria-pressed", b.dataset.v === f ? "true" : "false");
+    });
+    seg.hidden = false;
+    const shown = all.filter(function (p) {
+      if (f === "done") return p.status === "done";
+      return p.status === "active" && (f === "all" || p.mine);
+    });
+    const list = $("projList");
+    list.textContent = "";
+    if (!shown.length) {
+      let title;
+      let text;
+      if (!all.length) {
+        title = "No projects yet";
+        text = d.canCreate ? "Tap + to start one and break it into tasks." : "Projects you’re part of show up here.";
+      } else if (f === "done") {
+        title = "Nothing done yet";
+        text = "Finished projects show up here.";
+      } else if (f === "mine") {
+        title = "Nothing of yours right now";
+        text = d.seesAll ? "Projects you own or have tasks in show up here. See All for the rest." : "Projects you own or have tasks in show up here.";
+      } else {
+        title = "No active projects";
+        text = d.canCreate ? "Tap + to start one." : "";
+      }
+      list.appendChild(emptyState("projects", title, text));
+    }
+    const today = YMD_RE.test(String(d.today || "")) ? d.today : localYmd();
+    shown.forEach(function (p) { list.appendChild(projectCard(p, today)); });
+    $("projSkel").hidden = true;
+    list.hidden = false;
+  }
+
+  function projectCard(p, today) {
+    const a = el("a", "proj");
+    a.href = "#project/" + encodeURIComponent(p.id);
+    const top = el("span", "proj-top");
+    const txt = el("span", "grow");
+    txt.appendChild(el("span", "proj-title", p.title));
+    const bits = [];
+    if (p.dueDate) bits.push("Due " + fmtDay(p.dueDate));
+    bits.push(personName(p.ownerId, p.ownerName, p.ownerActive));
+    txt.appendChild(el("span", "proj-sub", bits.join(" · ")));
+    top.appendChild(txt);
+    let pill = null;
+    if (p.status === "done") pill = el("span", "pill ok", "Done");
+    else if (p.dueDate && p.dueDate < today) pill = el("span", "pill amber", "Overdue");
+    else if (p.dueDate && p.dueDate <= addDaysYmd(today, 7)) pill = el("span", "pill amber", "This week");
+    if (pill) top.appendChild(pill);
+    a.appendChild(top);
+    const wrap = el("span", "bar light");
+    wrap.setAttribute("role", "progressbar");
+    wrap.setAttribute("aria-valuemin", "0");
+    wrap.setAttribute("aria-valuemax", "100");
+    const bar = el("i");
+    wrap.appendChild(bar);
+    setBar(wrap, bar, p.progress, "Progress: " + p.title);
+    a.appendChild(wrap);
+    const foot = el("span", "proj-foot");
+    foot.appendChild(avatarStack(p.people));
+    foot.appendChild(el("span", "proj-count", p.total ? p.done + " of " + p.total : "No tasks yet"));
+    a.appendChild(foot);
+    return a;
+  }
+
+  /** Overlapping initials: distinct {owner} ∪ {task/subtask assignees}, owner first (server order). */
+  function avatarStack(people) {
+    const list = Array.isArray(people) ? people : [];
+    const box = el("span", "ava-stack");
+    box.setAttribute("role", "img");
+    box.setAttribute("aria-label", list.map(function (x) { return x.name; }).join(", ") || "No people yet");
+    list.slice(0, 4).forEach(function (x, i) {
+      box.appendChild(el("span", "ini xs" + (i % 2 === 0 ? " brand" : ""), initials(x.name)));
+    });
+    if (list.length > 4) box.appendChild(el("span", "ini xs", "+" + (list.length - 4)));
+    return box;
+  }
+
+  $("projSeg").addEventListener("click", function (ev) {
+    const b = ev.target.closest("button[data-v]");
+    if (!b) return;
+    state.projFilter = b.dataset.v;
+    renderProjects();
+  });
+
+  /** Keeps the cached list in step with a project returned by a write (archived projects leave the list). */
+  function upsertProjectCard(p) {
+    if (!state.projects || !p) return;
+    const list = (Array.isArray(state.projects.projects) ? state.projects.projects : []).filter(function (x) { return x.id !== p.id; });
+    if (p.status !== "archived") list.push(p);
+    list.sort(function (a, b) {
+      if (a.dueDate !== b.dueDate) return !a.dueDate ? 1 : !b.dueDate ? -1 : a.dueDate < b.dueDate ? -1 : 1;
+      return String(a.updatedAt) < String(b.updatedAt) ? 1 : -1;
+    });
+    state.projects.projects = list;
+  }
+
+  /** After any project/task write: Home's This week and counts are stale. */
+  function projectChanged() { state.homeAt = 0; }
+
+  /* ---- detail ---- */
+
+  async function loadProject(id) {
+    const seq = ++projDetailSeq;
+    $("projDetailMsg").hidden = true;
+    if (!id) { location.hash = "#projects"; return; }
+    const have = !!(state.project && state.project.project && state.project.project.id === id);
+    if (have) renderProject();
+    else {
+      state.project = null;
+      state.expanded = {};
+      const card = state.projects && Array.isArray(state.projects.projects)
+        ? state.projects.projects.filter(function (x) { return x.id === id; })[0] : null;
+      $("projTitle").textContent = card ? card.title : "Project";
+      $("projDetailSkel").hidden = false;
+      $("projDetail").hidden = true;
+    }
+    const res = await api("getProject", { token: token(), id: id });
+    if (seq !== projDetailSeq) return;
+    if (res.ok && res.project) {
+      state.project = res;
+      reapplyPending();
+      upsertProjectCard(res.project);
+      if (!$("viewProject").hidden && routeParam() === id) renderProject();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (res.error === "not-found" || res.error === "forbidden" || res.error === "validation-error") {
+      // Deleted, archived, or no longer shared with this person: say so, and drop it from the cached list.
+      if (state.projects && Array.isArray(state.projects.projects)) {
+        state.projects.projects = state.projects.projects.filter(function (x) { return x.id !== id; });
+      }
+      state.project = null;
+      showProjectMsg("This project isn’t available", messageFor(res), null);
+      return;
+    }
+    if (have) toast(messageFor(res));
+    else showProjectMsg("Couldn’t load this project", messageFor(res), function () { loadProject(id); });
+  }
+
+  function showProjectMsg(title, text, retry) {
+    $("projTitle").textContent = "Project";
+    $("projDetailSkel").hidden = true;
+    $("projDetail").hidden = true;
+    const box = $("projDetailMsg");
+    box.textContent = "";
+    const e = emptyState("projects", title, text);
+    if (retry) {
+      const b = el("button", "btn sage sm", "Try again");
+      b.type = "button";
+      b.addEventListener("click", retry);
+      e.appendChild(b);
+    } else {
+      const a = el("a", "btn sage sm", "Back to Projects");
+      a.href = "#projects";
+      e.appendChild(a);
+    }
+    box.appendChild(e);
+    box.hidden = false;
+  }
+
+  function renderProject() {
+    const d = state.project;
+    if (!d || !d.project) return;
+    const p = d.project;
+    const today = projToday();
+    const archived = p.status === "archived";
+    $("projTitle").textContent = p.title;
+    let eb = "Project";
+    if (p.status === "done") eb += " · done";
+    else if (archived) eb += " · archived";
+    if (p.dueDate) eb += " · due " + fmtDay(p.dueDate);
+    $("phEyebrow").textContent = eb;
+    $("phTitle").textContent = p.title;
+    const people = Array.isArray(p.people) ? p.people.length : 0;
+    const mine = !!(state.me && p.ownerId === state.me.id);
+    $("phSub").textContent = (mine ? "You own this" : "Owner " + personName(p.ownerId, p.ownerName, p.ownerActive)) +
+      " · " + plural(people, "person", "people");
+    $("phNotes").textContent = p.notes || "";
+    $("phNotes").hidden = !p.notes;
+    setBar($("phBarWrap"), $("phBar"), p.progress, "Progress: " + p.title);
+    $("phCount").textContent = p.total ? p.done + " of " + p.total + " tasks done" : "No tasks yet";
+    $("phEdit").hidden = !p.canEdit;
+    $("phArchived").hidden = !archived;
+    $("addTaskBtn").hidden = !p.canEdit || archived;
+    const list = $("taskList");
+    list.textContent = "";
+    const tasks = Array.isArray(d.tasks) ? d.tasks : [];
+    if (!tasks.length) {
+      list.appendChild(emptyState("projects", "No tasks yet",
+        p.canEdit && !archived ? "Tap Add task to break this project into steps." : "Tasks show up here once they’re added."));
+    }
+    tasks.forEach(function (t) { list.appendChild(taskCard(t, p, today, archived)); });
+    $("projDetailSkel").hidden = true;
+    $("projDetailMsg").hidden = true;
+    $("projDetail").hidden = false;
+  }
+
+  function taskCard(t, p, today, frozen) {
+    const open = !!state.expanded[t.id];
+    const card = el("div", "task" + (t.status === "done" ? " done" : "") + (open ? " open" : ""));
+    const row = el("div", "task-row");
+    row.appendChild(checkBtn(t, frozen, false));
+    const main = el("button", "task-main");
+    main.type = "button";
+    main.setAttribute("aria-expanded", open ? "true" : "false");
+    main.appendChild(el("span", "task-title", t.title));
+    const bits = [];
+    const due = dueText(t, today);
+    if (due) bits.push(due);
+    if (t.totalSubtasks) bits.push(t.doneSubtasks + " of " + t.totalSubtasks);
+    if (!open && t.assigneeId) bits.push(personName(t.assigneeId, t.assigneeName, t.assigneeActive));
+    if (bits.length) main.appendChild(el("span", "task-sub" + (isOverdue(t, today) ? " late" : ""), bits.join(" · ")));
+    main.addEventListener("click", function () {
+      state.expanded[t.id] = !open;
+      renderProject();
+      const esc = window.CSS && CSS.escape ? CSS.escape(t.id) : String(t.id).replace(/["\\]/g, "");
+      const again = $("taskList").querySelector('[data-task="' + esc + '"] .task-main');
+      if (again) again.focus();
+    });
+    row.appendChild(main);
+    if (t.status === "waiting") row.appendChild(el("span", "pill amber", "Waiting"));
+    else if (t.assigneeId) {
+      const ini = el("span", "ini xs", initials(t.assigneeName));
+      ini.setAttribute("aria-hidden", "true");
+      row.appendChild(ini);
+    }
+    card.dataset.task = t.id;
+    card.appendChild(row);
+    if (open) card.appendChild(taskBody(t, today, frozen));
+    return card;
+  }
+
+  function taskBody(t, today, frozen) {
+    const body = el("div", "task-body");
+    const subs = Array.isArray(t.subtasks) ? t.subtasks : [];
+    if (subs.length) {
+      const box = el("div", "subs");
+      subs.forEach(function (s) { box.appendChild(subtaskRow(s, t, today, frozen)); });
+      body.appendChild(box);
+    }
+    if (t.notes) body.appendChild(el("p", "task-notes", t.notes));
+    const chips = el("div", "task-chips");
+    if (t.assigneeId) {
+      const chip = el("span", "chip");
+      const ini = el("span", "ini brand", initials(t.assigneeName));
+      ini.setAttribute("aria-hidden", "true");
+      chip.appendChild(ini);
+      chip.appendChild(el("span", "ellip", personName(t.assigneeId, t.assigneeName, t.assigneeActive)));
+      chips.appendChild(chip);
+    } else {
+      chips.appendChild(el("span", "chip none", "Not assigned"));
+    }
+    if (t.status === "waiting") chips.appendChild(el("span", "pill amber", "Waiting"));
+    body.appendChild(chips);
+    const acts = el("div", "req-actions");
+    acts.appendChild(actionBtn("btn ghost sm", t.canEdit && !frozen ? "Edit task" : "Details", function () {
+      openTaskSheet({ mode: "edit", task: t });
+    }));
+    if (t.canAddSubtask && !frozen) {
+      acts.appendChild(actionBtn("btn sage sm", "Add subtask", function () { openTaskSheet({ mode: "newSub", parent: t }); }));
+    }
+    body.appendChild(acts);
+    return body;
+  }
+
+  function subtaskRow(s, parent, today, frozen) {
+    const row = el("div", "sub-row" + (s.status === "done" ? " done" : ""));
+    row.appendChild(checkBtn(s, frozen, true));
+    const b = el("button", "sub-main");
+    b.type = "button";
+    b.appendChild(el("span", "sub-title", s.title));
+    const bits = [];
+    const due = dueText(s, today);
+    if (due) bits.push(due);
+    if (s.assigneeId) bits.push(personName(s.assigneeId, s.assigneeName, s.assigneeActive));
+    if (s.status === "waiting") bits.push("Waiting");
+    if (bits.length) b.appendChild(el("span", "task-sub" + (isOverdue(s, today) ? " late" : ""), bits.join(" · ")));
+    b.addEventListener("click", function () { openTaskSheet({ mode: "edit", task: s, parent: parent }); });
+    row.appendChild(b);
+    return row;
+  }
+
+  /** Round check. Tappable for the assignee, owner and elders (canStatus); otherwise shown but inert. */
+  function checkBtn(t, frozen, small) {
+    const done = t.status === "done";
+    const b = el("button", "tcheck" + (small ? " sm" : "") + (done ? " on" : ""));
+    b.type = "button";
+    const dot = el("span", "tdot");
+    dot.appendChild(icon("check"));
+    b.appendChild(dot);
+    if (!t.canStatus || frozen) {
+      b.disabled = true;
+      b.setAttribute("aria-label", t.title + (done ? ": done" : ": not done"));
+      return b;
+    }
+    b.setAttribute("aria-pressed", done ? "true" : "false");
+    b.setAttribute("aria-label", "Done: " + t.title);
+    if (statusPending[t.id]) b.classList.add("pending");
+    b.addEventListener("click", function () { toggleTask(t); });
+    return b;
+  }
+
+  function findTask(id) {
+    const tasks = state.project && Array.isArray(state.project.tasks) ? state.project.tasks : [];
+    for (let i = 0; i < tasks.length; i++) {
+      if (tasks[i].id === id) return tasks[i];
+      const subs = Array.isArray(tasks[i].subtasks) ? tasks[i].subtasks : [];
+      for (let j = 0; j < subs.length; j++) if (subs[j].id === id) return subs[j];
+    }
+    return null;
+  }
+
+  /** Recomputes progress and subtask counters locally (same rules as the server) after an optimistic change. */
+  function recount() {
+    const d = state.project;
+    if (!d || !d.project) return;
+    const tasks = Array.isArray(d.tasks) ? d.tasks : [];
+    tasks.forEach(function (t) {
+      const subs = Array.isArray(t.subtasks) ? t.subtasks : [];
+      t.totalSubtasks = subs.length;
+      t.doneSubtasks = subs.filter(function (s) { return s.status === "done"; }).length;
+    });
+    const done = tasks.filter(function (t) { return t.status === "done"; }).length;
+    d.project.done = done;
+    d.project.total = tasks.length;
+    d.project.progress = tasks.length ? done / tasks.length : 0;
+  }
+
+  /** Re-applies optimistic statuses still in flight on top of a fresh server copy. */
+  function reapplyPending() {
+    Object.keys(statusPending).forEach(function (id) {
+      const t = findTask(id);
+      if (t) t.status = statusPending[id];
+    });
+    recount();
+  }
+
+  /** Puts a write's {project, tasks} into the open project (keeps directory/today from getProject). */
+  function applyProjectResult(res) {
+    if (state.project && state.project.project && res.project && state.project.project.id === res.project.id) {
+      state.project.project = res.project;
+      state.project.tasks = Array.isArray(res.tasks) ? res.tasks : [];
+      reapplyPending();
+    }
+    upsertProjectCard(res.project);
+    projectChanged();
+  }
+
+  // Optimistic check: flip now, save in the background, revert + toast if the server says no (spec Part 6).
+  async function toggleTask(t) {
+    if (statusPending[t.id] || !state.project) return;
+    const pid = state.project.project.id;
+    const was = t.status;
+    const want = was === "done" ? "open" : "done";
+    statusPending[t.id] = want;
+    t.status = want;
+    recount();
+    renderProject();
+    const res = await api("updateTaskStatus", { token: token(), id: t.id, status: want });
+    delete statusPending[t.id];
+    const here = !!(state.project && state.project.project.id === pid);
+    if (res.ok && res.project) {
+      applyProjectResult(res);
+      if (here && !$("viewProject").hidden) renderProject();
+      return;
+    }
+    if (here) {
+      const cur = findTask(t.id);
+      if (cur) cur.status = was;
+      recount();
+      if (!$("viewProject").hidden) renderProject();
+    }
+    if (handleSignedOut(res)) return;
+    toast(messageFor(res));
+    if (here && (res.error === "not-found" || res.error === "forbidden")) loadProject(pid);
+  }
+
+  $("phEdit").addEventListener("click", function () {
+    if (state.project && state.project.project) openProjectSheet(state.project.project);
+  });
+  $("addTaskBtn").addEventListener("click", function () { openTaskSheet({ mode: "new" }); });
+  $("addProjectBtn").addEventListener("click", function () { openProjectSheet(null); });
+
+  /* ---- task sheet: add / edit task or subtask; status-only for non-editor assignees ---- */
+
+  function openTaskSheet(o) {
+    const d = state.project;
+    if (!d || !d.project) return;
+    const p = d.project;
+    const me = state.me || {};
+    const t = o.mode === "edit" ? o.task : null;
+    const parent = o.parent || (t && t.parentId ? findTask(t.parentId) : null);
+    const frozen = p.status === "archived";
+    // Owner/elders edit everything; a non-editor may only add subtasks under their own task (self or unassigned)
+    // and change the status of tasks assigned to them (spec Part 4). The server enforces the same rules.
+    const full = !frozen && (t ? !!t.canEdit : o.mode === "new" ? !!p.canEdit : !!(parent && parent.canAddSubtask));
+    const statusOnly = !full && !!t && !!t.canStatus && !frozen;
+    const selfOnly = !t && o.mode === "newSub" && !p.canEdit;
+    taskEditing = { mode: o.mode, task: t, parent: parent, statusOnly: statusOnly };
+
+    const sub = t ? !!t.parentId : o.mode === "newSub";
+    $("taskSheetTitle").textContent = t ? (full ? (sub ? "Edit subtask" : "Edit task") : (sub ? "Subtask" : "Task"))
+      : (sub ? "New subtask" : "New task");
+    $("tkContext").textContent = parent ? "Subtask of “" + parent.title + "” · " + p.title : p.title;
+
+    $("tkReadonly").hidden = full || !t;
+    if (!full && t) {
+      $("tkReadTitle").textContent = t.title;
+      const meta = [t.assigneeId ? personName(t.assigneeId, t.assigneeName, t.assigneeActive) : "Not assigned"];
+      const due = dueText(t, projToday());
+      if (due) meta.push(due);
+      meta.push(TASK_STATUS_LABEL[t.status] || t.status);
+      $("tkReadMeta").textContent = meta.join(" · ");
+      $("tkReadNotes").textContent = t.notes || "";
+      $("tkReadNotes").hidden = !t.notes;
+    }
+    $("taskForm").hidden = !full && !statusOnly;
+    $("tkFull").hidden = !full;
+    $("tkNotesField").hidden = !full;
+    if (full) {
+      $("tkTitle").value = t ? t.title : "";
+      $("tkDue").value = t && t.dueDate ? t.dueDate : "";
+      $("tkNotes").value = t ? (t.notes || "") : "";
+      fillTaskAssignees(t ? t.assigneeId : (selfOnly ? me.id : ""), t ? t.assigneeName : "", selfOnly);
+      $("tkAssigneeHint").textContent = selfOnly
+        ? "You can give subtasks to yourself or leave them unassigned."
+        : "They get an email about it, unless they’ve turned assignment emails off.";
+    }
+    $("tkStatus").value = t ? t.status : "open";
+    $("tkSave").querySelector(".btn-label").textContent = t ? (statusOnly ? "Update status" : "Save changes")
+      : (sub ? "Add subtask" : "Add task");
+    $("tkSubWrap").hidden = !(t && !t.parentId && t.canAddSubtask && !frozen);
+    $("tkDeleteWrap").hidden = !(t && t.canEdit && !frozen);
+    $("tkDelete").querySelector(".btn-label").textContent = sub ? "Delete subtask" : "Delete task";
+    setError($("tkErr"), "");
+    openSheet($("taskSheet"), full && !t ? $("tkTitle") : $("taskSheet"));
+  }
+
+  /** Assignee picker from getProject's directory (active {id, name} only). selfOnly: "Not assigned" + you. */
+  function fillTaskAssignees(selected, selectedName, selfOnly) {
+    const sel = $("tkAssignee");
+    sel.textContent = "";
+    const me = state.me || {};
+    const none = el("option", "", "Not assigned");
+    none.value = "";
+    sel.appendChild(none);
+    let people = state.project && Array.isArray(state.project.directory) ? state.project.directory.slice() : [];
+    if (selfOnly) people = [{ id: me.id, name: me.name || "Me" }];
+    people.forEach(function (x) {
+      const o = el("option", "", x.name + (x.id === me.id ? " (you)" : ""));
+      o.value = x.id;
+      sel.appendChild(o);
+    });
+    // An inactive current assignee isn't in the directory; keep them selectable so an edit doesn't silently unassign.
+    if (selected && !people.some(function (x) { return x.id === selected; })) {
+      const o = el("option", "", (selectedName || "Unknown") + " (inactive)");
+      o.value = selected;
+      sel.appendChild(o);
+    }
+    sel.value = selected || "";
+  }
+
+  $("tkAddSub").addEventListener("click", function () {
+    const te = taskEditing;
+    if (!te || !te.task) return;
+    const parent = te.task;
+    closeSheet($("taskSheet"));
+    openTaskSheet({ mode: "newSub", parent: parent });
+  });
+
+  function taskSavedMessage(te, res) {
+    const base = te.statusOnly ? "Status updated." : te.task ? "Saved." : te.parent ? "Subtask added." : "Task added.";
+    const who = res.task && res.task.assigneeName ? firstName(res.task.assigneeName) : "them";
+    const extra = {
+      sent: " We emailed " + who + " about it.",
+      off: " " + who + " has assignment emails turned off, so let them know.",
+      paused: " Assignment emails are paused for today (daily email limit), so let " + who + " know.",
+      failed: " The assignment email didn’t send, so let " + who + " know."
+    }[res.email] || "";
+    return base + extra;
+  }
+
+  $("taskForm").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    const te = taskEditing;
+    const d = state.project;
+    if (!te || !d || !d.project) return;
+    const pid = d.project.id;
+    const btn = $("tkSave");
+    let res;
+    if (te.statusOnly) {
+      setBusy(btn, true);
+      setError($("tkErr"), "");
+      res = await api("updateTaskStatus", { token: token(), id: te.task.id, status: $("tkStatus").value });
+    } else {
+      const title = $("tkTitle").value.replace(/\s+/g, " ").trim();
+      if (!title) { setError($("tkErr"), "Please give the task a title."); $("tkTitle").focus(); return; }
+      const due = $("tkDue").value.trim();
+      if (due && !YMD_RE.test(due)) { setError($("tkErr"), "Pick a due date, or leave it blank."); $("tkDue").focus(); return; }
+      const payload = { token: token(), title: title, notes: $("tkNotes").value, assigneeId: $("tkAssignee").value,
+        dueDate: due, status: $("tkStatus").value };
+      if (te.task) payload.id = te.task.id;
+      else {
+        payload.projectId = pid;
+        if (te.parent) payload.parentId = te.parent.id;
+      }
+      setBusy(btn, true);
+      setError($("tkErr"), "");
+      res = await api("saveTask", payload);
+    }
+    setBusy(btn, false);
+    if (res.ok && res.project) {
+      applyProjectResult(res);
+      if (te.parent && !te.task) state.expanded[te.parent.id] = true; // show the new subtask
+      closeAllSheets();
+      if (!$("viewProject").hidden) renderProject();
+      toast(taskSavedMessage(te, res));
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (res.error === "not-found" || res.error === "forbidden") {
+      closeAllSheets();
+      toast(messageFor(res));
+      loadProject(pid);
+      return;
+    }
+    setError($("tkErr"), messageFor(res));
+    const f = { title: "tkTitle", dueDate: "tkDue", assigneeId: "tkAssignee", status: "tkStatus", notes: "tkNotes" }[res.field];
+    if (f && !$(f).closest("[hidden]")) $(f).focus();
+  });
+
+  $("tkDelete").addEventListener("click", function () {
+    const te = taskEditing;
+    if (!te || !te.task || !state.project) return;
+    const t = te.task;
+    const pid = state.project.project.id;
+    const n = Array.isArray(t.subtasks) ? t.subtasks.length : 0;
+    openConfirm({
+      title: t.parentId ? "Delete this subtask?" : "Delete this task?",
+      text: "“" + t.title + "”" + (n ? " and its " + plural(n, "subtask", "subtasks") + " disappear" : " disappears") +
+        " for everyone, and progress is recounted without " + (n ? "them" : "it") + ".",
+      okLabel: t.parentId ? "Delete subtask" : "Delete task",
+      run: async function () {
+        const res = await api("deleteTask", { token: token(), id: t.id });
+        if (res.ok && res.project) {
+          applyProjectResult(res);
+          closeAllSheets();
+          if (!$("viewProject").hidden) renderProject();
+          toast(t.parentId ? "Subtask deleted." : "Task deleted.");
+          return null;
+        }
+        if (handleSignedOut(res)) return null;
+        if (res.error === "not-found") { closeAllSheets(); toast(messageFor(res)); loadProject(pid); return null; }
+        return messageFor(res);
+      }
+    });
+  });
+
+  /* ---- project sheet: new (elders) / edit (owner, elders) ---- */
+
+  async function openProjectSheet(p) {
+    projectEditing = p || null;
+    $("projectSheetTitle").textContent = p ? "Edit project" : "New project";
+    $("pjTitle").value = p ? p.title : "";
+    $("pjDue").value = p && p.dueDate ? p.dueDate : "";
+    $("pjNotes").value = p ? (p.notes || "") : "";
+    $("pjStatusField").hidden = !p;
+    $("pjStatus").value = p ? p.status : "active";
+    $("pjSave").querySelector(".btn-label").textContent = p ? "Save changes" : "Create project";
+    setError($("pjErr"), "");
+    const dir = p ? (state.project && state.project.directory) : state.directory;
+    fillOwners(Array.isArray(dir) ? dir : [], p ? p.ownerId : (state.me && state.me.id), p ? p.ownerName : "");
+    openSheet($("projectSheet"), p ? $("projectSheet") : $("pjTitle"));
+    if (!p && !state.directory) {
+      // The owner picker needs the directory; a new project has no getProject yet.
+      const res = await api("listDirectory", { token: token() });
+      if (res.ok && Array.isArray(res.people)) {
+        state.directory = res.people;
+        if (!$("projectSheet").hidden && !projectEditing) fillOwners(res.people, $("pjOwner").value, "");
+      } else {
+        handleSignedOut(res);
+      }
+    }
+  }
+
+  function fillOwners(people, selected, selectedName) {
+    const sel = $("pjOwner");
+    sel.textContent = "";
+    const me = state.me || {};
+    const list = people.slice();
+    if (me.id && !list.some(function (x) { return x.id === me.id; })) list.unshift({ id: me.id, name: me.name || "Me" });
+    list.forEach(function (x) {
+      const o = el("option", "", x.name + (x.id === me.id ? " (you)" : ""));
+      o.value = x.id;
+      sel.appendChild(o);
+    });
+    if (selected && !list.some(function (x) { return x.id === selected; })) {
+      const o = el("option", "", (selectedName || "Unknown") + " (inactive)");
+      o.value = selected;
+      sel.appendChild(o);
+    }
+    sel.value = selected || me.id || "";
+  }
+
+  $("projectForm").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    const title = $("pjTitle").value.replace(/\s+/g, " ").trim();
+    if (!title) { setError($("pjErr"), "Please give the project a title."); $("pjTitle").focus(); return; }
+    const due = $("pjDue").value.trim();
+    if (due && !YMD_RE.test(due)) { setError($("pjErr"), "Pick a due date, or leave it blank."); $("pjDue").focus(); return; }
+    const was = projectEditing;
+    const payload = { token: token(), title: title, notes: $("pjNotes").value, dueDate: due, ownerId: $("pjOwner").value };
+    if (was) { payload.id = was.id; payload.status = $("pjStatus").value; }
+    const btn = $("pjSave");
+    setBusy(btn, true);
+    setError($("pjErr"), "");
+    const res = await api("saveProject", payload);
+    setBusy(btn, false);
+    if (res.ok && res.project) {
+      closeAllSheets();
+      if (was) {
+        applyProjectResult(res);
+        if (!$("viewProject").hidden) renderProject();
+        toast(res.project.status === "archived" ? "Project archived. It’s hidden from lists and Updates now." : "Saved.");
+      } else {
+        upsertProjectCard(res.project);
+        projectChanged();
+        state.project = { ok: true, project: res.project, tasks: Array.isArray(res.tasks) ? res.tasks : [],
+          directory: state.directory || [], today: projToday() };
+        state.expanded = {};
+        location.hash = "#project/" + encodeURIComponent(res.project.id);
+        toast("Project created. Add its first task.");
+      }
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (res.error === "not-found" || (res.error === "forbidden" && was)) {
+      closeAllSheets();
+      toast(messageFor(res));
+      if (was) loadProject(was.id);
+      return;
+    }
+    setError($("pjErr"), messageFor(res));
+    const f = { title: "pjTitle", dueDate: "pjDue", ownerId: "pjOwner", status: "pjStatus", notes: "pjNotes" }[res.field];
+    if (f) $(f).focus();
+  });
+
+  /* ---------------- Updates (#updates) — Step 3 ---------------- */
+
+  async function loadUpdates() {
+    const seq = ++updSeq;
+    if (state.updates) renderUpdates();
+    else {
+      $("updSkel").hidden = false;
+      $("updList").hidden = true;
+    }
+    const res = await api("getUpdates", { token: token() });
+    if (seq !== updSeq) return;
+    if (res.ok) {
+      state.updates = res;
+      if (!$("viewUpdates").hidden) renderUpdates();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (res.error === "forbidden") { leaveArea(res); return; }
+    if (!state.updates) showListError($("updSkel"), $("updList"), res, loadUpdates);
+    else toast(messageFor(res));
+  }
+
+  function localDayOf(iso) {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return "";
+    return d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" + ("0" + d.getDate()).slice(-2);
+  }
+
+  function fmtClock(iso) {
+    const d = new Date(iso);
+    return isNaN(d.getTime()) ? "" : d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  }
+
+  function renderUpdates() {
+    const list = $("updList");
+    list.textContent = "";
+    const items = state.updates && Array.isArray(state.updates.updates) ? state.updates.updates : [];
+    if (!items.length) {
+      list.appendChild(emptyState("updates", "No updates yet",
+        "When someone adds, assigns or finishes a task in one of your projects, it shows up here."));
+    }
+    // Grouped by the phone's calendar day: Today, Yesterday, then dates.
+    const today = localYmd();
+    let card = null;
+    let day = null;
+    items.forEach(function (u) {
+      const d = localDayOf(u.at);
+      if (d !== day || !card) {
+        day = d;
+        list.appendChild(el("p", "label", d ? dayHeading(d, today) : "Earlier"));
+        card = el("div", "card list-card");
+        list.appendChild(card);
+      }
+      card.appendChild(updateRow(u));
+    });
+    $("updSkel").hidden = true;
+    list.hidden = false;
+  }
+
+  /** "Sample Elder assigned Print programs to you" (actor in bold). Text only; names and titles via textContent. */
+  function updateRow(u) {
+    const me = state.me || {};
+    const a = el("a", "upd");
+    a.href = "#project/" + encodeURIComponent(u.projectId);
+    const ini = el("span", "ini" + (u.actorId === me.id ? " brand" : ""), initials(u.actorName));
+    ini.setAttribute("aria-hidden", "true");
+    a.appendChild(ini);
+    const txt = el("span", "grow");
+    const line = el("span", "upd-text");
+    line.appendChild(el("b", "", u.actorId === me.id ? "You" : u.actorName));
+    line.appendChild(document.createTextNode(" " + updateVerb(u, me)));
+    txt.appendChild(line);
+    txt.appendChild(el("span", "sub", u.projectTitle + " · " + fmtClock(u.at)));
+    a.appendChild(txt);
+    if (u.action === "task.status" && u.status === "done") a.appendChild(el("span", "pill ok sm", "Done"));
+    else if (u.status === "waiting") a.appendChild(el("span", "pill amber sm", "Waiting"));
+    return a;
+  }
+
+  function updateVerb(u, me) {
+    const who = u.personId === me.id ? "you" : (u.personName || "someone");
+    const what = (u.subtask ? "subtask " : "") + "“" + u.title + "”";
+    switch (u.action) {
+      case "project.add":
+        return "started the project" + (u.ownerChanged ? " for " + who : "");
+      case "project.update":
+        if (u.status === "done") return "marked the project done";
+        if (u.status === "archived") return "archived the project";
+        if (u.status === "active") return "reopened the project";
+        if (u.ownerChanged) return "made " + who + " the project owner";
+        return "updated the project";
+      case "task.add":
+        return "added " + what + (u.assigned ? " for " + who : "");
+      case "task.update":
+        if (u.assigned) return "assigned " + what + " to " + who;
+        if (u.unassigned) return "unassigned " + what;
+        if (u.status === "done") return "completed " + what;
+        if (u.status) return "set " + what + " to " + (TASK_STATUS_LABEL[u.status] || u.status).toLowerCase();
+        return "edited " + what;
+      case "task.status":
+        if (u.status === "done") return "completed " + what;
+        if (u.status === "waiting") return "set " + what + " to waiting";
+        return "reopened " + what;
+      case "task.delete":
+        return "deleted " + what;
+      default:
+        return "changed " + what;
+    }
+  }
+
   /* ---------------- bottom sheets ---------------- */
 
   const sheetFocusStack = [];
   let confirmRun = null;
   let confirmBusy = false;
   // Content sheets (one at a time) + the confirm sheet that can stack on top of them.
-  const CONTENT_SHEETS = ["personSheet", "designSheet", "eventSheet"];
+  const CONTENT_SHEETS = ["personSheet", "designSheet", "eventSheet", "projectSheet", "taskSheet"];
 
   CONTENT_SHEETS.concat(["confirmSheet"]).forEach(function (id) { $(id).tabIndex = -1; });
 
@@ -2240,11 +3470,12 @@
   if (typeof APP_NAME === "string" && APP_NAME) document.title = APP_NAME;
 
   async function boot() {
-    // ?mock=1&screen=code|home|projects|updates|me|people|design|calendar jumps straight to a screen for visual checks.
+    // ?mock=1&screen=code|home|projects|project|updates|me|people|design|calendar jumps straight to a screen for visual
+    // checks (&screen=project opens the "Christmas Eve service" fixture; &project=<id> picks another).
     const screen = MOCK ? params.get("screen") : null;
     if (screen && ROUTES[screen]) {
       store.set(TOKEN_KEY, MOCK_TOKEN);
-      setHash(screen);
+      setHash(screen === "project" ? "project/" + encodeURIComponent(params.get("project") || "mock-project-1") : screen);
     }
     if (screen === "code") {
       store.del(TOKEN_KEY);
