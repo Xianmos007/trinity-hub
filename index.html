@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src https://script.google.com https://script.googleusercontent.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>Trinity Hub</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&amp;family=Source+Serif+4:wght@600&amp;display=swap">
+<link rel="stylesheet" href="styles.css">
+<script src="config.js" defer></script>
+<script src="app.js" defer></script>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="brandmark">
+      <span class="cmark" aria-hidden="true">
+        <svg viewBox="0 0 512 512" focusable="false"><rect width="512" height="512" rx="112" fill="#1d4a3f"/><g fill="none" stroke="#eef4f1" stroke-width="22" stroke-linejoin="round"><rect x="132" y="132" width="104" height="104" rx="28"/><rect x="276" y="132" width="104" height="104" rx="28"/><rect x="132" y="276" width="104" height="104" rx="28"/><rect x="276" y="276" width="104" height="104" rx="28"/></g></svg>
+      </span>
+      <p class="eyebrow">Trinity · Team Hub</p>
+    </div>
+    <span class="avatar" id="avatar" aria-hidden="true">·</span>
+  </header>
+
+  <main id="main" class="stack">
+    <!-- Loading -->
+    <section id="viewLoading" class="stack" aria-busy="true" aria-label="Loading">
+      <div class="card skel-card"><span class="skel w40"></span><span class="skel h32 w80"></span><span class="skel w60"></span></div>
+    </section>
+
+    <!-- Error with retry -->
+    <section id="viewError" class="stack" hidden>
+      <div class="card status-card">
+        <h2>Can't reach the hub</h2>
+        <p class="muted" id="errorText"></p>
+        <button class="btn primary block" type="button" id="retryBtn">Try again</button>
+      </div>
+    </section>
+
+    <!-- Sign-in -->
+    <section id="viewSignIn" class="stack" hidden>
+      <div class="card welcome-card">
+        <p class="eyebrow">Trinity · Team Hub</p>
+        <h1>One sign-in for <em>every team</em></h1>
+        <p class="lede muted">Sign in once on this phone. You’ll see the areas for your role.</p>
+      </div>
+
+      <form class="card" id="emailForm" novalidate>
+        <label class="field-label" for="email">Your email</label>
+        <input class="input" id="email" name="email" type="email" inputmode="email" autocomplete="email"
+               autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="254" required
+               placeholder="you@example.org">
+        <p class="err" id="emailErr" role="alert"></p>
+        <button class="btn primary block" type="submit" id="sendBtn">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="5.5" width="18" height="13" rx="2.5"/><path d="M4 7l8 6 8-6"/></svg>
+          <span class="btn-label">Email me a code</span>
+        </button>
+      </form>
+
+      <form class="card" id="codeForm" novalidate hidden>
+        <div class="row between">
+          <p class="eyebrow accent">Step 2 · Check your email</p>
+          <span class="pill ok">Sent</span>
+        </div>
+        <p class="small muted sent-to" id="sentTo"></p>
+        <label class="sr" for="code">6-digit code</label>
+        <div class="otp" id="otp">
+          <div class="otp-slots" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span><span></span>
+          </div>
+          <input class="otp-input" id="code" name="code" type="text" inputmode="numeric"
+                 autocomplete="one-time-code" pattern="[0-9]*" maxlength="6" required
+                 autocorrect="off" spellcheck="false">
+        </div>
+        <p class="err" id="codeErr" role="alert"></p>
+        <button class="btn primary block" type="submit" id="verifyBtn"><span class="btn-label">Sign in</span></button>
+        <div class="row between code-links">
+          <button class="btn ghost sm" type="button" id="resendBtn"><span class="btn-label">Resend code</span></button>
+          <button class="btn ghost sm" type="button" id="changeBtn">Change email</button>
+        </div>
+      </form>
+
+      <p class="hintcard" id="mockHint" hidden>Mock mode: any email works; the code is 123456.</p>
+
+      <div class="hintcard">
+        <svg class="ico brand-stroke" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="5" y="11" width="14" height="9.5" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+        <span>You stay signed in on this phone.</span>
+      </div>
+      <div class="hintcard" id="iosHint" hidden>
+        <svg class="ico brand-stroke" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6" y="2.5" width="12" height="19" rx="3"/><path d="M10.5 18.5h3"/></svg>
+        <span>Already signed in on your Home Screen app? Open Trinity Hub from there.</span>
+      </div>
+    </section>
+
+    <!-- Bare home (Step 1) -->
+    <section id="viewHome" class="stack" hidden>
+      <div class="card welcome-card">
+        <h1>Welcome, <em id="homeFirst"></em></h1>
+        <p class="lede muted" id="signedInAs"></p>
+        <div class="pills" id="rolePills"></div>
+      </div>
+      <button class="btn sage block" type="button" id="signOutBtn"><span class="btn-label">Sign out</span></button>
+    </section>
+  </main>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
