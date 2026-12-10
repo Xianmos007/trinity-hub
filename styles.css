@@ -1,5 +1,13 @@
 /* Trinity Hub — styles. Tokens and base classes adapted from docs/reference-styles.css (spec Part 6). */
 
+/* Self-hosted fonts (Step 4; latin subset woff2 in fonts/, fetched by tools/fetch_fonts.py). If a file is missing the
+   fallback stacks in --serif / --sans take over. */
+@font-face{font-family:"DM Sans";font-style:normal;font-weight:400;font-display:swap;src:url("fonts/dm-sans-latin-400.woff2") format("woff2")}
+@font-face{font-family:"DM Sans";font-style:normal;font-weight:500;font-display:swap;src:url("fonts/dm-sans-latin-500.woff2") format("woff2")}
+@font-face{font-family:"DM Sans";font-style:normal;font-weight:600;font-display:swap;src:url("fonts/dm-sans-latin-600.woff2") format("woff2")}
+@font-face{font-family:"DM Sans";font-style:normal;font-weight:700;font-display:swap;src:url("fonts/dm-sans-latin-700.woff2") format("woff2")}
+@font-face{font-family:"Source Serif 4";font-style:normal;font-weight:600;font-display:swap;src:url("fonts/source-serif-4-latin-600.woff2") format("woff2")}
+
 :root{
 --bg:#f4f5f3;--card:#fff;--ink:#14201c;--ink2:#36433e;--muted:#56625d;--line:#e1e6e3;
 --brand:#1d4a3f;--brand-hi:#25594c;--accent:#2c7a5f;--sage:#d6eadf;--sage2:#e9f3ee;--on-brand:#d7e6df;--mint:#9fd8bd;
@@ -439,6 +447,30 @@ a.proj:active{transform:scale(.98)}
 .tk-read{background:var(--bg);border-radius:var(--r-md);padding:14px 16px;margin-bottom:16px}
 .tk-read-title{font-weight:600;font-size:1.0625rem;line-height:1.35;overflow-wrap:anywhere}
 .tk-read .task-notes{margin-top:8px}
+
+/* ================= Step 4: polish (offline banner, dark-mode fixes, 390 px fixes) ================= */
+
+/* offline / can't-reach banner: stays in view while scrolling, under sheets (40+) and above the tab bar (20) */
+.netbar{position:sticky;top:calc(8px + env(safe-area-inset-top));z-index:30;align-items:center;margin-bottom:12px;box-shadow:var(--sh-2)}
+.netbar .btn{flex:none}
+
+/* landscape notch: keep content and sheets clear of the side safe areas */
+.app{padding-left:max(16px,env(safe-area-inset-left));padding-right:max(16px,env(safe-area-inset-right))}
+.sheet{padding-left:max(24px,env(safe-area-inset-left));padding-right:max(24px,env(safe-area-inset-right))}
+
+/* long words / links never push the page wider than the phone */
+.welcome-card h1,.person .name,.sheet h2{overflow-wrap:anywhere}
+.linkchip{overflow:hidden}
+.linkchip .ellip,.chip .ellip{min-width:0}
+/* multi-line toasts keep a rounded rectangle (a single line still reads as a pill: 48 px tall, 24 px radius) */
+.toast{border-radius:24px}
+
+/* dark mode: the brand green is too close to the dark card for "on" controls, so they use the accent instead */
+:root[data-theme=dark] .switch:checked{background:var(--accent);border-color:var(--accent)}
+:root[data-theme=dark] .check input{accent-color:var(--accent)}
+@media (prefers-color-scheme:dark){
+:root:not([data-theme=light]) .switch:checked{background:var(--accent);border-color:var(--accent)}
+:root:not([data-theme=light]) .check input{accent-color:var(--accent)}}
 
 @media (prefers-contrast:more){:root{--muted:#3a4540;--line:#9aa6a1;--ink2:#1f2a26}.card{box-shadow:0 0 0 1px var(--line)}.area,.empty,.tabbar,.label,.proj,.task{box-shadow:0 0 0 1px var(--line)}.tdot{border-color:var(--ink2)}.area.soon{opacity:.75}.seg{box-shadow:0 0 0 1px var(--line)}}
 @media (prefers-contrast:more) and (prefers-color-scheme:dark){:root{--muted:#d0dad5;--line:#5d6b65;--ink2:#e6eeea}}

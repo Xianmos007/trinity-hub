@@ -1,0 +1,16 @@
+{
+  "name": "Trinity Hub",
+  "short_name": "Trinity Hub",
+  "description": "One sign-in for every Trinity team.",
+  "id": ".",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "theme_color": "#1d4a3f",
+  "background_color": "#f4f5f3",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

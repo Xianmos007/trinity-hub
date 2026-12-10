@@ -1,5 +1,6 @@
 /* Trinity Hub — front end (Step 1: sign-in; Step 2: Home, Me, People and roles, tab bar; Part 4: Design requests,
-   Calendar; Step 3: Projects list + detail, tasks/subtasks, Updates, This week tasks).
+   Calendar; Step 3: Projects list + detail, tasks/subtasks, Updates, This week tasks; Step 4: offline banner,
+   service worker registration).
    API shapes: docs/api.md. All user-supplied text is rendered with textContent only. */
 (function () {
   "use strict";
@@ -53,9 +54,22 @@
 
   /* ---------------- API ---------------- */
 
+  /** Every call goes through here, so the offline banner (Step 4) knows whether the hub was reachable. */
   async function api(action, payload) {
+    const res = await apiCall(action, payload);
+    noteNetwork(res);
+    return res;
+  }
+
+  async function apiCall(action, payload) {
     const body = Object.assign({ action: action }, payload || {});
-    if (MOCK) return mockApi(body);
+    if (MOCK) {
+      // &fail=network: every call except getHome "can't reach the hub" until the banner's Retry is tapped.
+      if (mockNetDown && body.action !== "getHome") {
+        return new Promise(function (resolve) { setTimeout(function () { resolve({ ok: false, error: "network" }); }, 300); });
+      }
+      return mockApi(body);
+    }
     if (typeof API !== "string" || !/^https:\/\//.test(API)) return { ok: false, error: "not-configured" };
     let res;
     try {
@@ -79,7 +93,8 @@
   // Placeholder people only (example.org). Extra switches: &as=elder|design|calendar|member picks who you are
   // (&as=pastor is an old alias for elder),
   // &empty=1 shows the empty This week / design / calendar states, &quota=ok hides the low-quota banner, &fail=prefs makes the
-  // Assignment emails toggle fail (to see the revert + toast), &view=week opens the Calendar in Week view.
+  // Assignment emails toggle fail (to see the revert + toast), &view=week opens the Calendar in Week view,
+  // &fail=network makes every call after Home "can't reach the hub" until the offline banner's Retry is tapped (Step 4).
   const MOCK_CODE = "123456";
   const MOCK_TOKEN = "mock_token_0000000000000000000000000000000000";
   const MOCK_ROLES = ["elder", "group_leader", "design", "calendar"];
@@ -120,6 +135,7 @@
   const MOCK_AS = { elder: "mock-person-1", pastor: "mock-person-1", design: "mock-person-3", calendar: "mock-person-4",
     member: "mock-person-5" };
   const mockMeId = MOCK_AS[params.get("as")] || MOCK_AS.elder;
+  let mockNetDown = MOCK && params.get("fail") === "network"; // Step 4: see apiCall()
   let mockSeq = 100;
   const MOCK_EMPTY = params.get("empty") === "1";
 
@@ -842,8 +858,39 @@
     $("tabbar").hidden = !inApp;
     document.body.classList.toggle("tabs", inApp);
     $("topBar").hidden = inApp && viewId !== "viewHome";
+    updateNetBanner(); // the full-screen error view has its own Try again, so the banner steps aside there
     window.scrollTo(0, 0);
   }
+
+  /* ---------------- offline / can't-reach banner (Step 4) ---------------- */
+
+  // netFailed: the last API call couldn't reach the hub (fetch threw). Cleared by the next call that gets any reply,
+  // or when the phone comes back online. The banner shows while offline or netFailed (never over the error view).
+  let netFailed = false;
+  const NET_TEXT = {
+    offline: "You’re offline. Changes won’t save until you’re back online.",
+    unreachable: "Can’t reach the hub right now. Check your connection, then tap Retry."
+  };
+
+  function noteNetwork(res) {
+    const failed = !!res && res.error === "network";
+    if (failed === netFailed) return;
+    netFailed = failed;
+    updateNetBanner();
+  }
+
+  function updateNetBanner() {
+    const offline = navigator.onLine === false;
+    $("netText").textContent = offline ? NET_TEXT.offline : NET_TEXT.unreachable;
+    $("netBanner").hidden = !(offline || netFailed) || !$("viewError").hidden;
+  }
+
+  window.addEventListener("offline", updateNetBanner);
+  window.addEventListener("online", function () {
+    netFailed = false;
+    updateNetBanner();
+    if (!$("viewError").hidden && token()) boot(); // the app couldn't start: try again by itself
+  });
 
   function setBusy(btn, busy) {
     btn.disabled = busy;
@@ -2612,7 +2659,7 @@
         text = d.seesAll ? "Projects you own or have tasks in show up here. See All for the rest." : "Projects you own or have tasks in show up here.";
       } else {
         title = "No active projects";
-        text = d.canCreate ? "Tap + to start one." : "";
+        text = d.canCreate ? "Tap + to start one." : "Active projects show up here.";
       }
       list.appendChild(emptyState("projects", title, text));
     }
@@ -3464,6 +3511,33 @@
       toast(messageFor(res));
     }
   });
+
+  // Banner Retry: one light call to see whether the hub answers; if it does, the banner clears (api → noteNetwork)
+  // and the current screen reloads its data. Sheets sit above the banner, so none is open when this runs.
+  $("netRetry").addEventListener("click", async function () {
+    const btn = $("netRetry");
+    if (btn.disabled) return;
+    mockNetDown = false;
+    if (navigator.onLine === false) { toast("Still offline. Tap Retry once you’re back online."); return; }
+    setBusy(btn, true);
+    const res = await api("me", { token: token() });
+    setBusy(btn, false);
+    if (res.error === "network") { toast(MESSAGES.network); return; }
+    if (!state.me) return; // signed out: nothing to reload (the sign-in screen works again)
+    if (handleSignedOut(res)) return;
+    route();
+  });
+
+  /* ---------------- service worker (Step 4: shell-only cache, see sw.js) ---------------- */
+
+  // Live site only: not in ?mock=1 and not over plain http (local testing), so development never runs stale files.
+  if (!MOCK && location.protocol === "https:" && "serviceWorker" in navigator) {
+    window.addEventListener("load", function () {
+      try {
+        navigator.serviceWorker.register("sw.js", { scope: "./" }).catch(function () { /* the app works without it */ });
+      } catch (e) { /* ignore */ }
+    });
+  }
 
   /* ---------------- boot ---------------- */
 
