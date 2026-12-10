@@ -1,6 +1,6 @@
 # Build spec: Trinity Team Hub, part 1
 
-One phone app for Trinity's pastors, elders and teams. One sign-in, and each person sees the areas for their roles. Part 1 builds the base everything else plugs into: sign-in, people and roles, the home screen with role-based tiles, and Projects (projects, tasks, subtasks, assignees).
+One phone app for Trinity's elders and teams. One sign-in, and each person sees the areas for their roles. Part 1 builds the base everything else plugs into: sign-in, people and roles, the home screen with role-based tiles, and Projects (projects, tasks, subtasks, assignees).
 
 Put this file in the repo at docs/spec.md. A starter CLAUDE.md is at the end.
 
@@ -18,7 +18,7 @@ Quota facts in Part 3 were checked against Google's Apps Script quota page on De
 **In part 1**
 
 - Sign-in with a 6-digit code emailed once per phone. The phone then stays signed in.
-- People and roles, managed by pastors inside the app.
+- People and roles, managed by elders inside the app.
 - Home screen with tiles shown by role.
 - Projects: create a project, break it into tasks and subtasks, assign people, set due dates, track progress.
 - Updates feed (recent project/task assignments and changes the person is allowed to see).
@@ -73,12 +73,12 @@ docs/reference-styles.css
 
 Every request is a JSON object {action, token?, ...} (omit token only for requestCode and verifyCode). Every response is {ok: true, ...} or {ok: false, error: "<code>", message?: "…"}.
 
-Canonical error codes: signed-out, forbidden, invalid-code, code-expired, too-many-tries, rate-limited, busy, not-found, validation-error, cannot-remove-last-pastor.
+Canonical error codes: signed-out, forbidden, invalid-code, code-expired, too-many-tries, rate-limited, busy, not-found, validation-error, cannot-remove-last-elder.
 
 Actions by build step (bundle screen reads to avoid Apps Script's 30-concurrent-execution limit):
 
 - Step 1: requestCode, verifyCode, me, signOut
-- Step 2: getHome (returns me, areas, thisWeek, topProject), updatePreferences (self-toggle assignmentEmails), listPeopleAdmin (pastor only: people + devices + email quota status), savePerson (pastor only: add/edit), deactivatePerson (pastor only), revokeDevice (pastor only)
+- Step 2: getHome (returns me, areas, thisWeek, topProject), updatePreferences (self-toggle assignmentEmails), listPeopleAdmin (elder only: people + devices + email quota status), savePerson (elder only: add/edit), deactivatePerson (elder only), revokeDevice (elder only)
 - Step 3: listDirectory (active {id, name} only for assignee picker), listProjects, getProject (project + tasks + subtasks + directory), saveProject, saveTask, updateTaskStatus, deleteTask, getUpdates
 
 Claude Code must document exact request/response shapes in docs/api.md as each step is built and keep app.js and gas/Code.gs in lockstep with it.
@@ -118,18 +118,20 @@ Apps Script V8 has no crypto.getRandomValues() and Math.random() is not cryptogr
 
 ## Part 4. Roles, areas and permissions
 
-Roles (a person can have zero or more; validated against this allowlist): pastor, elder, group_leader, design, calendar (empty roles = Projects-only team member)
+Roles (a person can have zero or more; validated against this allowlist): elder, group_leader, design, calendar (empty roles = Projects-only team member)
+
+Elder role merge (Cristian, Dec 10, 2026): at Trinity elders and pastors are the same office, so there is no separate "pastor" role. "elder" is the top role and holds every permission that used to be pastor-only. People rows saved before the merge may still store "pastor"; the server reads it as "elder" (normalize on read) and writes back only normalized roles the next time the person is saved. "pastor" is not accepted from clients (savePerson → validation-error).
 
 ### Areas, and which roles see each tile
 
-| Area | Roles that see it | Part 1 state |
+| Area | Roles that see it | State |
 |---|---|---|
-| Projects | pastor, elder, plus anyone invited to a project (owns one, or is assigned a task/subtask in a non-archived one) | Built |
-| Shepherding | pastor, elder | Coming soon |
-| Community Groups | pastor, elder, group_leader | Coming soon (separate in Part 1) |
-| Design requests | pastor, elder, design | Coming soon |
-| Calendar | pastor, elder, calendar | Coming soon |
-| Journey Class | pastor, elder | Coming soon |
+| Projects | elder, plus anyone invited to a project (owns one, or is assigned a task/subtask in a non-archived one) | Built |
+| Shepherding | elder | Coming soon |
+| Community Groups | elder, group_leader | Coming soon (separate in Part 1) |
+| Design requests | elder, design | Built (Part 4, pulled forward) |
+| Calendar | elder, calendar | Built (Part 4, pulled forward) |
+| Journey Class | elder | Coming soon |
 
 Keep this table in one server config object; the server returns each person's area list after sign-in and the front end only draws what it's given.
 
@@ -137,17 +139,18 @@ Keep this table in one server config object; the server returns each person's ar
 
 - Every call except requestCode and verifyCode runs authenticate(token) which joins Devices + People, verifying revoked !== TRUE, not expired, and People.active === TRUE, loading fresh roles every time. Otherwise return {ok: false, error: "signed-out"}.
 - People & roles:
-  - Only pastors call listPeopleAdmin, savePerson, deactivatePerson, and revokeDevice.
+  - Only elders call listPeopleAdmin, savePerson, deactivatePerson, and revokeDevice.
   - Self-preference carve-out: any signed-in user may call updatePreferences to toggle their own assignmentEmails.
   - Directory split: listDirectory (for assignee pickers) returns only {id, name} for active === TRUE people — never emails, roles, or inactive rows.
-  - Last-pastor guard: reject any role edit or deactivation that would leave < 1 active pastor (cannot-remove-last-pastor).
+  - Last-elder guard: the church must always keep at least one active elder. Reject any role edit or deactivation that would leave < 1 active elder (cannot-remove-last-elder). A row still storing the legacy "pastor" role counts as an elder.
   - Email uniqueness & edits: enforce unique normalized email across all People rows (active + inactive). Editing a person's email invalidates their pending Codes and revokes their other Devices.
-  - Deactivation: revokes all devices immediately. Never delete People rows (so historical names resolve with an (inactive) indicator). Reject assigning tasks/projects to inactive people. deactivatePerson returns {activeOwnedProjects, openAssignedTasks} counts so the UI can warn the pastor to reassign.
+  - Deactivation: revokes all devices immediately. Never delete People rows (so historical names resolve with an (inactive) indicator). Reject assigning tasks/projects to inactive people. deactivatePerson returns {activeOwnedProjects, openAssignedTasks} counts so the UI can warn the elder to reassign.
+- Design requests & Calendar (Part 4): see docs/part4-mini-spec.md. Design: elder or design sees and submits; requester, assignee or elder edits; requester or elder deletes. Calendar: elder or calendar sees, adds, edits and deletes events.
 - Projects & tasks:
-  - Pastors and elders create projects and see all non-archived projects.
+  - Elders create projects and see all non-archived projects.
   - Projects access is invitation-only for everyone else (Cristian's rule, Dec 9, 2026): a person with no project involvement does not get the Projects area at all — the server leaves Projects out of their areas list (so no tile and no Projects tab) until they own a project or are assigned a task/subtask in one. The Updates tab follows the same rule, since its feed only contains project/task changes. Being assigned is the invitation; the Part 7 assignment email is how they learn of it.
   - Everyone else sees only non-archived projects they own or have a non-deleted task or subtask in.
-  - Project owner and pastors edit anything in the project, assign tasks/subtasks to any active person, and soft-delete tasks. Elders who do not own a project are read-only on it (unless assigned a task).
+  - Project owner and elders edit anything in the project, assign tasks/subtasks to any active person, and soft-delete tasks. (Before the Dec 10 Elder role merge this was "owner and pastors", with non-owner elders read-only; elders now hold the former pastor permissions.)
   - Non-editor assignees may only: (a) change status on tasks/subtasks assigned to them (updateTaskStatus, field-whitelisted), and (b) add subtasks under their own top-level task assigned only to themselves or left unassigned (cannot assign to outsiders, preventing unauthorized project access).
   - Updates (Log): return only targetType IN ('project', 'task') where projectId is in the caller's currently visible non-archived projects. Never return admin logs (person, device, settings) in Updates.
 
@@ -174,7 +177,7 @@ One tab per table, header row in row 1 (frozen), IDs from Utilities.getUuid().
 ### Task, subtask & progress invariants
 
 - 1-level-deep subtasks: Server verifies on create/edit that if parentId is set, parent exists, parent.parentId === "", parent.projectId === task.projectId, parentId !== task.id, and a reparented task has no children.
-- Soft-delete: deleteTask sets deletedAt = now (owner/pastors only) and cascades to subtasks. Exclude deletedAt !== "" from all lists, progress, and visibility checks.
+- Soft-delete: deleteTask sets deletedAt = now (owner/elders only) and cascades to subtasks. Exclude deletedAt !== "" from all lists, progress, and visibility checks.
 - Progress: total === 0 ? 0 : done / total over non-deleted top-level tasks (parentId === ""). Subtask counter on a task card shows doneSubtasks of totalSubtasks. Parent status is explicit (not auto-completed by subtasks).
 - doneAt: Set to now when transitioning to done; clear to "" when reopening to open or waiting.
 - order: Sequential integer scoped per (projectId, parentId) (max + 1 on create; sort order ASC, createdAt ASC).
@@ -192,14 +195,14 @@ Match docs/design-reference/ (7 screens) and reuse classes/tokens from docs/refe
   - Waiting: count of my status="waiting" tasks & subtasks in active projects.
   - Top project: active visible project with earliest dueDate (fallback: most recently updated; clean empty state if none).
   - Your areas 2-column tile grid. "Coming soon" tiles are dimmed and not tappable.
-- **Projects:** title bar with round + (pastors & elders only), segmented control Mine / All / Done (All only for pastors & elders):
+- **Projects:** title bar with round + (elders only), segmented control Mine / All / Done (All only for elders):
   - Mine: active projects I own or have tasks/subtasks in.
-  - All: all active projects (pastors/elders).
+  - All: all active projects (elders).
   - Done: done projects I can see. (archived projects are hidden from lists & Home.)
   - Project cards: title, due date, owner, progress bar, assignee avatar stack (distinct {owner} ∪ {task/subtask assignees}), "x of y".
-- **Project detail:** back button, dark header card (title, due date, owner, people count, progress, edit button for owner/pastors), Tasks list. Each task: round check, title, due date, status pill (Waiting in amber), assignee chip; tap to expand subtasks with their own checks; Add task button (owner/pastors). Bottom sheets for add/edit project, task, and subtask (title, assignee picker, due date, status, notes; delete button inside edit sheet for owner/pastors; non-editor assignees only see status toggle and Add subtask).
-- **People and roles** (pastors only, under Me): 80% email-quota warning banner (when remaining < 300), people list with role pills, + to add, tap to edit roles, deactivate (shows active projects/tasks warning count), and see/revoke devices (by deviceId, showing label, createdAt, lastSeenAt). Below it, "What each role sees" from server config.
-- **Me:** name, roles, email, Assignment emails toggle (on/off), this device, Sign out, and People and roles link for pastors.
+- **Project detail:** back button, dark header card (title, due date, owner, people count, progress, edit button for owner/elders), Tasks list. Each task: round check, title, due date, status pill (Waiting in amber), assignee chip; tap to expand subtasks with their own checks; Add task button (owner/elders). Bottom sheets for add/edit project, task, and subtask (title, assignee picker, due date, status, notes; delete button inside edit sheet for owner/elders; non-editor assignees only see status toggle and Add subtask).
+- **People and roles** (elders only, under Me): 80% email-quota warning banner (when remaining < 300), people list with role pills, + to add, tap to edit roles, deactivate (shows active projects/tasks warning count), and see/revoke devices (by deviceId, showing label, createdAt, lastSeenAt). Below it, "What each role sees" from server config.
+- **Me:** name, roles, email, Assignment emails toggle (on/off), this device, Sign out, and People and roles link for elders.
 - **Updates:** chronological feed of recent project/task assignments and changes across the user's visible projects; tapping an item opens that project (#project/{id}); clean empty state if none.
 - **Bottom bar:** floating pill tab bar (Home, Projects, Updates, Me) with env(safe-area-inset-bottom) padding so it never overlaps the iPhone home indicator or list bottom.
 
@@ -253,14 +256,14 @@ At every stop point, report:
 
 - Route all email sends through sendEmail_(to, subject, body, opts) which logs to an in-memory sentEmails[] array when TEST_MODE = true (never burns real email quota).
 - Prefix all test IDs/emails with __test__ and run cleanup in try { ... } finally { cleanupTestData_(); } so production tabs are never polluted even on failure.
-- Required test cases: wrong code, expired code, 6th try blocked, 4th code/hr rate-limited, prior code invalidated on resend, revoked token, deactivated user token rejected, non-pastor changing roles refused, last-pastor self-demotion refused, design-team person requesting unassigned project refused, non-editor assignee assigning subtask to outsider refused, formula-injection string escaped, duplicate assignment email suppressed.
+- Required test cases: wrong code, expired code, 6th try blocked, 4th code/hr rate-limited, prior code invalidated on resend, revoked token, deactivated user token rejected, non-elder changing roles refused, last-elder self-demotion refused, stored legacy "pastor" role read as elder and refused in savePerson, design-team person requesting unassigned project refused, non-editor assignee assigning subtask to outsider refused, formula-injection string escaped, duplicate assignment email suppressed.
 
 ---
 
 ## Part 9. What Cristian does himself
 
 - Before starting: export the 7 design-canvas PNGs into docs/design-reference/ and copy cg-leaders's base CSS into docs/reference-styles.css in the new trinity-hub repo.
-- Google Sheet & Apps Script (Workspace account): create the private Google Sheet, open Extensions › Apps Script, paste gas/Code.gs, run initHub("Cristian ...", "your@workspace-email") once from the editor (creates all 7 tabs/headers, generates AUTH_SALT, seeds your pastor row, and triggers OAuth approval).
+- Google Sheet & Apps Script (Workspace account): create the private Google Sheet, open Extensions › Apps Script, paste gas/Code.gs, run initHub("Cristian ...", "your@workspace-email") once from the editor (creates all 7 tabs/headers, generates AUTH_SALT, seeds your elder row, and triggers OAuth approval).
 - First deploy only: Deploy › New deployment › Web app (Execute as Me, Who has access Anyone). Copy the /exec URL into config.js (API) and into Settings.app_url in the Sheet (once GitHub Pages is live).
 - Important for Steps 2–4: whenever gas/Code.gs changes, update via Deploy › Manage deployments › Edit (pencil) › Version: New version › Deploy so the /exec URL never changes.
 - GitHub Pages: create xianmos007/trinity-hub, push repo, enable GitHub Pages from main / root.
@@ -281,7 +284,7 @@ At every stop point, report:
 ```markdown
 # Trinity Hub
 
-Phone web app (PWA) for Trinity's pastors, elders and teams. Static front end on GitHub Pages (main / root); Google Apps Script (gas/Code.gs) + private Google Sheet as the back end.
+Phone web app (PWA) for Trinity's elders and teams. Static front end on GitHub Pages (main / root); Google Apps Script (gas/Code.gs) + private Google Sheet as the back end.
 
 Read docs/spec.md before any work. Build strictly in the order of Part 8 and stop at every stop point for Cristian to test on his phone.
 

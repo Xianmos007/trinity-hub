@@ -130,7 +130,7 @@
         <div class="areas" id="areaGrid"></div>
         <div class="hintcard" id="areasHint" hidden>
           <svg class="ico brand-stroke" aria-hidden="true" focusable="false"><use href="#i-info"/></svg>
-          <span id="areasHintText">You see the areas for your teams. New areas show up here when a pastor adds you to a team.</span>
+          <span id="areasHintText">You see the areas for your teams. New areas show up here when an elder adds you to a team.</span>
         </div>
       </div>
     </section>
@@ -198,7 +198,7 @@
       <button class="btn sage block" type="button" id="signOutBtn"><span class="btn-label">Sign out</span></button>
     </section>
 
-    <!-- People and roles (pastors only; the server refuses everyone else too) -->
+    <!-- People and roles (elders only; the server refuses everyone else too) -->
     <section id="viewPeople" class="stack" hidden>
       <div class="titlebar">
         <a class="icon-btn" href="#me" aria-label="Back to Me"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
@@ -220,10 +220,10 @@
 
       <p class="label" id="roleSeesLabel" hidden>What each role sees</p>
       <div class="card list-card" id="roleSees" hidden></div>
-      <p class="tiny muted">Only pastors can change roles. Role changes apply the next time that person opens the app.</p>
+      <p class="tiny muted">Only elders can change roles. Role changes apply the next time that person opens the app.</p>
     </section>
 
-    <!-- Design requests (Part 4; pastor, elder, design — the server checks every call) -->
+    <!-- Design requests (Part 4; elder, design — the server checks every call) -->
     <section id="viewDesign" class="stack" hidden>
       <div class="titlebar">
         <a class="icon-btn" href="#home" aria-label="Back to Home"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
@@ -242,7 +242,7 @@
       <p class="tiny muted">Share files as Drive or web links, one per line. Uploads aren’t supported.</p>
     </section>
 
-    <!-- Calendar (Part 4; pastor, elder, calendar view — pastor, calendar edit) -->
+    <!-- Calendar (Part 4; elder, calendar — view and edit) -->
     <section id="viewCalendar" class="stack" hidden>
       <div class="titlebar">
         <a class="icon-btn" href="#home" aria-label="Back to Home"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
@@ -305,12 +305,11 @@
     </label>
     <fieldset class="field roles-field">
       <legend>Roles</legend>
-      <label class="check"><input type="checkbox" name="role" value="pastor"> Pastor</label>
       <label class="check"><input type="checkbox" name="role" value="elder"> Elder</label>
       <label class="check"><input type="checkbox" name="role" value="group_leader"> Group leader</label>
       <label class="check"><input type="checkbox" name="role" value="design"> Design team</label>
       <label class="check"><input type="checkbox" name="role" value="calendar"> Calendar team</label>
-      <p class="hint">No roles = Projects only, once they’re added to a project. Pastors can manage people and roles.</p>
+      <p class="hint">No roles = Projects only, once they’re added to a project. Elders can manage people and roles.</p>
     </fieldset>
     <p class="err" id="pfErr" role="alert"></p>
     <button class="btn primary block" type="submit" id="pfSave"><span class="btn-label">Save</span></button>

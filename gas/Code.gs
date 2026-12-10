@@ -63,18 +63,29 @@ var TABS = {
 /** Tabs added after Step 2: created with headers on first use (ensureTab_), so a live 7-tab Sheet needs no initHub re-run. */
 var LAZY_TABS = { DesignRequests: true, Events: true };
 
-/** Role allowlist (spec Part 4). Empty roles = Projects-only team member (once invited to a project). */
-var ROLES = ['pastor', 'elder', 'group_leader', 'design', 'calendar'];
+/**
+ * Role allowlist (spec Part 4; Elder role merge, Dec 10 2026). Empty roles = Projects-only team member
+ * (once invited to a project). At Trinity elders and pastors are one office: "elder" is the top role.
+ */
+var ROLES = ['elder', 'group_leader', 'design', 'calendar'];
+
+/**
+ * Stored role names read as another role (normalize on read). Rows written before the merge may still hold
+ * "pastor"; parseRoles_ turns it into "elder", and savePerson writes back only normalized roles.
+ * Never accepted from a client: validateRoles_ checks ROLES only.
+ */
+var LEGACY_ROLE_ALIASES = { pastor: 'elder' };
 
 /* Part 4 area permissions (docs/part4-mini-spec.md). */
-var PROJECT_SEE_ALL_ROLES = ['pastor', 'elder'];          // always get Projects/Updates
-var DESIGN_AREA_ROLES = ['pastor', 'elder', 'design'];    // see + submit design requests
-var DESIGN_STATUS_ROLES = ['pastor', 'elder', 'design'];  // take / assign / change status
-var DESIGN_EDIT_ROLES = ['pastor', 'elder'];              // edit any request (plus its requester and assignee)
-var DESIGN_DELETE_ROLES = ['pastor'];                     // delete any request (plus its requester)
+var ADMIN_ROLE = 'elder';                                 // People and roles admin; last-elder guard
+var PROJECT_SEE_ALL_ROLES = ['elder'];                    // always get Projects/Updates
+var DESIGN_AREA_ROLES = ['elder', 'design'];              // see + submit design requests
+var DESIGN_STATUS_ROLES = ['elder', 'design'];            // take / assign / change status
+var DESIGN_EDIT_ROLES = ['elder'];                        // edit any request (plus its requester and assignee)
+var DESIGN_DELETE_ROLES = ['elder'];                      // delete any request (plus its requester)
 var DESIGN_STATUSES = ['open', 'taken', 'done'];
-var CALENDAR_AREA_ROLES = ['pastor', 'elder', 'calendar'];
-var CALENDAR_EDIT_ROLES = ['pastor', 'calendar'];         // elders are view-only
+var CALENDAR_AREA_ROLES = ['elder', 'calendar'];          // see the calendar
+var CALENDAR_EDIT_ROLES = ['elder', 'calendar'];          // add / edit / delete events
 var EVENTS_PAST_DAYS = 7;                                 // listEvents default window: today − 7 …
 var EVENTS_AHEAD_DAYS = 62;                               // … through today + 62
 var EVENTS_RANGE_MAX_DAYS = 366;                          // longest from/to window a client may ask for
@@ -87,17 +98,17 @@ var LOCATION_MAX = 200;
 
 /**
  * Areas and which roles see each tile (spec Part 4) — the one server config object.
- * invite: true = Projects/Updates, shown only when hasProjectAccess_(person) (pastor/elder, or invited to a project).
+ * invite: true = Projects/Updates, shown only when hasProjectAccess_(person) (elder, or invited to a project).
  * state: 'built' | 'soon'. "updates" is the Updates tab, not a Home tile (the client draws no tile for it).
  */
 var AREAS = [
   { key: 'projects',         title: 'Projects',         roles: PROJECT_SEE_ALL_ROLES, invite: true, state: 'built' },
   { key: 'updates',          title: 'Updates',          roles: PROJECT_SEE_ALL_ROLES, invite: true, state: 'built' },
-  { key: 'shepherding',      title: 'Shepherding',      roles: ['pastor', 'elder'],                 state: 'soon' },
-  { key: 'community_groups', title: 'Community Groups', roles: ['pastor', 'elder', 'group_leader'], state: 'soon' },
-  { key: 'design_requests',  title: 'Design requests',  roles: DESIGN_AREA_ROLES,                   state: 'built' },
-  { key: 'calendar',         title: 'Calendar',         roles: CALENDAR_AREA_ROLES,                 state: 'built' },
-  { key: 'journey_class',    title: 'Journey Class',    roles: ['pastor', 'elder'],                 state: 'soon' }
+  { key: 'shepherding',      title: 'Shepherding',      roles: ['elder'],                 state: 'soon' },
+  { key: 'community_groups', title: 'Community Groups', roles: ['elder', 'group_leader'], state: 'soon' },
+  { key: 'design_requests',  title: 'Design requests',  roles: DESIGN_AREA_ROLES,         state: 'built' },
+  { key: 'calendar',         title: 'Calendar',         roles: CALENDAR_AREA_ROLES,       state: 'built' },
+  { key: 'journey_class',    title: 'Journey Class',    roles: ['elder'],                 state: 'soon' }
 ];
 
 /** Action allowlist. Only requestCode and verifyCode run without a token; every other action calls authenticate(). */
@@ -110,18 +121,18 @@ var ACTIONS = {
   // Step 2
   getHome:           function (p) { return getHome_(p); },
   updatePreferences: function (p) { return updatePreferences_(p); },
-  listPeopleAdmin:   function (p) { return listPeopleAdmin_(p); },   // pastor only
-  savePerson:        function (p) { return savePerson_(p); },        // pastor only
-  deactivatePerson:  function (p) { return deactivatePerson_(p); },  // pastor only
-  revokeDevice:      function (p) { return revokeDevice_(p); },      // pastor only
+  listPeopleAdmin:   function (p) { return listPeopleAdmin_(p); },   // elder only
+  savePerson:        function (p) { return savePerson_(p); },        // elder only
+  deactivatePerson:  function (p) { return deactivatePerson_(p); },  // elder only
+  revokeDevice:      function (p) { return revokeDevice_(p); },      // elder only
   // Part 4 (pulled forward): Design requests + Calendar
-  listDesignRequests:  function (p) { return listDesignRequests_(p); },   // pastor, elder, design
-  saveDesignRequest:   function (p) { return saveDesignRequest_(p); },    // pastor, elder, design (edit: requester, assignee, pastor, elder)
-  updateDesignStatus:  function (p) { return updateDesignStatus_(p); },   // pastor, elder, design; status/assigneeId only
-  deleteDesignRequest: function (p) { return deleteDesignRequest_(p); },  // requester or pastor
-  listEvents:          function (p) { return listEvents_(p); },           // pastor, elder, calendar
-  saveEvent:           function (p) { return saveEvent_(p); },            // pastor, calendar
-  deleteEvent:         function (p) { return deleteEvent_(p); }           // pastor, calendar
+  listDesignRequests:  function (p) { return listDesignRequests_(p); },   // elder, design
+  saveDesignRequest:   function (p) { return saveDesignRequest_(p); },    // elder, design (edit: requester, assignee, elder)
+  updateDesignStatus:  function (p) { return updateDesignStatus_(p); },   // elder, design; status/assigneeId only
+  deleteDesignRequest: function (p) { return deleteDesignRequest_(p); },  // requester or elder
+  listEvents:          function (p) { return listEvents_(p); },           // elder, calendar
+  saveEvent:           function (p) { return saveEvent_(p); },            // elder, calendar
+  deleteEvent:         function (p) { return deleteEvent_(p); }           // elder, calendar
 };
 
 /* Test hooks. TEST_MODE routes email into sentEmails[] instead of MailApp. */
@@ -144,7 +155,7 @@ function setupHub() {
 
 /**
  * Creates all 9 tabs with exact headers (frozen row 1, plain text), seeds Settings,
- * generates AUTH_SALT if absent, and seeds one active pastor row. Safe to re-run.
+ * generates AUTH_SALT if absent, and seeds one active elder row. Safe to re-run.
  * (An existing 7-tab Sheet does not need this re-run: DesignRequests/Events are created on first use.)
  */
 function initHub(name, email) {
@@ -181,17 +192,17 @@ function initHub(name, email) {
       props.setProperty('AUTH_SALT', randomB64_());
     }
 
-    // Seed pastor row (idempotent on email).
+    // Seed elder row (idempotent on email).
     var people = readTable_('People');
     var found = null;
     people.rows.forEach(function (r) { if (normEmail_(r.email) === normEmail) found = r; });
     var now = isoNow_();
     if (!found) {
       appendRow_('People', {
-        id: Utilities.getUuid(), name: cleanName, email: normEmail, roles: 'pastor',
+        id: Utilities.getUuid(), name: cleanName, email: normEmail, roles: ADMIN_ROLE,
         active: true, assignmentEmails: true, createdAt: now, updatedAt: now
       });
-      Logger.log('initHub: seeded pastor row.');
+      Logger.log('initHub: seeded elder row.');
     } else {
       Logger.log('initHub: a People row with that email already exists; left unchanged.');
     }
@@ -496,8 +507,8 @@ function getHome_(p) {
     if (due && due <= limit) dueThisWeek++;               // includes overdue
   });
 
-  // Visible active projects: pastors/elders see all; everyone else owned or with a task/subtask of theirs.
-  var seesAll = auth.roles.indexOf('pastor') !== -1 || auth.roles.indexOf('elder') !== -1;
+  // Visible active projects: elders see all; everyone else owned or with a task/subtask of theirs.
+  var seesAll = hasAnyRole_(auth.roles, PROJECT_SEE_ALL_ROLES);
   var involved = {};
   tasks.forEach(function (t) { if (t.assigneeId === meId) involved[t.projectId] = true; });
   var top = null;
@@ -560,9 +571,9 @@ function updatePreferences_(p) {
   });
 }
 
-/** listPeopleAdmin {token} (pastor only) → {people, emailQuota, roles, roleAreas}. */
+/** listPeopleAdmin {token} (elder only) → {people, emailQuota, roles, roleAreas}. */
 function listPeopleAdmin_(p) {
-  var g = requirePastor_(p);
+  var g = requireElder_(p);
   if (g.error) return g.error;
   var devices = readTable_('Devices').rows;
   var people = readTable_('People').rows.map(function (r) {
@@ -576,12 +587,14 @@ function listPeopleAdmin_(p) {
 }
 
 /**
- * savePerson {token, id?, name, email, roles[], active?} (pastor only) → {person, revokedDevices}.
+ * savePerson {token, id?, name, email, roles[], active?} (elder only) → {person, revokedDevices}.
  * No id = add. Email is unique across ALL People rows. Editing an email invalidates the person's
- * pending codes and revokes their other devices. Last-pastor guard applies.
+ * pending codes and revokes their other devices. Last-elder guard applies. Roles are always written back
+ * normalized (a stored legacy "pastor" becomes "elder" the first time the row is saved); "pastor" in the
+ * payload is refused as an unknown role.
  */
 function savePerson_(p) {
-  var g = requirePastor_(p);
+  var g = requireElder_(p);
   if (g.error) return g.error;
   var actor = g.auth;
   var isNew = p.id === undefined || p.id === null || p.id === '';
@@ -624,10 +637,10 @@ function savePerson_(p) {
     var oldRoles = parseRoles_(row.roles);
     var wasActive = bool_(row.active);
     var willBeActive = p.active === undefined ? wasActive : p.active;
-    var wasPastor = wasActive && oldRoles.indexOf('pastor') !== -1;
-    var staysPastor = willBeActive && roles.indexOf('pastor') !== -1;
-    if (wasPastor && !staysPastor && otherActivePastors_(people.rows, row.id) < 1) {
-      return lastPastorFail_();
+    var wasElder = wasActive && oldRoles.indexOf(ADMIN_ROLE) !== -1;
+    var staysElder = willBeActive && roles.indexOf(ADMIN_ROLE) !== -1;
+    if (wasElder && !staysElder && otherActiveElders_(people.rows, row.id) < 1) {
+      return lastElderFail_();
     }
 
     var oldEmail = normEmail_(row.email);
@@ -636,6 +649,9 @@ function savePerson_(p) {
     if (row.name !== name) changes.push('name');
     if (emailChanged) changes.push('email');
     if (oldRoles.join(',') !== roles.join(',')) changes.push('roles=' + (roles.join(',') || 'none'));
+    else if (String(row.roles == null ? '' : row.roles) !== roles.join(',')) {
+      changes.push('roles normalized=' + (roles.join(',') || 'none'));  // e.g. legacy "pastor" → "elder"
+    }
     if (wasActive !== willBeActive) changes.push('active=' + willBeActive);
 
     updateRow_(people, row, { name: name, email: email, roles: roles.join(','), active: willBeActive, updatedAt: now });
@@ -643,7 +659,7 @@ function savePerson_(p) {
     var revoked = 0;
     if (emailChanged) {
       invalidateCodes_(hmac_('email:' + oldEmail), now);
-      // "Other" devices: keep only the device making this call (when a pastor edits their own email).
+      // "Other" devices: keep only the device making this call (when an elder edits their own email).
       revoked += revokeDevicesFor_(row.id, row.id === actor.person.id ? actor.device.id : null);
     }
     if (wasActive && !willBeActive) revoked += revokeDevicesFor_(row.id, null);
@@ -655,12 +671,12 @@ function savePerson_(p) {
 }
 
 /**
- * deactivatePerson {token, id, preview?} (pastor only) → {activeOwnedProjects, openAssignedTasks, revokedDevices, person}.
- * preview: true returns the counts (and runs the last-pastor guard) without changing anything,
+ * deactivatePerson {token, id, preview?} (elder only) → {activeOwnedProjects, openAssignedTasks, revokedDevices, person}.
+ * preview: true returns the counts (and runs the last-elder guard) without changing anything,
  * so the UI can show the warning in its confirm step. Never deletes the People row.
  */
 function deactivatePerson_(p) {
-  var g = requirePastor_(p);
+  var g = requireElder_(p);
   if (g.error) return g.error;
   var actor = g.auth;
   if (typeof p.id !== 'string' || !p.id) return fail_('validation-error', 'Unknown person.');
@@ -671,8 +687,8 @@ function deactivatePerson_(p) {
     var row = findById_(people.rows, p.id);
     if (!row) return fail_('not-found', 'That person was not found.');
     var wasActive = bool_(row.active);
-    if (wasActive && parseRoles_(row.roles).indexOf('pastor') !== -1 && otherActivePastors_(people.rows, row.id) < 1) {
-      return lastPastorFail_();
+    if (wasActive && parseRoles_(row.roles).indexOf(ADMIN_ROLE) !== -1 && otherActiveElders_(people.rows, row.id) < 1) {
+      return lastElderFail_();
     }
     var counts = workloadCounts_(row.id);
     if (preview) {
@@ -695,9 +711,9 @@ function deactivatePerson_(p) {
   return preview ? run() : withLock_(run);
 }
 
-/** revokeDevice {token, deviceId} (pastor only) → {device, signedOutSelf}. */
+/** revokeDevice {token, deviceId} (elder only) → {device, signedOutSelf}. */
 function revokeDevice_(p) {
-  var g = requirePastor_(p);
+  var g = requireElder_(p);
   if (g.error) return g.error;
   var actor = g.auth;
   if (typeof p.deviceId !== 'string' || !p.deviceId) return fail_('validation-error', 'Unknown device.');
@@ -720,15 +736,15 @@ function signedOut_() {
   return fail_('signed-out', 'Please sign in again.');
 }
 
-function lastPastorFail_() {
-  return fail_('cannot-remove-last-pastor', 'There must always be at least one active pastor.');
+function lastElderFail_() {
+  return fail_('cannot-remove-last-elder', 'There must always be at least one active elder.');
 }
 
-/** Authenticates and requires the pastor role (fresh from People). Returns {auth} or {error}. */
-function requirePastor_(p) {
+/** Authenticates and requires the elder role (fresh from People; a stored "pastor" counts). Returns {auth} or {error}. */
+function requireElder_(p) {
   var auth = authenticate(p.token);
   if (!auth) return { error: signedOut_() };
-  if (auth.roles.indexOf('pastor') === -1) return { error: fail_('forbidden', 'Only pastors can do that.') };
+  if (auth.roles.indexOf(ADMIN_ROLE) === -1) return { error: fail_('forbidden', 'Only elders can do that.') };
   return { auth: auth };
 }
 
@@ -738,13 +754,13 @@ function findById_(rows, id) {
 }
 
 /**
- * Active pastors other than excludeId. In TEST_MODE only __test__ people count, so runTests()
- * can exercise the last-pastor guard without touching (or depending on) the real pastor rows.
+ * Active elders other than excludeId (a stored legacy "pastor" counts, via parseRoles_). In TEST_MODE only
+ * __test__ people count, so runTests() can exercise the last-elder guard without touching the real elder rows.
  */
-function otherActivePastors_(rows, excludeId) {
+function otherActiveElders_(rows, excludeId) {
   return rows.filter(function (r) {
     if (r.id === excludeId || !bool_(r.active)) return false;
-    if (parseRoles_(r.roles).indexOf('pastor') === -1) return false;
+    if (parseRoles_(r.roles).indexOf(ADMIN_ROLE) === -1) return false;
     return !TEST_MODE || isTestPerson_(r);
   }).length;
 }
@@ -753,7 +769,7 @@ function isTestPerson_(r) {
   return String(r.id).indexOf(TEST_PREFIX) === 0 || normEmail_(r.email).indexOf(TEST_PREFIX) === 0;
 }
 
-/** Roles payload → deduped array in allowlist order, or null if not an array / unknown role. */
+/** Roles payload → deduped array in allowlist order, or null if not an array / unknown role (incl. legacy "pastor"). */
 function validateRoles_(v) {
   if (v === undefined || v === null) v = [];
   if (!Array.isArray(v) || v.length > 20) return null;
@@ -791,7 +807,7 @@ function deviceExpired_(d, nowMs) {
   return !created || !expires || nowMs >= expires || nowMs >= created + TOKEN_ABSOLUTE_MS;
 }
 
-/** Admin view of a person (pastors only): never includes token hashes. */
+/** Admin view of a person (elders only): never includes token hashes. */
 function adminPerson_(r, deviceRows, currentDeviceId) {
   var nowMs = nowMs_();
   var devices = deviceRows.filter(function (d) { return d.personId === r.id; }).map(function (d) {
@@ -1084,7 +1100,7 @@ function designAssignees_(peopleRows) {
   });
 }
 
-var DESIGN_FORBIDDEN = 'Design requests are for pastors, elders and the design team.';
+var DESIGN_FORBIDDEN = 'Design requests are for elders and the design team.';
 
 /** listDesignRequests {token} → {requests (non-deleted, newest first), assignees, canChangeStatus}. */
 function listDesignRequests_(p) {
@@ -1106,7 +1122,7 @@ function listDesignRequests_(p) {
 /**
  * saveDesignRequest {token, id?, title, details?, neededBy?, assigneeId?, fileLinks?, status?} → {request}.
  * No id = create (requesterId = caller; status = given status, else "taken" if assigned, else "open").
- * With id = edit (requester, assignee, pastors, elders); every editable field is replaced by the payload.
+ * With id = edit (requester, assignee, elders); every editable field is replaced by the payload.
  */
 function saveDesignRequest_(p) {
   var g = requireRoles_(p, DESIGN_AREA_ROLES, DESIGN_FORBIDDEN);
@@ -1134,9 +1150,9 @@ function saveDesignRequest_(p) {
   if (status === null || (status && DESIGN_STATUSES.indexOf(status) === -1)) {
     return invalid_('Status must be open, taken or done.', 'status');
   }
-  // Explicit: only design/pastor/elder may set status or assign (today that is everyone in the area).
+  // Explicit: only design/elder may set status or assign (today that is everyone in the area).
   if ((status || assigneeId) && !hasAnyRole_(auth.roles, DESIGN_STATUS_ROLES)) {
-    return fail_('forbidden', 'Only the design team, pastors and elders can assign requests or change their status.');
+    return fail_('forbidden', 'Only the design team and elders can assign requests or change their status.');
   }
   if (!ensureTab_('DesignRequests')) return busy_();
 
@@ -1159,7 +1175,7 @@ function saveDesignRequest_(p) {
     var row = findById_(table.rows, p.id);
     if (!row || row.deletedAt) return fail_('not-found', 'That request was not found. It may have been deleted.');
     if (!canEditDesign_(row, auth)) {
-      return fail_('forbidden', 'Only the person who asked, the person it is assigned to, pastors and elders can edit this request.');
+      return fail_('forbidden', 'Only the person who asked, the person it is assigned to, and elders can edit this request.');
     }
     var patch = { title: title, details: details, neededBy: neededBy, assigneeId: assigneeId, fileLinks: links, updatedAt: now };
     if (status) patch.status = status;
@@ -1181,7 +1197,7 @@ function updateDesignStatus_(p) {
   if (g.error) return g.error;
   var auth = g.auth;
   if (!hasAnyRole_(auth.roles, DESIGN_STATUS_ROLES)) {
-    return fail_('forbidden', 'Only the design team, pastors and elders can take, assign or change the status of requests.');
+    return fail_('forbidden', 'Only the design team and elders can take, assign or change the status of requests.');
   }
   if (typeof p.id !== 'string' || !p.id) return invalid_('Unknown request.');
   var patch = {};
@@ -1221,7 +1237,7 @@ function updateDesignStatus_(p) {
   });
 }
 
-/** deleteDesignRequest {token, id} → {id}. Soft delete (deletedAt = now); requester or pastor only. */
+/** deleteDesignRequest {token, id} → {id}. Soft delete (deletedAt = now); requester or elder only. */
 function deleteDesignRequest_(p) {
   var g = requireRoles_(p, DESIGN_AREA_ROLES, DESIGN_FORBIDDEN);
   if (g.error) return g.error;
@@ -1233,7 +1249,7 @@ function deleteDesignRequest_(p) {
     var row = findById_(table.rows, p.id);
     if (!row || row.deletedAt) return fail_('not-found', 'That request was not found. It may have been deleted.');
     if (!canDeleteDesign_(row, auth)) {
-      return fail_('forbidden', 'Only the person who asked, or a pastor, can delete this request.');
+      return fail_('forbidden', 'Only the person who asked, or an elder, can delete this request.');
     }
     var now = isoNow_();
     updateRow_(table, row, { deletedAt: now, updatedAt: now });
@@ -1244,8 +1260,8 @@ function deleteDesignRequest_(p) {
 
 /* ---- Calendar ---- */
 
-var CALENDAR_FORBIDDEN = 'The calendar is for pastors, elders and the calendar team.';
-var CALENDAR_EDIT_FORBIDDEN = 'Only pastors and the calendar team can add or change events.';
+var CALENDAR_FORBIDDEN = 'The calendar is for elders and the calendar team.';
+var CALENDAR_EDIT_FORBIDDEN = 'Only elders and the calendar team can add or change events.';
 
 function publicEvent_(r, peopleById) {
   var by = peopleById[r.createdBy];
@@ -1306,7 +1322,7 @@ function listEvents_(p) {
     canEdit: hasAnyRole_(g.auth.roles, CALENDAR_EDIT_ROLES) };
 }
 
-/** saveEvent {token, id?, title, date, startTime?, endTime?, location?, notes?} → {event}. Pastor or calendar role. */
+/** saveEvent {token, id?, title, date, startTime?, endTime?, location?, notes?} → {event}. Elder or calendar role. */
 function saveEvent_(p) {
   var g = requireRoles_(p, CALENDAR_EDIT_ROLES, CALENDAR_EDIT_FORBIDDEN);
   if (g.error) return g.error;
@@ -1353,7 +1369,7 @@ function saveEvent_(p) {
   });
 }
 
-/** deleteEvent {token, id} → {id}. Soft delete; pastor or calendar role. */
+/** deleteEvent {token, id} → {id}. Soft delete; elder or calendar role. */
 function deleteEvent_(p) {
   var g = requireRoles_(p, CALENDAR_EDIT_ROLES, CALENDAR_EDIT_FORBIDDEN);
   if (g.error) return g.error;
@@ -1442,20 +1458,23 @@ function publicMe_(person) {
   };
 }
 
+/**
+ * Stored roles cell → deduped array in ROLES order. Legacy names are normalized on read
+ * (LEGACY_ROLE_ALIASES: "pastor" → "elder"); unknown names are dropped.
+ */
 function parseRoles_(v) {
   var seen = {};
-  return String(v == null ? '' : v).split(',')
-    .map(function (s) { return s.trim().toLowerCase(); })
-    .filter(function (s) {
-      if (ROLES.indexOf(s) === -1 || seen[s]) return false;
-      seen[s] = true;
-      return true;
-    });
+  String(v == null ? '' : v).split(',').forEach(function (s) {
+    s = s.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(LEGACY_ROLE_ALIASES, s)) s = LEGACY_ROLE_ALIASES[s];
+    if (ROLES.indexOf(s) !== -1) seen[s] = true;
+  });
+  return ROLES.filter(function (r) { return seen[r]; });
 }
 
 /**
  * Areas visible for a role list, in AREAS order. Invitation-only areas (Projects, Updates) are included
- * only when projectAccess is true; if projectAccess is omitted it comes from the roles alone (pastor/elder).
+ * only when projectAccess is true; if projectAccess is omitted it comes from the roles alone (elder).
  */
 function areasForRoles_(roles, projectAccess) {
   roles = roles || [];
@@ -1473,7 +1492,7 @@ function areasFor_(person, data) {
 }
 
 /**
- * Projects access is invitation-only (spec Part 4, Dec 9 patch): true when the person is a pastor or elder,
+ * Projects access is invitation-only (spec Part 4, Dec 9 patch): true when the person is an elder,
  * OR owns a non-archived project, OR is the assignee of a non-deleted task/subtask in a non-archived project.
  * data (optional) = { projects: Projects rows, tasks: non-deleted Tasks rows } to reuse rows already read.
  */
@@ -1774,7 +1793,7 @@ function runTests() {
 
   var emailA = TEST_PREFIX + 'member.a@example.test';
   var emailB = TEST_PREFIX + 'member.b@example.test';
-  var emailC = TEST_PREFIX + 'pastor.c@example.test';
+  var emailC = TEST_PREFIX + 'elder.c@example.test';
   var emailD = TEST_PREFIX + 'member.d@example.test';
   var emailNobody = TEST_PREFIX + 'nobody@example.test';
 
@@ -1784,7 +1803,7 @@ function runTests() {
     [
       { id: TEST_PREFIX + 'pA', name: TEST_PREFIX + 'Member A', email: emailA, roles: '' },
       { id: TEST_PREFIX + 'pB', name: TEST_PREFIX + 'Member B', email: emailB, roles: 'design' },
-      { id: TEST_PREFIX + 'pC', name: TEST_PREFIX + 'Pastor C', email: emailC, roles: 'pastor,elder' },
+      { id: TEST_PREFIX + 'pC', name: TEST_PREFIX + 'Elder C', email: emailC, roles: 'elder' },
       { id: TEST_PREFIX + 'pD', name: TEST_PREFIX + 'Member D', email: emailD, roles: '' }
     ].forEach(function (p) {
       p.active = true; p.assignmentEmails = true; p.createdAt = now; p.updatedAt = now;
@@ -1879,7 +1898,7 @@ function runTests() {
     var sc = signIn(emailC);
     var tokC = sc.verify.token;
     var meC = me_({ token: tokC });
-    check('pastor signs in with all areas', meC.ok && meC.areas.length === AREAS.length, meC);
+    check('elder signs in with all areas', meC.ok && meC.areas.length === AREAS.length, meC);
     var people = readTable_('People');
     var rowC = people.rows.filter(function (r) { return r.id === TEST_PREFIX + 'pC'; })[0];
     updateRow_(people, rowC, { active: false });
@@ -1910,20 +1929,21 @@ function runTests() {
     check('label sanitized to 60 chars', sanitizeLabel_(new Array(100).join('ab') + '\n<x>').length <= LABEL_MAX);
 
     /* ---------------- Step 2: Home, preferences, People and roles ---------------- */
-    // The last-pastor guard only counts __test__ people while TEST_MODE is on (see otherActivePastors_).
+    // The last-elder guard only counts __test__ people while TEST_MODE is on (see otherActiveElders_).
+    // P1 is stored as "elder"; P2 is stored with the legacy "pastor" role (Elder role merge, read as elder).
     var pP1 = TEST_PREFIX + 'pP1', pP2 = TEST_PREFIX + 'pP2', pM1 = TEST_PREFIX + 'pM1', pM2 = TEST_PREFIX + 'pM2';
     var pC = TEST_PREFIX + 'pC';
-    var emailP1 = TEST_PREFIX + 'pastor.p1@example.test';
-    var emailP1b = TEST_PREFIX + 'pastor.p1b@example.test';
-    var emailP2 = TEST_PREFIX + 'pastor.p2@example.test';
+    var emailP1 = TEST_PREFIX + 'elder.p1@example.test';
+    var emailP1b = TEST_PREFIX + 'elder.p1b@example.test';
+    var emailP2 = TEST_PREFIX + 'elder.p2@example.test';
     var emailM1 = TEST_PREFIX + 'member.m1@example.test';
     var emailM2 = TEST_PREFIX + 'member.m2@example.test';
     var emailM2b = TEST_PREFIX + 'member.m2b@example.test';
     var emailN1 = TEST_PREFIX + 'new.n1@example.test';
     var now2 = isoNow_();
     [
-      { id: pP1, name: TEST_PREFIX + 'Pastor P1', email: emailP1, roles: 'pastor' },
-      { id: pP2, name: TEST_PREFIX + 'Pastor P2', email: emailP2, roles: 'pastor' },
+      { id: pP1, name: TEST_PREFIX + 'Elder P1', email: emailP1, roles: 'elder' },
+      { id: pP2, name: TEST_PREFIX + 'Elder P2', email: emailP2, roles: 'pastor' },   // legacy row
       { id: pM1, name: TEST_PREFIX + 'Member M1', email: emailM1, roles: '' },
       { id: pM2, name: TEST_PREFIX + 'Member M2', email: emailM2, roles: 'design' }
     ].forEach(function (p) {
@@ -1986,18 +2006,41 @@ function runTests() {
     check('getHome hides projects the person is not in', hM2.ok && hM2.topProject === null &&
       hM2.thisWeek.dueThisWeek === 0 && hM2.thisWeek.waiting === 0, hM2);
 
-    // Non-pastors are refused by every admin action.
+    // Non-elders are refused by every admin action (the design role is not enough either).
     var fSave = savePerson_({ token: tokM1, name: TEST_PREFIX + 'X', email: TEST_PREFIX + 'dup.x@example.test', roles: [] });
-    check('non-pastor savePerson refused (forbidden)', !fSave.ok && fSave.error === 'forbidden', fSave);
-    var fRole = savePerson_({ token: tokM1, id: pM1, name: TEST_PREFIX + 'Member M1', email: emailM1, roles: ['pastor'] });
+    check('non-elder savePerson refused (forbidden)', !fSave.ok && fSave.error === 'forbidden', fSave);
+    var fRole = savePerson_({ token: tokM1, id: pM1, name: TEST_PREFIX + 'Member M1', email: emailM1, roles: ['elder'] });
     var m1Row = findById_(readTable_('People').rows, pM1);
-    check('non-pastor changing roles refused, row unchanged', fRole.error === 'forbidden' && m1Row.roles === '', fRole);
+    check('non-elder changing roles refused, row unchanged', fRole.error === 'forbidden' && m1Row.roles === '', fRole);
     var fOthers = [listPeopleAdmin_({ token: tokM1 }), deactivatePerson_({ token: tokM1, id: pM2 }),
-      revokeDevice_({ token: tokM1, deviceId: TEST_PREFIX + 'x' })];
-    check('non-pastor listPeopleAdmin / deactivatePerson / revokeDevice refused',
+      revokeDevice_({ token: tokM1, deviceId: TEST_PREFIX + 'x' }), listPeopleAdmin_({ token: tokM2 })];
+    check('non-elder listPeopleAdmin / deactivatePerson / revokeDevice refused',
       fOthers.every(function (r) { return !r.ok && r.error === 'forbidden'; }), fOthers);
 
-    // listPeopleAdmin (pastor).
+    // Elder role merge: a People row stored with the legacy "pastor" role is read as an elder.
+    var allKeys = AREAS.map(function (a) { return a.key; }).join(',');
+    var meP2 = me_({ token: tokP2 });
+    check('stored "pastor" is read as elder: roles, all areas (incl. projects, design, calendar)',
+      meP2.ok && meP2.me.roles.join(',') === 'elder' &&
+      meP2.areas.map(function (a) { return a.key; }).join(',') === allKeys, meP2);
+    var lpP2 = listPeopleAdmin_({ token: tokP2 });
+    var lpP2Self = lpP2.ok ? findById_(lpP2.people, pP2) : null;
+    check('stored "pastor" gets People and roles admin; admin view shows role elder',
+      lpP2.ok && lpP2Self && lpP2Self.roles.join(',') === 'elder' && lpP2.roles.indexOf('pastor') === -1, lpP2Self);
+    var dsP2 = listDesignRequests_({ token: tokP2 });
+    var evP2 = listEvents_({ token: tokP2 });
+    check('stored "pastor" gets Design requests (can change status) and Calendar (can edit)',
+      dsP2.ok && dsP2.canChangeStatus === true && evP2.ok && evP2.canEdit === true, [dsP2.error, evP2.error]);
+    var sPastorNew = savePerson_({ token: tokP1, name: TEST_PREFIX + 'X', email: TEST_PREFIX + 'dup.x@example.test', roles: ['pastor'] });
+    var sPastorEdit = savePerson_({ token: tokP1, id: pM2, name: TEST_PREFIX + 'Member M2', email: emailM2, roles: ['design', 'Pastor'] });
+    var rowsP = readTable_('People').rows;
+    check('savePerson refuses "pastor" as an unknown role (add and edit); nothing written',
+      sPastorNew.error === 'validation-error' && sPastorNew.field === 'roles' &&
+      sPastorEdit.error === 'validation-error' && sPastorEdit.field === 'roles' &&
+      findById_(rowsP, pM2).roles === 'design' &&
+      !rowsP.some(function (r) { return normEmail_(r.email) === TEST_PREFIX + 'dup.x@example.test'; }), [sPastorNew, sPastorEdit]);
+
+    // listPeopleAdmin (elder).
     var lp = listPeopleAdmin_({ token: tokP1 });
     var lpM1 = lp.ok ? findById_(lp.people, pM1) : null;
     var lpC = lp.ok ? findById_(lp.people, pC) : null;
@@ -2008,10 +2051,12 @@ function runTests() {
     check('listPeopleAdmin email quota status',
       lp.ok && typeof lp.emailQuota.remaining === 'number' && lp.emailQuota.warning === (lp.emailQuota.remaining < QUOTA_WARN_BELOW), lp.emailQuota);
     var everyone = lp.ok ? lp.roleAreas.filter(function (r) { return r.role === null; })[0] : null;
-    check('listPeopleAdmin returns "What each role sees" from AREAS (Projects/Updates invite-only for non-pastor/elder)',
+    check('listPeopleAdmin returns "What each role sees" from AREAS (elder first with all areas; no pastor role)',
       lp.ok && lp.roleAreas.length === ROLES.length + 1 && everyone && everyone.areas.length === 2 &&
       everyone.areas.every(function (a) { return a.inviteOnly === true; }) &&
-      lp.roleAreas[0].role === 'pastor' && lp.roleAreas[0].areas.length === AREAS.length &&
+      lp.roles.join(',') === 'elder,group_leader,design,calendar' &&
+      !lp.roleAreas.some(function (r) { return r.role === 'pastor'; }) &&
+      lp.roleAreas[0].role === 'elder' && lp.roleAreas[0].areas.length === AREAS.length &&
       lp.roleAreas[0].areas.every(function (a) { return !a.inviteOnly; }), lp.roleAreas);
     var lpJson = JSON.stringify(lp);
     check('listPeopleAdmin never exposes token hashes', lpJson.indexOf('tokenHash') === -1 &&
@@ -2059,20 +2104,42 @@ function runTests() {
     var upBack = updatePreferences_({ token: tokM1, assignmentEmails: true });
     check('updatePreferences turns emails back on', upBack.ok && upBack.me.assignmentEmails === true, upBack);
 
-    // Last-pastor guard.
-    var demoteP2 = savePerson_({ token: tokP2, id: pP2, name: TEST_PREFIX + 'Pastor P2', email: emailP2, roles: [] });
-    check('pastor may self-demote while another active pastor remains', demoteP2.ok, demoteP2);
-    check('demoted pastor loses admin access immediately', listPeopleAdmin_({ token: tokP2 }).error === 'forbidden');
-    var demoteP1 = savePerson_({ token: tokP1, id: pP1, name: TEST_PREFIX + 'Pastor P1', email: emailP1, roles: ['elder'] });
-    check('last-pastor self-demotion refused (cannot-remove-last-pastor)', demoteP1.error === 'cannot-remove-last-pastor', demoteP1);
-    var offP1 = savePerson_({ token: tokP1, id: pP1, name: TEST_PREFIX + 'Pastor P1', email: emailP1, roles: ['pastor'], active: false });
+    // Last-elder guard, part 1: the stored-"pastor" person (P2) counts as an elder.
+    var demoteP1a = savePerson_({ token: tokP1, id: pP1, name: TEST_PREFIX + 'Elder P1', email: emailP1, roles: [] });
+    check('elder may self-demote while a stored-"pastor" elder remains (legacy row counts as an elder)', demoteP1a.ok, demoteP1a);
+    check('demoted elder loses admin access immediately', listPeopleAdmin_({ token: tokP1 }).error === 'forbidden');
+    var lastP2 = savePerson_({ token: tokP2, id: pP2, name: TEST_PREFIX + 'Elder P2', email: emailP2, roles: ['design'] });
+    var offP2 = savePerson_({ token: tokP2, id: pP2, name: TEST_PREFIX + 'Elder P2', email: emailP2, roles: ['elder'], active: false });
+    var deactP2 = deactivatePerson_({ token: tokP2, id: pP2 });
+    var deactP2Prev = deactivatePerson_({ token: tokP2, id: pP2, preview: true });
+    check('last-elder guard protects a stored-"pastor" person who is the only elder (demote, deactivate, preview)',
+      lastP2.error === 'cannot-remove-last-elder' && offP2.error === 'cannot-remove-last-elder' &&
+      deactP2.error === 'cannot-remove-last-elder' && deactP2Prev.error === 'cannot-remove-last-elder',
+      [lastP2, offP2, deactP2, deactP2Prev]);
+    var p2Row = findById_(readTable_('People').rows, pP2);
+    check('refused change leaves the legacy row untouched', bool_(p2Row.active) && p2Row.roles === 'pastor', p2Row);
+    var reP1 = savePerson_({ token: tokP2, id: pP1, name: TEST_PREFIX + 'Elder P1', email: emailP1, roles: ['elder'] });
+    var normP2 = savePerson_({ token: tokP2, id: pP2, name: TEST_PREFIX + 'Elder P2', email: emailP2, roles: ['elder'] });
+    var p2Norm = findById_(readTable_('People').rows, pP2);
+    var p2Logs = readTable_('Log').rows.filter(function (r) { return r.targetId === pP2 && r.action === 'person.update'; });
+    check('savePerson writes back only normalized roles (stored "pastor" → "elder") and logs it',
+      reP1.ok && normP2.ok && normP2.person.roles.join(',') === 'elder' && p2Norm.roles === 'elder' &&
+      p2Logs.some(function (r) { return r.detail.indexOf('roles normalized=elder') !== -1; }), [normP2, p2Norm.roles, p2Logs]);
+
+    // Last-elder guard, part 2.
+    var demoteP2 = savePerson_({ token: tokP2, id: pP2, name: TEST_PREFIX + 'Elder P2', email: emailP2, roles: [] });
+    check('elder may self-demote while another active elder remains', demoteP2.ok, demoteP2);
+    check('demoted elder (P2) loses admin access immediately', listPeopleAdmin_({ token: tokP2 }).error === 'forbidden');
+    var demoteP1 = savePerson_({ token: tokP1, id: pP1, name: TEST_PREFIX + 'Elder P1', email: emailP1, roles: ['design'] });
+    check('last-elder self-demotion refused (cannot-remove-last-elder)', demoteP1.error === 'cannot-remove-last-elder', demoteP1);
+    var offP1 = savePerson_({ token: tokP1, id: pP1, name: TEST_PREFIX + 'Elder P1', email: emailP1, roles: ['elder'], active: false });
     var deactP1 = deactivatePerson_({ token: tokP1, id: pP1 });
     var deactP1Prev = deactivatePerson_({ token: tokP1, id: pP1, preview: true });
-    check('last pastor cannot be deactivated (savePerson, deactivatePerson, preview)',
-      offP1.error === 'cannot-remove-last-pastor' && deactP1.error === 'cannot-remove-last-pastor' &&
-      deactP1Prev.error === 'cannot-remove-last-pastor', [offP1, deactP1, deactP1Prev]);
+    check('last elder cannot be deactivated (savePerson, deactivatePerson, preview)',
+      offP1.error === 'cannot-remove-last-elder' && deactP1.error === 'cannot-remove-last-elder' &&
+      deactP1Prev.error === 'cannot-remove-last-elder', [offP1, deactP1, deactP1Prev]);
     var p1Row = findById_(readTable_('People').rows, pP1);
-    check('last pastor row unchanged', bool_(p1Row.active) && p1Row.roles === 'pastor', p1Row);
+    check('last elder row unchanged', bool_(p1Row.active) && p1Row.roles === 'elder', p1Row);
 
     // Email edit: invalidates pending codes, revokes devices.
     var pend = requestCode_({ email: emailM2 });
@@ -2087,7 +2154,7 @@ function runTests() {
     check('email edit revokes the person\'s devices', me_({ token: tokM2 }).error === 'signed-out');
     advance(CODE_RESEND_COOLDOWN_MS + 1000);
     var tokP1Other = signIn(emailP1).verify.token;
-    var eP1 = savePerson_({ token: tokP1, id: pP1, name: TEST_PREFIX + 'Pastor P1', email: emailP1b, roles: ['pastor'] });
+    var eP1 = savePerson_({ token: tokP1, id: pP1, name: TEST_PREFIX + 'Elder P1', email: emailP1b, roles: ['elder'] });
     check('own email edit keeps this device and revokes other devices',
       eP1.ok && me_({ token: tokP1 }).ok && me_({ token: tokP1Other }).error === 'signed-out', eP1);
 
@@ -2234,7 +2301,11 @@ function runTests() {
     var dMine = dList.ok ? dList.requests.filter(function (r) { return r.title.indexOf(TEST_PREFIX) === 0; }) : [];
     check('listDesignRequests: newest first, names resolved',
       dList.ok && dMine.length === 2 && dMine[0].id === dNew2.request.id && dMine[1].id === dId &&
-      dMine[0].assigneeName === TEST_PREFIX + 'Design Ds' && dMine[1].canEdit === true && dMine[1].canDelete === false, dMine);
+      dMine[0].assigneeName === TEST_PREFIX + 'Design Ds' && dMine[1].canEdit === true && dMine[1].canDelete === true, dMine);
+    var dListDs2 = listDesignRequests_({ token: tokDs2 });
+    var dDs2View = dListDs2.ok ? findById_(dListDs2.requests, dId) : null;
+    check('design person who is not requester/assignee sees canEdit/canDelete false (elder sees true)',
+      dDs2View && dDs2View.canEdit === false && dDs2View.canDelete === false, dDs2View);
     var dsIdx = dList.ok ? dList.assignees.map(function (a) { return a.id; }) : [];
     check('assignee picker: active people, design team first, no emails or inactive people',
       dList.ok && dsIdx.indexOf(pDs) !== -1 && dsIdx.indexOf(pM1) === -1 &&
@@ -2242,17 +2313,15 @@ function runTests() {
       dList.assignees.every(function (a, i, arr) { return i === 0 || !(a.design && !arr[i - 1].design); }), dList.assignees);
 
     // Delete.
-    var dDelF = deleteDesignRequest_({ token: tokDs2, id: dId });   // design, not requester, not pastor
-    var dDelE = deleteDesignRequest_({ token: tokE, id: dId });     // elder, not requester
-    check('deleteDesignRequest by a non-requester non-pastor refused (forbidden)',
-      dDelF.error === 'forbidden' && dDelE.error === 'forbidden', [dDelF, dDelE]);
+    var dDelF = deleteDesignRequest_({ token: tokDs2, id: dId });   // design, not requester, not elder
+    check('deleteDesignRequest by a non-requester non-elder refused (forbidden)', dDelF.error === 'forbidden', dDelF);
     var dDel = deleteDesignRequest_({ token: tokDs, id: dId });     // requester
-    var dDelP = deleteDesignRequest_({ token: tokP1, id: dNew2.request.id }); // pastor
+    var dDelE = deleteDesignRequest_({ token: tokE, id: dNew2.request.id }); // elder, not requester
     var dAfter = listDesignRequests_({ token: tokDs });
     var dRowAfter = findById_(readTable_('DesignRequests').rows, dId);
-    check('requester and pastor can soft-delete; list excludes; row kept with deletedAt',
-      dDel.ok && dDelP.ok && dAfter.ok && dAfter.requests.every(function (r) { return r.id !== dId && r.id !== dNew2.request.id; }) &&
-      dRowAfter && !!dRowAfter.deletedAt, [dDel, dDelP]);
+    check('requester and elder can soft-delete; list excludes; row kept with deletedAt',
+      dDel.ok && dDelE.ok && dAfter.ok && dAfter.requests.every(function (r) { return r.id !== dId && r.id !== dNew2.request.id; }) &&
+      dRowAfter && !!dRowAfter.deletedAt, [dDel, dDelE]);
     check('deleted request → not-found on edit/status/delete',
       saveDesignRequest_({ token: tokDs, id: dId, title: TEST_PREFIX + 'x' }).error === 'not-found' &&
       updateDesignStatus_({ token: tokDs, id: dId, take: true }).error === 'not-found' &&
@@ -2267,8 +2336,13 @@ function runTests() {
     // Calendar.
     var eF = listEvents_({ token: tokG });
     check('listEvents refused (forbidden) without an area role', !eF.ok && eF.error === 'forbidden', eF);
+    var eDesign = saveEvent_({ token: tokDs, title: TEST_PREFIX + 'Design event', date: day(1) });
+    check('saveEvent without the elder or calendar role refused (forbidden)', !eDesign.ok && eDesign.error === 'forbidden', eDesign);
     var eElder = saveEvent_({ token: tokE, title: TEST_PREFIX + 'Elder event', date: day(1) });
-    check('saveEvent by an elder refused (forbidden)', !eElder.ok && eElder.error === 'forbidden', eElder);
+    check('saveEvent by an elder works', eElder.ok && eElder.event.createdBy === pE, eElder);
+    var eElderDel = eElder.ok ? deleteEvent_({ token: tokE, id: eElder.event.id }) : eElder;
+    check('deleteEvent by an elder works', eElderDel.ok, eElderDel);
+    advance(1000);
     var eBad = [
       saveEvent_({ token: tokCal, title: ' ', date: day(1) }),
       saveEvent_({ token: tokCal, title: TEST_PREFIX + 'x', date: '12/25/2026' }),
@@ -2294,19 +2368,19 @@ function runTests() {
     check('saveEvent by a calendar-role person works',
       e1.ok && e1.event.createdBy === pCal && e1.event.startTime === '14:00' && e1.event.endTime === '15:30' &&
       e1.event.date === day(1) && e3.ok && e3.event.startTime === '', e1);
-    var eDelE = deleteEvent_({ token: tokE, id: eGone.event.id });
-    check('deleteEvent by an elder refused (forbidden)', eDelE.error === 'forbidden', eDelE);
+    var eDelG = deleteEvent_({ token: tokG, id: eGone.event.id });
+    check('deleteEvent without the elder or calendar role refused (forbidden)', eDelG.error === 'forbidden', eDelG);
     var eDel = deleteEvent_({ token: tokCal, id: eGone.event.id });
     check('deleteEvent by a calendar-role person works', eDel.ok, eDel);
     var eEdit = saveEvent_({ token: tokP1, id: e1.event.id, title: TEST_PREFIX + 'Afternoon v2', date: day(1),
       startTime: '14:00', endTime: '16:00', location: '', notes: '=1+1' });
-    check('pastor can edit an event', eEdit.ok && eEdit.event.title === TEST_PREFIX + 'Afternoon v2' && eEdit.event.endTime === '16:00', eEdit);
+    check('elder can edit an event', eEdit.ok && eEdit.event.title === TEST_PREFIX + 'Afternoon v2' && eEdit.event.endTime === '16:00', eEdit);
     var eList = listEvents_({ token: tokE });
     var eIds = eList.ok ? eList.events.filter(function (e) { return e.title.indexOf(TEST_PREFIX) === 0; })
       .map(function (e) { return e.id; }) : [];
     check('listEvents excludes soft-deleted and old events (keeps today − 7)',
       eList.ok && eIds.indexOf(eOld.event.id) === -1 && eIds.indexOf(eGone.event.id) === -1 &&
-      eIds.indexOf(eEdge.event.id) !== -1 && eList.today === today && eList.canEdit === false, eIds);
+      eIds.indexOf(eEdge.event.id) !== -1 && eList.today === today && eList.canEdit === true, eIds);
     check('listEvents default window ends at today + 62 (event at +70 left out)',
       eList.ok && eIds.indexOf(eFar.event.id) === -1 && eList.from === day(-7) && eList.to === day(62), eList.to);
     var eRange = listEvents_({ token: tokE, from: day(60), to: day(75) });
@@ -2367,8 +2441,9 @@ function cleanupTestData_() {
         testEmailHashes[hmac_('email:' + normEmail_(r.email))] = true;
       }
     });
-    ['member.a', 'member.b', 'pastor.c', 'member.d', 'nobody', 'inj',
-     'pastor.p1', 'pastor.p1b', 'pastor.p2', 'member.m1', 'member.m2', 'member.m2b', 'new.n1', 'dup.x',
+    // (pastor.* = names used by runs before the Elder role merge, so their leftover Codes are cleaned too.)
+    ['member.a', 'member.b', 'elder.c', 'pastor.c', 'member.d', 'nobody', 'inj',
+     'elder.p1', 'elder.p1b', 'elder.p2', 'pastor.p1', 'pastor.p1b', 'pastor.p2', 'member.m1', 'member.m2', 'member.m2b', 'new.n1', 'dup.x',
      'leader.g', 'design.ds', 'design.ds2', 'calendar.cal', 'elder.e'].forEach(function (n) {
       testEmailHashes[hmac_('email:' + TEST_PREFIX + n + '@example.test')] = true;
     });

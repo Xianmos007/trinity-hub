@@ -21,8 +21,8 @@
     del(k) { try { localStorage.removeItem(KEY_PREFIX + k); } catch (e) { /* ignore */ } }
   };
 
+  // Elder role merge (Dec 10 2026): elders and pastors are one office, so "elder" is the top role.
   const ROLE_LABELS = {
-    pastor: "Pastor",
     elder: "Elder",
     group_leader: "Group leader",
     design: "Design team",
@@ -41,9 +41,9 @@
     "bad-response": "The hub sent an unexpected reply. Please try again.",
     "network": "Couldn’t reach the hub. Check your connection and try again.",
     "not-configured": "This app isn’t connected yet (the API address in config.js is missing).",
-    "forbidden": "Only pastors can do that.",
+    "forbidden": "Only elders can do that.",
     "not-found": "That wasn’t found. It may have been changed by someone else.",
-    "cannot-remove-last-pastor": "There must always be at least one active pastor."
+    "cannot-remove-last-elder": "There must always be at least one active elder."
   };
 
   function messageFor(res) {
@@ -75,21 +75,22 @@
 
   /* ---------------- ?mock=1 fixtures (no backend) ---------------- */
 
-  // Placeholder people only (example.org). Extra switches: &as=pastor|elder|design|calendar|member picks who you are,
+  // Placeholder people only (example.org). Extra switches: &as=elder|design|calendar|member picks who you are
+  // (&as=pastor is an old alias for elder),
   // &empty=1 shows the empty This week / design / calendar states, &quota=ok hides the low-quota banner, &fail=prefs makes the
   // Assignment emails toggle fail (to see the revert + toast), &view=week opens the Calendar in Week view.
   const MOCK_CODE = "123456";
   const MOCK_TOKEN = "mock_token_0000000000000000000000000000000000";
-  const MOCK_ROLES = ["pastor", "elder", "group_leader", "design", "calendar"];
-  // Mirrors the server AREAS config. invite: true = Projects/Updates (pastor/elder, or invited to a project).
+  const MOCK_ROLES = ["elder", "group_leader", "design", "calendar"];
+  // Mirrors the server AREAS config. invite: true = Projects/Updates (elder, or invited to a project).
   const MOCK_AREA_CONFIG = [
-    { key: "projects", title: "Projects", roles: ["pastor", "elder"], invite: true, state: "built" },
-    { key: "updates", title: "Updates", roles: ["pastor", "elder"], invite: true, state: "built" },
-    { key: "shepherding", title: "Shepherding", roles: ["pastor", "elder"], state: "soon" },
-    { key: "community_groups", title: "Community Groups", roles: ["pastor", "elder", "group_leader"], state: "soon" },
-    { key: "design_requests", title: "Design requests", roles: ["pastor", "elder", "design"], state: "built" },
-    { key: "calendar", title: "Calendar", roles: ["pastor", "elder", "calendar"], state: "built" },
-    { key: "journey_class", title: "Journey Class", roles: ["pastor", "elder"], state: "soon" }
+    { key: "projects", title: "Projects", roles: ["elder"], invite: true, state: "built" },
+    { key: "updates", title: "Updates", roles: ["elder"], invite: true, state: "built" },
+    { key: "shepherding", title: "Shepherding", roles: ["elder"], state: "soon" },
+    { key: "community_groups", title: "Community Groups", roles: ["elder", "group_leader"], state: "soon" },
+    { key: "design_requests", title: "Design requests", roles: ["elder", "design"], state: "built" },
+    { key: "calendar", title: "Calendar", roles: ["elder", "calendar"], state: "built" },
+    { key: "journey_class", title: "Journey Class", roles: ["elder"], state: "soon" }
   ];
   // Mock people "invited" to a project (assigned a task). The design and calendar mock people are not.
   const MOCK_INVITED = { "mock-person-5": true };
@@ -100,7 +101,7 @@
       revoked: !!revoked, expired: false, current: !!current };
   }
   const mockPeople = [
-    { id: "mock-person-1", name: "Sample Pastor", email: "pastor@example.org", roles: ["pastor", "elder", "design"],
+    { id: "mock-person-1", name: "Lead Elder", email: "lead.elder@example.org", roles: ["elder", "design"],
       devices: [mockDevice("mock-dev-1", "iPhone · Home Screen app", 20, 0, false, true),
                 mockDevice("mock-dev-2", "Mac · browser", 40, 6)] },
     { id: "mock-person-2", name: "Sample Elder", email: "elder@example.org", roles: ["elder"],
@@ -115,9 +116,9 @@
   ].map(function (p) {
     return Object.assign({ active: true, assignmentEmails: true, createdAt: mockIso(100), updatedAt: mockIso(5) }, p);
   });
-  const MOCK_AS = { pastor: "mock-person-1", elder: "mock-person-2", design: "mock-person-3", calendar: "mock-person-4",
+  const MOCK_AS = { elder: "mock-person-1", pastor: "mock-person-1", design: "mock-person-3", calendar: "mock-person-4",
     member: "mock-person-5" };
-  const mockMeId = MOCK_AS[params.get("as")] || MOCK_AS.pastor;
+  const mockMeId = MOCK_AS[params.get("as")] || MOCK_AS.elder;
   let mockSeq = 100;
   const MOCK_EMPTY = params.get("empty") === "1";
 
@@ -125,7 +126,7 @@
   function mockHas(roles, list) { return list.some(function (r) { return roles.indexOf(r) !== -1; }); }
   /** Areas for a person (personId) or, with forRoleTable, the "What each role sees" view (inviteOnly flags). */
   function mockAreasFor(roles, personId, forRoleTable) {
-    const auto = mockHas(roles, ["pastor", "elder"]);
+    const auto = mockHas(roles, ["elder"]);
     const access = auto || !!MOCK_INVITED[personId] || !!forRoleTable;
     return MOCK_AREA_CONFIG.filter(function (a) {
       return a.invite ? access : mockHas(roles, a.roles);
@@ -183,8 +184,8 @@
     return Object.assign(mockClone(r), {
       requesterName: req ? req.name : "Unknown", requesterActive: !!(req && req.active),
       assigneeName: asg ? asg.name : "", assigneeActive: !!(asg && asg.active),
-      canEdit: r.requesterId === me.id || (!!r.assigneeId && r.assigneeId === me.id) || mockHas(me.roles, ["pastor", "elder"]),
-      canDelete: r.requesterId === me.id || me.roles.indexOf("pastor") !== -1
+      canEdit: r.requesterId === me.id || (!!r.assigneeId && r.assigneeId === me.id) || mockHas(me.roles, ["elder"]),
+      canDelete: r.requesterId === me.id || mockHas(me.roles, ["elder"])
     });
   }
   function mockPublicEvent(e) {
@@ -207,16 +208,17 @@
     if (dev && dev.revoked) return null;
     return me;
   }
-  function mockOtherPastors(excludeId) {
+  function mockOtherElders(excludeId) {
     return mockPeople.filter(function (p) {
-      return p.id !== excludeId && p.active && p.roles.indexOf("pastor") !== -1;
+      return p.id !== excludeId && p.active && p.roles.indexOf("elder") !== -1;
     }).length;
   }
+  const MOCK_LAST_ELDER = { ok: false, error: "cannot-remove-last-elder", message: "There must always be at least one active elder." };
   function mockClone(v) { return JSON.parse(JSON.stringify(v)); }
 
   function mockHandle(body) {
     const SIGNED_OUT = { ok: false, error: "signed-out", message: "Please sign in again." };
-    const FORBIDDEN = { ok: false, error: "forbidden", message: "Only pastors can do that." };
+    const FORBIDDEN = { ok: false, error: "forbidden", message: "Only elders can do that." };
     switch (body.action) {
       case "requestCode":
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(body.email || "").trim())) {
@@ -263,7 +265,7 @@
       case "listPeopleAdmin": {
         const me = mockAuth(body);
         if (!me) return SIGNED_OUT;
-        if (me.roles.indexOf("pastor") === -1) return FORBIDDEN;
+        if (me.roles.indexOf("elder") === -1) return FORBIDDEN;
         const people = mockClone(mockPeople).sort(function (a, b) {
           if (a.active !== b.active) return a.active ? -1 : 1;
           return a.name.localeCompare(b.name);
@@ -281,7 +283,7 @@
       case "savePerson": {
         const me = mockAuth(body);
         if (!me) return SIGNED_OUT;
-        if (me.roles.indexOf("pastor") === -1) return FORBIDDEN;
+        if (me.roles.indexOf("elder") === -1) return FORBIDDEN;
         const name = String(body.name || "").replace(/\s+/g, " ").trim();
         const email = String(body.email || "").trim().toLowerCase();
         if (!name) return { ok: false, error: "validation-error", message: "Please enter a name.", field: "name" };
@@ -303,11 +305,9 @@
           return { ok: true, person: mockClone(p), revokedDevices: 0 };
         }
         const willBeActive = typeof body.active === "boolean" ? body.active : existing.active;
-        const wasPastor = existing.active && existing.roles.indexOf("pastor") !== -1;
-        const staysPastor = willBeActive && cleanRoles.indexOf("pastor") !== -1;
-        if (wasPastor && !staysPastor && mockOtherPastors(existing.id) < 1) {
-          return { ok: false, error: "cannot-remove-last-pastor", message: "There must always be at least one active pastor." };
-        }
+        const wasElder = existing.active && existing.roles.indexOf("elder") !== -1;
+        const staysElder = willBeActive && cleanRoles.indexOf("elder") !== -1;
+        if (wasElder && !staysElder && mockOtherElders(existing.id) < 1) return MOCK_LAST_ELDER;
         let revoked = 0;
         if (existing.email !== email || (existing.active && !willBeActive)) {
           existing.devices.forEach(function (d) {
@@ -320,12 +320,10 @@
       case "deactivatePerson": {
         const me = mockAuth(body);
         if (!me) return SIGNED_OUT;
-        if (me.roles.indexOf("pastor") === -1) return FORBIDDEN;
+        if (me.roles.indexOf("elder") === -1) return FORBIDDEN;
         const p = mockPerson(body.id);
         if (!p) return { ok: false, error: "not-found", message: "That person was not found." };
-        if (p.active && p.roles.indexOf("pastor") !== -1 && mockOtherPastors(p.id) < 1) {
-          return { ok: false, error: "cannot-remove-last-pastor", message: "There must always be at least one active pastor." };
-        }
+        if (p.active && p.roles.indexOf("elder") !== -1 && mockOtherElders(p.id) < 1) return MOCK_LAST_ELDER;
         const counts = p.id === "mock-person-2" ? { activeOwnedProjects: 1, openAssignedTasks: 3 }
           : p.roles.length ? { activeOwnedProjects: 0, openAssignedTasks: 2 } : { activeOwnedProjects: 0, openAssignedTasks: 0 };
         if (body.preview === true) {
@@ -339,7 +337,7 @@
       case "revokeDevice": {
         const me = mockAuth(body);
         if (!me) return SIGNED_OUT;
-        if (me.roles.indexOf("pastor") === -1) return FORBIDDEN;
+        if (me.roles.indexOf("elder") === -1) return FORBIDDEN;
         let found = null;
         mockPeople.forEach(function (p) { p.devices.forEach(function (d) { if (d.id === body.deviceId) found = d; }); });
         if (!found) return { ok: false, error: "not-found", message: "That device was not found." };
@@ -353,8 +351,8 @@
       case "deleteDesignRequest": {
         const me = mockAuth(body);
         if (!me) return SIGNED_OUT;
-        if (!mockHas(me.roles, ["pastor", "elder", "design"])) {
-          return { ok: false, error: "forbidden", message: "Design requests are for pastors, elders and the design team." };
+        if (!mockHas(me.roles, ["elder", "design"])) {
+          return { ok: false, error: "forbidden", message: "Design requests are for elders and the design team." };
         }
         const NOT_FOUND = { ok: false, error: "not-found", message: "That request was not found. It may have been deleted." };
         const live = function (id) { return mockDesign.filter(function (r) { return r.id === id && !r.deletedAt; })[0] || null; };
@@ -388,7 +386,7 @@
         if (body.action === "deleteDesignRequest") {
           const r = live(body.id);
           if (!r) return NOT_FOUND;
-          if (!mockPublicDesign(r, me).canDelete) return { ok: false, error: "forbidden", message: "Only the person who asked, or a pastor, can delete this request." };
+          if (!mockPublicDesign(r, me).canDelete) return { ok: false, error: "forbidden", message: "Only the person who asked, or an elder, can delete this request." };
           r.deletedAt = new Date().toISOString();
           return { ok: true, id: r.id };
         }
@@ -411,7 +409,7 @@
         }
         const r = live(body.id);
         if (!r) return NOT_FOUND;
-        if (!mockPublicDesign(r, me).canEdit) return { ok: false, error: "forbidden", message: "Only the person who asked, the person it is assigned to, pastors and elders can edit this request." };
+        if (!mockPublicDesign(r, me).canEdit) return { ok: false, error: "forbidden", message: "Only the person who asked, the person it is assigned to, and elders can edit this request." };
         Object.assign(r, fields, { updatedAt: now });
         if (body.status) r.status = body.status;
         return { ok: true, request: mockPublicDesign(r, me) };
@@ -422,10 +420,10 @@
       case "deleteEvent": {
         const me = mockAuth(body);
         if (!me) return SIGNED_OUT;
-        if (!mockHas(me.roles, ["pastor", "elder", "calendar"])) {
-          return { ok: false, error: "forbidden", message: "The calendar is for pastors, elders and the calendar team." };
+        if (!mockHas(me.roles, ["elder", "calendar"])) {
+          return { ok: false, error: "forbidden", message: "The calendar is for elders and the calendar team." };
         }
-        const canEdit = mockHas(me.roles, ["pastor", "calendar"]);
+        const canEdit = mockHas(me.roles, ["elder", "calendar"]);
         const today = mockYmd(0);
         if (body.action === "listEvents") {
           let from = mockYmd(-7);
@@ -446,7 +444,7 @@
           }).map(mockPublicEvent);
           return { ok: true, today: today, from: from, to: to, events: events, canEdit: canEdit };
         }
-        if (!canEdit) return { ok: false, error: "forbidden", message: "Only pastors and the calendar team can add or change events." };
+        if (!canEdit) return { ok: false, error: "forbidden", message: "Only elders and the calendar team can add or change events." };
         const NOT_FOUND = { ok: false, error: "not-found", message: "That event was not found. It may have been deleted." };
         const live = function (id) { return mockEvents.filter(function (e) { return e.id === id && !e.deletedAt; })[0] || null; };
         if (body.action === "deleteEvent") {
@@ -841,7 +839,7 @@
 
   function token() { return store.get(TOKEN_KEY) || ""; }
   function hasRole(r) { return !!(state.me && Array.isArray(state.me.roles) && state.me.roles.indexOf(r) !== -1); }
-  function isPastor() { return hasRole("pastor"); }
+  function isElder() { return hasRole("elder"); } // elders manage People and roles
   function hasArea(key) { return (state.areas || []).some(function (a) { return a && a.key === key; }); }
 
   function applySession(res) {
@@ -918,7 +916,7 @@
   function route() {
     if (!state.me) return;
     let name = currentRoute();
-    if (name === "people" && !isPastor()) { setHash("me"); name = "me"; } // route guard (server refuses too)
+    if (name === "people" && !isElder()) { setHash("me"); name = "me"; } // route guard (server refuses too)
     if (ROUTE_AREAS[name] && !hasArea(ROUTE_AREAS[name])) { setHash("home"); name = "home"; }
     closeAllSheets();
     show(ROUTES[name]);
@@ -1024,10 +1022,10 @@
     const tiles = renderAreas(due);
     $("areasLabel").hidden = !tiles;
     $("areaGrid").hidden = !tiles;
-    $("areasHint").hidden = (isPastor() || hasRole("elder")) && tiles > 0;
+    $("areasHint").hidden = isElder() && tiles > 0;
     $("areasHintText").textContent = tiles
-      ? "You see the areas for your teams. New areas show up here when a pastor adds you to a team."
-      : "No areas yet. Projects shows up here once someone adds you to a project, and team areas appear when a pastor adds you to a team.";
+      ? "You see the areas for your teams. New areas show up here when an elder adds you to a team."
+      : "No areas yet. Projects shows up here once someone adds you to a project, and team areas appear when an elder adds you to a team.";
     $("homeSkel").hidden = true;
     $("homeBody").hidden = false;
   }
@@ -1076,7 +1074,7 @@
     const d = state.device;
     $("meDevice").textContent = (d && d.label ? d.label : deviceLabel()) +
       (d && d.createdAt ? " · signed in " + fmtDate(d.createdAt) : "");
-    $("peopleLink").hidden = !isPastor();
+    $("peopleLink").hidden = !isElder();
   }
 
   // Optimistic toggle: flip now, revert + toast if the server says no.
@@ -1101,14 +1099,14 @@
     toast(messageFor(res));
   });
 
-  /* ---------------- People and roles (pastors only) ---------------- */
+  /* ---------------- People and roles (elders only) ---------------- */
 
   let editing = null; // person being edited in the sheet (null = adding)
 
   function leaveAdmin(res) {
-    // The server no longer sees this person as a pastor: drop the role locally and leave.
+    // The server no longer sees this person as an elder: drop the role locally and leave.
     if (state.me && Array.isArray(state.me.roles)) {
-      state.me = Object.assign({}, state.me, { roles: state.me.roles.filter(function (r) { return r !== "pastor"; }) });
+      state.me = Object.assign({}, state.me, { roles: state.me.roles.filter(function (r) { return r !== "elder"; }) });
     }
     state.people = null;
     state.home = null;
@@ -1182,8 +1180,8 @@
   function personRow(p) {
     const b = el("button", "person" + (p.active ? "" : " inactive"));
     b.type = "button";
-    const isP = p.active && Array.isArray(p.roles) && p.roles.indexOf("pastor") !== -1;
-    const ini = el("span", "ini" + (isP ? " brand" : ""), initials(p.name));
+    const isE = p.active && Array.isArray(p.roles) && p.roles.indexOf("elder") !== -1;
+    const ini = el("span", "ini" + (isE ? " brand" : ""), initials(p.name));
     ini.setAttribute("aria-hidden", "true");
     const mid = el("span", "grow");
     const nm = el("span", "name", p.name);
@@ -1327,7 +1325,7 @@
       state.me = Object.assign({}, state.me, { name: person.name, email: person.email, roles: person.roles });
       state.home = null;
       applySession(null);
-      if (!isPastor()) { state.people = null; location.hash = "#me"; return; }
+      if (!isElder()) { state.people = null; location.hash = "#me"; return; }
     }
     loadPeople();
   }
@@ -2250,7 +2248,7 @@
     }
     if (screen === "code") {
       store.del(TOKEN_KEY);
-      pendingEmail = "pastor@example.org";
+      pendingEmail = "lead.elder@example.org";
       showSignIn({ step: "code" });
       return;
     }

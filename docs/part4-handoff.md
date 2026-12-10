@@ -280,3 +280,79 @@ for. But months outside the default window will look empty until you redeploy.
    - Switch to **Week**. You see Sunday to Saturday with each day's events.
    - Use ‹ / › to move a week at a time.
    - Delete an event from the sheet. It disappears from the week, the month dots and Upcoming.
+
+---
+
+## Elder role merge (Dec 10, 2026)
+
+Cristian's instruction: at Trinity, elders and pastors are the same office. The separate "pastor" role is gone, and
+**elder** is the top role. This change goes into the same not-yet-deployed `gas/Code.gs` as Part 4, so you deploy once.
+
+### What changed
+- **Roles** are now `elder`, `group_leader`, `design` and `calendar`. There was no separate "journey" role in the code
+  (Journey Class is an elder-only "Coming soon" tile), so none was added.
+- **Elders now have every permission that used to be pastor-only:**
+  - People and roles: list, add/edit, deactivate, revoke devices.
+  - Deleting any design request (the requester can still delete their own).
+  - Seeing all projects and getting Projects/Updates without an invitation.
+- **Calendar:** elders can now add, edit and delete events. Before, they could only view them.
+- **Last-elder guard:** the church always keeps at least one active elder. Removing the elder role from the last active
+  elder, or deactivating them, is refused with `cannot-remove-last-elder` (this was `cannot-remove-last-pastor`).
+- **Front end:**
+  - The Pastor checkbox, the "Pastor" label and every "pastor" hint now say Elder.
+  - The Me screen shows "People and roles" for elders.
+  - Mock: "Sample Pastor" is now "Lead Elder" (elder + design). `&as=elder` is the default, and `&as=pastor` still works as
+    an alias for it.
+- **Spec change for Step 3 (not built yet):** docs/spec.md now says the project owner **and elders** can edit any project.
+  Before, this was "owner and pastors", and elders who didn't own a project could only read it.
+
+### Your existing "pastor" row becomes elder automatically
+You don't need to edit the Sheet or re-run setup:
+- When the server reads your People row, it treats a stored `pastor` as `elder`. You keep People and roles, every area, and
+  the last-elder protection straight away.
+- The cell itself still says `pastor` until someone saves your row in People and roles (for example, opening yourself and
+  tapping Save). From then on it says `elder`, and the Log notes `roles normalized=elder`.
+- The app never sends `pastor` any more, and the server now refuses it as an unknown role.
+
+### Redeploy (same steps as before; do NOT run setupHub)
+1. Paste the new `gas/Code.gs` into the Apps Script editor, replacing everything.
+2. Run `runTests`. It should end with `N/N tests passed`. The tests use only `__test__` people, so your real row is never
+   touched. They now include the migration cases:
+   - A `__test__` person stored as `pastor` is treated as an elder.
+   - The last-elder guard protects that person when they are the only elder.
+   - Saving that person writes `elder` back to the Sheet.
+   - `savePerson` with `pastor` is refused.
+3. Deploy › Manage deployments › Edit › Version: **New version** › Deploy.
+
+Do **not** run `setupHub` / `initHub`. It isn't needed, and your row already exists.
+
+### Checks
+- **`node --check` was not run.** In this session `node` needs approval and wasn't allowed, so the syntax wasn't
+  machine-checked. I re-read the edits by eye. Please run:
+  `cp gas/Code.gs /tmp/Code.js && node --check /tmp/Code.js && node --check app.js`
+- **`runTests()` was not run.** It needs the live Apps Script project.
+- **`?mock=1` was not checked in a browser** (none was available). To check it, open:
+  - `index.html?mock=1&screen=people`:
+    - Lead Elder and Sample Elder both have an Elder pill.
+    - The edit form has no Pastor checkbox.
+    - "What each role sees" starts with Elder.
+  - Deactivate Sample Elder, then try to remove your own Elder role: you should see "There must always be at least one
+    active elder."
+  - `&as=elder&screen=calendar`: the **+** button shows.
+
+### Changed files
+`gas/Code.gs`, `app.js`, `index.html`, `docs/spec.md`, `docs/part4-mini-spec.md`, `docs/api.md`, `docs/part4-handoff.md`.
+(`CLAUDE.md` still says "pastors, elders and teams" in its one-line description. I left it alone because it's your
+instruction file.)
+
+### Phone test checklist for Cristian
+1. **You're an elder.** After redeploying, open the app (no need to sign out). Me shows the **Elder** pill and the
+   **People and roles** link. All your Home tiles are still there.
+2. **People and roles.**
+   - Open yourself: the form has Elder, Group leader, Design team and Calendar team, with no Pastor.
+   - Tap Save. In the Sheet, your `roles` cell now says `elder`.
+   - Try unticking Elder on yourself. While you're the only elder, it's refused with "There must always be at least one
+     active elder."
+3. **Calendar and Design as an elder.**
+   - In Calendar, the **+** button shows. Add a test event, then delete it.
+   - In Design requests, open a request someone else made. The edit sheet has a Delete button.

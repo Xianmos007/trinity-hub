@@ -31,9 +31,9 @@ roles, Design requests, Calendar, invitation-only Projects areas — docs/part4-
 | `busy` | Could not get the script lock within 10 s (also: couldn't lock to create a missing DesignRequests/Events tab). Retry. | `requestCode`, `verifyCode`, `signOut`, `updatePreferences`, `savePerson`, `deactivatePerson`, `revokeDevice`, every Part 4 action |
 | `validation-error` | Bad JSON, payload > 32 KB, unknown action, malformed email, or a bad field: empty name, unknown role, non-boolean flag, duplicate email (Step 2); empty title, bad date/time, end before start, bad link, inactive assignee, unknown status (Part 4). May include `field`. | all |
 | `server-error` | Unexpected exception caught by doPost's top-level try/catch. Retry. (Not in the spec's canonical list; added as the catch-all.) | all |
-| `forbidden` | Signed in, but the person's **current** roles don't allow it (roles are re-read on every call): not a pastor (Step 2 admin), no area role (Part 4), not allowed to edit/delete that request, elder trying to change the calendar. `message` says who may. | `listPeopleAdmin`, `savePerson`, `deactivatePerson`, `revokeDevice`, every Part 4 action |
+| `forbidden` | Signed in, but the person's **current** roles don't allow it (roles are re-read on every call): not an elder (Step 2 admin), no area role (Part 4), not allowed to edit/delete that request, no elder/calendar role when changing the calendar. `message` says who may. | `listPeopleAdmin`, `savePerson`, `deactivatePerson`, `revokeDevice`, every Part 4 action |
 | `not-found` | The `id` / `deviceId` doesn't exist (or the request/event is soft-deleted). | `savePerson` (edit), `deactivatePerson`, `revokeDevice`, Part 4 edit/status/delete actions |
-| `cannot-remove-last-pastor` | The change would leave fewer than 1 active pastor (role removal or deactivation). | `savePerson`, `deactivatePerson` |
+| `cannot-remove-last-elder` | The change would leave fewer than 1 active elder (role removal or deactivation). A row still storing the legacy `pastor` role counts as an elder. (Was `cannot-remove-last-pastor` before the Dec 10 Elder role merge.) | `savePerson`, `deactivatePerson` |
 
 Client-only codes (never sent by the server, produced in `app.js`): `network` (fetch threw), `bad-response`
 (response wasn't JSON), `not-configured` (`API` in config.js is still the placeholder).
@@ -45,10 +45,19 @@ Me = {
   id: string,               // People.id (UUID)
   name: string,
   email: string,            // normalized: trimmed, lower-case
-  roles: Role[],            // subset of the allowlist, in stored order
+  roles: Role[],            // subset of the allowlist, in allowlist order (a stored legacy "pastor" comes back as "elder")
   assignmentEmails: boolean
 }
-Role = "pastor" | "elder" | "group_leader" | "design" | "calendar"   // [] = Projects-only team member
+Role = "elder" | "group_leader" | "design" | "calendar"   // [] = Projects-only team member
+```
+
+**Elder role merge (Dec 10, 2026).** Elders and pastors are one office at Trinity, so there is no `pastor` role; `elder`
+is the top role. The server normalizes on read: a People row whose `roles` cell still holds `pastor` (rows written before
+the merge) is treated as `elder` everywhere (`Me.roles`, areas, admin checks, last-elder guard, `AdminPerson.roles`).
+`savePerson` writes back only normalized roles, so the legacy value disappears from the Sheet the first time that person
+is saved. Clients can't send `pastor`: `savePerson` refuses it as an unknown role (`validation-error`, `field: "roles"`).
+
+```ts
 
 Area = {
   key: "projects" | "updates" | "shepherding" | "community_groups" | "design_requests" | "calendar" | "journey_class",
@@ -59,13 +68,13 @@ Area = {
 ```
 
 Areas come from the server `AREAS` config (spec Part 4), in this order:
-Projects (invite) · Updates (invite) · Shepherding (pastor, elder, soon) · Community Groups (pastor, elder, group_leader, soon) ·
-Design requests (pastor, elder, design, **built**) · Calendar (pastor, elder, calendar, **built**) · Journey Class (pastor, elder, soon).
+Projects (invite) · Updates (invite) · Shepherding (elder, soon) · Community Groups (elder, group_leader, soon) ·
+Design requests (elder, design, **built**) · Calendar (elder, calendar, **built**) · Journey Class (elder, soon).
 
 **Areas rule (Projects invitation-only, spec Part 4 Dec 9 patch).** `verifyCode`, `me` and `getHome` build `areas` with
 `areasFor_(person)`. Role-based areas come from the roles. `"projects"` and `"updates"` are included **only when
 `hasProjectAccess_(person)`** is true:
-- the person has role `pastor` or `elder`, **or**
+- the person has role `elder` (including a stored legacy `pastor`), **or**
 - owns a project whose status isn't `archived` (active **or** done), **or**
 - is the assignee of a non-deleted task/subtask in a project that isn't `archived`.
 
@@ -119,7 +128,7 @@ Success:
 {
   "ok": true,
   "token": "43-char web-safe base64 device token",
-  "me": { "id": "…", "name": "…", "email": "person@example.org", "roles": ["pastor"], "assignmentEmails": true },
+  "me": { "id": "…", "name": "…", "email": "person@example.org", "roles": ["elder"], "assignmentEmails": true },
   "areas": [ { "key": "projects", "title": "Projects", "state": "built" }, … ]
 }
 ```
@@ -185,8 +194,8 @@ Server sets `Devices.revoked = TRUE` for this device. The client clears `trinity
 
 ## Step 2 actions
 
-Every Step 2 action needs `token` and runs `authenticate(token)` first (→ `signed-out` if it fails). Pastor-only
-actions then check for the `pastor` role in the person's **current** People row (→ `forbidden`). Writes go through
+Every Step 2 action needs `token` and runs `authenticate(token)` first (→ `signed-out` if it fails). Elder-only
+actions then check for the `elder` role (a stored legacy `pastor` counts) in the person's **current** People row (→ `forbidden`). Writes go through
 `safeCell_()` inside the script lock, with `SpreadsheetApp.flush()` before the lock is released.
 
 Step 2 shared shapes:
@@ -251,7 +260,7 @@ Server behaviour:
   projects with status `active`, with `dueDate` ≤ today + 7 days (overdue included). Subtasks whose parent is `done`,
   or whose parent is missing or deleted, are skipped.
 - `waiting` counts the caller's tasks and subtasks with status `waiting` in active projects. Subtasks whose parent is missing or deleted are skipped.
-- `topProject`: among active projects the caller can see (pastors and elders see all of them; everyone else sees projects they own or
+- `topProject`: among active projects the caller can see (elders see all of them; everyone else sees projects they own or
   have a non-deleted task or subtask in), the earliest `dueDate`. Projects with no due date come last; ties and
   no-date projects go to the most recently `updatedAt`. Progress is computed over top-level, non-deleted tasks (spec Part 5).
 - `device` is the calling device (for "This device" on Me). It is an addition to the spec's `{me, areas, thisWeek, topProject}`.
@@ -280,7 +289,7 @@ Server behaviour: always updates the **caller's own** People row (`assignmentEma
 `person.preferences` (targetType `person`, detail `assignmentEmails=on|off`).
 Client: the Me toggle flips straight away, then reverts and shows a toast if the call fails.
 
-### `listPeopleAdmin` (pastor only)
+### `listPeopleAdmin` (elder only)
 
 Request:
 ```json
@@ -293,9 +302,8 @@ Success:
   "ok": true,
   "people": [ …AdminPerson ],
   "emailQuota": { "remaining": 1320, "warning": false },
-  "roles": ["pastor", "elder", "group_leader", "design", "calendar"],
+  "roles": ["elder", "group_leader", "design", "calendar"],
   "roleAreas": [
-    { "role": "pastor", "areas": [ …Area ] },
     { "role": "elder", "areas": [ …Area ] },
     { "role": "group_leader", "areas": [ …Area ] },
     { "role": "design", "areas": [ …Area ] },
@@ -316,10 +324,10 @@ Server behaviour:
 - `emailQuota.remaining` = `MailApp.getRemainingDailyQuota()`; `warning` = `remaining < 300` (80% of the 1,500/day
   Workspace quota used). If the quota call throws: `{ remaining: null, warning: false }`.
 - `roleAreas` ("What each role sees") is generated from the server `AREAS` config. Projects and Updates are listed for every
-  role; for roles other than pastor/elder they carry `inviteOnly: true` and the client shows "Projects (if invited)" (Updates is
-  not listed separately). The client merges roles that see the same areas into one row (e.g. "Pastor, elder").
+  role; for roles other than elder they carry `inviteOnly: true` and the client shows "Projects (if invited)" (Updates is
+  not listed separately). The client merges roles that see the same areas into one row.
 
-### `savePerson` (pastor only)
+### `savePerson` (elder only)
 
 Add (no `id`):
 ```json
@@ -337,7 +345,7 @@ Reactivate (the client sends the person's stored name/email/roles):
 ```
 
 `active` is optional (boolean). If you leave it out on an edit, the person's active state doesn't change. New people start
-`active: true`, `assignmentEmails: true`. A pastor cannot set someone else's `assignmentEmails`; only that person can, with `updatePreferences`.
+`active: true`, `assignmentEmails: true`. An elder cannot set someone else's `assignmentEmails`; only that person can, with `updatePreferences`.
 
 Success:
 ```json
@@ -349,33 +357,35 @@ Errors:
 { "ok": false, "error": "validation-error", "message": "Please enter a name.", "field": "name" }
 { "ok": false, "error": "validation-error", "message": "Please enter a valid email address.", "field": "email" }
 { "ok": false, "error": "validation-error", "message": "Someone already uses that email.", "field": "email" }
-{ "ok": false, "error": "validation-error", "message": "Roles must come from: pastor, elder, group_leader, design, calendar.", "field": "roles" }
+{ "ok": false, "error": "validation-error", "message": "Roles must come from: elder, group_leader, design, calendar.", "field": "roles" }
 { "ok": false, "error": "validation-error", "message": "active must be true or false." }
 { "ok": false, "error": "not-found", "message": "That person was not found." }
-{ "ok": false, "error": "cannot-remove-last-pastor", "message": "There must always be at least one active pastor." }
-{ "ok": false, "error": "forbidden", "message": "Only pastors can do that." }
+{ "ok": false, "error": "cannot-remove-last-elder", "message": "There must always be at least one active elder." }
+{ "ok": false, "error": "forbidden", "message": "Only elders can do that." }
 ```
 plus `signed-out`, `busy`.
 
 Server behaviour:
 - `name`: control characters and `<>` stripped, whitespace collapsed, required, capped at 80 chars.
 - `email`: `trim().toLowerCase()`, must look like an email, and must be **unique across all People rows** (active and inactive).
-- `roles`: must be an array of allowlist strings. Duplicates are removed and roles are stored in allowlist order (`roles` column, comma-separated).
-- Last-pastor guard: if the person is an active pastor now and wouldn't be after the edit (role removed, or
-  `active: false`), and there's no other active pastor → `cannot-remove-last-pastor`. Nothing is written.
+- `roles`: must be an array of allowlist strings (`pastor` is refused as unknown). Duplicates are removed and roles are
+  stored in allowlist order (`roles` column, comma-separated). Every save writes the normalized list, so a legacy stored
+  `pastor` becomes `elder`; if that is the only difference the log detail says `roles normalized=…`.
+- Last-elder guard: if the person is an active elder now (stored `pastor` counts) and wouldn't be after the edit (role
+  removed, or `active: false`), and there's no other active elder → `cannot-remove-last-elder`. Nothing is written.
 - Email change: every unused Codes row for the **old** email's hash gets `usedAt = now`. The person's devices
-  are revoked, except the calling device when pastors edit their own email.
+  are revoked, except the calling device when elders edit their own email.
 - `active` true → false through `savePerson` revokes all of that person's devices (same as `deactivatePerson`).
 - Log: `person.add` / `person.update`, targetType `person`, `targetId` = `affectedPersonId` = person id. The detail
   lists what changed (`name`, `email`, `roles=…`, `active=…`, `revokedDevices=n`) and **never includes email addresses**.
 
-### `deactivatePerson` (pastor only)
+### `deactivatePerson` (elder only)
 
 Request:
 ```json
 { "action": "deactivatePerson", "token": "…", "id": "…", "preview": true }
 ```
-With `preview: true`, nothing changes: the server runs the last-pastor guard and returns the counts so the
+With `preview: true`, nothing changes: the server runs the last-elder guard and returns the counts so the
 confirm step can show them. Leave out `preview` (or set it to `false`) to deactivate.
 
 Success (preview):
@@ -388,7 +398,7 @@ Success (deactivate):
 { "ok": true, "activeOwnedProjects": 1, "openAssignedTasks": 3, "revokedDevices": 2, "person": { …AdminPerson } }
 ```
 
-Errors: `validation-error` (missing id), `not-found`, `cannot-remove-last-pastor`, `forbidden`, `signed-out`, `busy`.
+Errors: `validation-error` (missing id), `not-found`, `cannot-remove-last-elder`, `forbidden`, `signed-out`, `busy`.
 
 Server behaviour:
 - Sets `People.active = FALSE` (the row is **never deleted**), updates `updatedAt`, and revokes all of that person's devices immediately.
@@ -396,9 +406,9 @@ Server behaviour:
 - `activeOwnedProjects` = Projects with `ownerId` = person and status `active`. `openAssignedTasks` = non-deleted Tasks rows
   (tasks and subtasks) assigned to them with status other than `done`, in active projects.
 - Log: `person.deactivate`, targetType `person`, detail `revokedDevices=n`.
-- If pastors deactivate themselves (allowed when another active pastor remains), their own token stops working; the client signs out.
+- If elders deactivate themselves (allowed when another active elder remains), their own token stops working; the client signs out.
 
-### `revokeDevice` (pastor only)
+### `revokeDevice` (elder only)
 
 Request:
 ```json
@@ -422,7 +432,7 @@ device; the client then clears its token and shows sign-in.
 |---|---|---|
 | `person.preferences` | `person` | `assignmentEmails=on\|off` |
 | `person.add` | `person` | `roles=…` |
-| `person.update` | `person` | changed fields, e.g. `email; roles=pastor,elder; revokedDevices=1` |
+| `person.update` | `person` | changed fields, e.g. `email; roles=elder,design; revokedDevices=1` (or `roles normalized=elder` when only a legacy `pastor` was rewritten) |
 | `person.deactivate` | `person` | `revokedDevices=n` |
 | `device.revoke` | `device` | `revoked` / `already revoked` |
 
@@ -447,14 +457,17 @@ under the script lock (`busy` if the lock can't be had).
 
 ### Permissions
 
-| | pastor | elder | design | calendar | requester | assignee |
-|---|---|---|---|---|---|---|
-| See Design requests, submit one | ✓ | ✓ | ✓ | – | | |
-| Take / assign / change status (`updateDesignStatus`) | ✓ | ✓ | ✓ | – | | |
-| Edit a request (`saveDesignRequest` with `id`) | ✓ | ✓ | – | – | ✓ | ✓ |
-| Delete a request | ✓ | – | – | – | ✓ | – |
-| See the Calendar | ✓ | ✓ | – | ✓ | | |
-| Add / edit / delete events | ✓ | – (view only) | – | ✓ | | |
+| | elder | design | calendar | requester | assignee |
+|---|---|---|---|---|---|
+| See Design requests, submit one | ✓ | ✓ | – | | |
+| Take / assign / change status (`updateDesignStatus`) | ✓ | ✓ | – | | |
+| Edit a request (`saveDesignRequest` with `id`) | ✓ | – | – | ✓ | ✓ |
+| Delete a request | ✓ | – | – | ✓ | – |
+| See the Calendar | ✓ | – | ✓ | | |
+| Add / edit / delete events | ✓ | – | ✓ | | |
+
+(Elder role merge, Dec 10: the former pastor column folded into elder, so elders can now delete any request and change the
+calendar.)
 
 (Requester/assignee rights apply only to people who are also in the area, since every call first checks the area roles.)
 
@@ -471,8 +484,8 @@ DesignRequest = {
   status: "open" | "taken" | "done",
   fileLinks: string[],        // http(s) URLs only
   createdAt: string, updatedAt: string,
-  canEdit: boolean,           // caller is requester, assignee, pastor or elder
-  canDelete: boolean          // caller is requester or pastor
+  canEdit: boolean,           // caller is requester, assignee or elder
+  canDelete: boolean          // caller is requester or elder
 }
 Assignee = { id: string, name: string, design: boolean }   // active people only; never emails or roles beyond this flag
 Event = {
@@ -486,7 +499,7 @@ Event = {
 }
 ```
 
-### `listDesignRequests` (pastor, elder, design)
+### `listDesignRequests` (elder, design)
 
 ```json
 { "action": "listDesignRequests", "token": "…" }
@@ -499,7 +512,7 @@ Success:
 active people with the design role first, then everyone else active, each group by name.
 Errors: `signed-out`, `forbidden`, `busy`.
 
-### `saveDesignRequest` (pastor, elder, design)
+### `saveDesignRequest` (elder, design)
 
 Create:
 ```json
@@ -516,17 +529,17 @@ Success: `{ "ok": true, "request": { …DesignRequest } }`
 Rules:
 - Create: `requesterId` = caller (anything else in the payload is ignored). Status = `status` if given, else `taken` when an
   assignee is given, else `open`.
-- Edit: requester, assignee, pastors and elders only (→ `forbidden`). Soft-deleted → `not-found`.
+- Edit: requester, assignee and elders only (→ `forbidden`). Soft-deleted → `not-found`.
 - `title` required (one line, ≤ 200). `details` ≤ 2000. `neededBy` blank or a real `YYYY-MM-DD` date. `assigneeId` blank or an
   **active** person. `fileLinks`: a string (one per line) or array; blank lines dropped; each must be an `http(s)://` URL without
   spaces (≤ 500 chars); ≤ 20 links; ≤ 2000 chars total. `status` blank or `open|taken|done`. Setting status or an assignee also
-  requires design/pastor/elder (explicit check). Errors carry `field`: `title`, `details`, `neededBy`, `fileLinks`, `assigneeId`, `status`.
+  requires design/elder (explicit check). Errors carry `field`: `title`, `details`, `neededBy`, `fileLinks`, `assigneeId`, `status`.
 - Log: `design.add` / `design.update`, targetType `design`, `affectedPersonId` = assignee, detail = title (+ `status=…`,
   `assigned`/`unassigned`). Never details, links or emails.
 
 Errors: `validation-error`, `forbidden`, `not-found`, `signed-out`, `busy`.
 
-### `updateDesignStatus` (pastor, elder, design)
+### `updateDesignStatus` (elder, design)
 
 ```json
 { "action": "updateDesignStatus", "token": "…", "id": "…", "take": true }
@@ -540,7 +553,7 @@ assign to the caller + status `taken` ("Take it"). Nothing to change → `valida
 `design.status` (detail: title, `status=…`, `taken`/`assigned`/`unassigned`).
 Errors: `validation-error`, `forbidden`, `not-found`, `signed-out`, `busy`.
 
-### `deleteDesignRequest` (requester or pastor)
+### `deleteDesignRequest` (requester or elder)
 
 ```json
 { "action": "deleteDesignRequest", "token": "…", "id": "…" }
@@ -548,7 +561,7 @@ Errors: `validation-error`, `forbidden`, `not-found`, `signed-out`, `busy`.
 Success: `{ "ok": true, "id": "…" }`. Soft delete: `deletedAt = updatedAt = now`; the row stays. Anyone else in the area →
 `forbidden`. Already deleted → `not-found`. Log: `design.delete` (detail: title).
 
-### `listEvents` (pastor, elder, calendar)
+### `listEvents` (elder, calendar)
 
 ```json
 { "action": "listEvents", "token": "…" }
@@ -556,7 +569,7 @@ Success: `{ "ok": true, "id": "…" }`. Soft delete: `deletedAt = updatedAt = no
 ```
 Success:
 ```json
-{ "ok": true, "today": "2026-12-09", "from": "2026-12-02", "to": "2027-02-09", "events": [ …Event ], "canEdit": false }
+{ "ok": true, "today": "2026-12-09", "from": "2026-12-02", "to": "2027-02-09", "events": [ …Event ], "canEdit": true }
 ```
 - No `from`/`to`: the default window, `today − 7 days` through `today + 62 days`.
 - `from` + `to` (both `YYYY-MM-DD`, sent together): that window instead. `from ≤ to`, at most 366 days. A half range, a
@@ -564,8 +577,8 @@ Success:
   runs first, so callers without a role still get `forbidden`.
 
 `events`: non-deleted events with `from ≤ date ≤ to`, sorted by `date`, then `startTime` (all-day first), then `createdAt`.
-The response echoes the `from`/`to` window it used. `today` is the date in `Settings.timezone`. `canEdit` = caller is pastor
-or calendar.
+The response echoes the `from`/`to` window it used. `today` is the date in `Settings.timezone`. `canEdit` = caller is elder
+or calendar (today that is everyone in the area).
 
 Client (`#calendar`): the first call uses the default window. The Upcoming card shows the next 5 events dated today or later.
 The Month view's visible window runs from the Sunday on or before the 1st to the Saturday on or after the last day; the Week
@@ -573,7 +586,7 @@ view's runs Sunday to Saturday. When that window isn't fully inside a window alr
 with `from`/`to` set to exactly that window. It then replaces the cached events in that window and merges in the new ones.
 Errors: `signed-out`, `forbidden`, `validation-error`, `busy`.
 
-### `saveEvent` (pastor, calendar — elders are view-only)
+### `saveEvent` (elder, calendar)
 
 ```json
 { "action": "saveEvent", "token": "…", "title": "Staff meeting", "date": "2026-12-10", "startTime": "10:00",
@@ -586,7 +599,7 @@ start time; `endTime ≥ startTime` when both are present. `location` ≤ 200, `
 targetType `event`, detail = title + date (never notes).
 Errors: `validation-error` (`field`: `title`, `date`, `startTime`, `endTime`, `location`, `notes`), `forbidden`, `not-found`, `signed-out`, `busy`.
 
-### `deleteEvent` (pastor, calendar)
+### `deleteEvent` (elder, calendar)
 
 ```json
 { "action": "deleteEvent", "token": "…", "id": "…" }
@@ -611,7 +624,7 @@ Step 3's `getUpdates` must return only `project` / `task` rows (never design, ev
 
 Hash routes: `#home`, `#projects`, `#updates`, `#me`, `#people`, `#design`, `#calendar`. Any other hash (e.g. Step 3's
 `#project/{id}`) shows Home without rewriting the hash, so it survives sign-in. Guards (the server refuses anyway):
-- `#people`: people who aren't pastors are redirected to `#me`.
+- `#people`: people who aren't elders are redirected to `#me`.
 - `#projects`, `#updates`, `#design`, `#calendar`: redirected to `#home` unless `areas` includes `projects`, `updates`,
   `design_requests`, `calendar` respectively.
 
@@ -629,8 +642,8 @@ and Calendar are live when present; the rest are "Coming soon". Projects and Upd
 ## Mock mode (`?mock=1`)
 
 `app.js` answers the four Step 1 actions from fixtures without calling the network:
-any well-formed email → generic `requestCode` reply; code `123456` → signed in as "Sample Pastor"
-(roles pastor, elder, design); any other code → `invalid-code` with `triesLeft: 4`.
+any well-formed email → generic `requestCode` reply; code `123456` → signed in as "Lead Elder"
+(roles elder, design); any other code → `invalid-code` with `triesLeft: 4`.
 Extra params for visual checks: `&screen=code` (code-entry step), `&screen=home` (bare home),
 `&theme=dark` / `&theme=light` (force a colour scheme).
 
@@ -638,18 +651,19 @@ Step 2 additions: fixtures for `getHome`, `updatePreferences`, `listPeopleAdmin`
 `revokeDevice` (in-memory, reset on reload; placeholder people at `@example.org` only). Screens:
 `&screen=home|projects|updates|me|people` (signs in with the mock token and opens that route). `&screen=home` now shows the
 real Home. Other switches:
-- `&as=pastor|elder|design|member`: who you are (default `pastor`, "Sample Pastor"). Use `&as=design` to check the
-  design-team Home. With `&as=design&screen=people` you're sent to Me by the route guard.
+- `&as=elder|design|member`: who you are (default `elder`, "Lead Elder"; `&as=pastor` is kept as an alias for `elder`).
+  Use `&as=design` to check the design-team Home. With `&as=design&screen=people` you're sent to Me by the route guard.
 - `&empty=1`: an empty This week card (`dueThisWeek: 0`, `waiting: 0`, `topProject: null`).
 - `&quota=ok`: hides the low-quota banner (by default the fixture has 240 left, so the banner shows).
 - `&fail=prefs`: `updatePreferences` answers `busy`, to check the toggle revert + toast.
-The mock pastor is the only active pastor, so removing their own pastor role shows `cannot-remove-last-pastor`.
+The mock has two active elders ("Lead Elder" and "Sample Elder"). Deactivate or demote "Sample Elder" first; then removing
+Lead Elder's own elder role shows `cannot-remove-last-elder`.
 
 Part 4 additions: in-memory fixtures for all seven Design/Calendar actions (placeholder requests and events with dates
 relative to today, so Today/Tomorrow/past groups and an overdue request always show). Screens: `&screen=design`,
 `&screen=calendar`. `&as=` now also takes `calendar` ("Calendar Helper": group leader + calendar, can edit events, not
 invited to a project → no Projects tile or tabs). `&as=design` is also uninvited (Design tile only, no Projects tab);
-`&as=member` is invited (Projects only); `&as=elder` sees the calendar read-only (no + button). `&empty=1` also empties the
+`&as=member` is invited (Projects only); `&as=elder` can add and edit events (the + button shows). `&empty=1` also empties the
 design and calendar lists (empty states). Calendar view fix: `&view=week` opens the Calendar in Week view (default
 Month). The mock `listEvents` honours `from`/`to` like the server. Two extra fixtures sit outside the default window (20 days
 back, 75 days ahead), so paging to those months shows the range fetch.
@@ -664,10 +678,10 @@ prior code invalidated on resend · revoked token rejected · deactivated user t
 escaped. Also: identical reply for unknown email, one-use code, only tokenHash stored, 90-day expiry, areas per role,
 crypto sanity (6-digit codes, 43-char tokens, HMAC domain separation, constant-time compare), label cap.
 
-Step 2 cases (implemented): non-pastor `savePerson` refused (`forbidden`) · non-pastor changing roles refused
-(row unchanged) · non-pastor `listPeopleAdmin` / `deactivatePerson` / `revokeDevice` refused · last-pastor
-self-demotion refused (`cannot-remove-last-pastor`), also via `active: false`, `deactivatePerson` and its preview · a pastor
-may self-demote while another active pastor remains, and loses admin access immediately · duplicate email rejected
+Step 2 cases (implemented): non-elder `savePerson` refused (`forbidden`) · non-elder changing roles refused
+(row unchanged) · non-elder (including design) `listPeopleAdmin` / `deactivatePerson` / `revokeDevice` refused · last-elder
+self-demotion refused (`cannot-remove-last-elder`), also via `active: false`, `deactivatePerson` and its preview · an elder
+may self-demote while another active elder remains, and loses admin access immediately · duplicate email rejected
 (active row, inactive row, on edit, case-insensitive) · `updatePreferences` cannot change another person's setting and
 requires a boolean · deactivated person's token rejected (Step 1 case, kept) and deactivation revokes all devices, keeps the
 row and returns counts (preview changes nothing) · email edit invalidates pending codes and revokes devices (own email
@@ -676,6 +690,15 @@ on empty data, `dueThisWeek` (≤ today+7 incl. overdue, skips done-parent subta
 `waiting`, `topProject` progress and visibility · `listPeopleAdmin` shape, quota status, role config, no token hashes ·
 validation (name, email, roles) · `not-found` for unknown ids · Log rows use targetType `person` with no email in the detail.
 
+Elder role merge cases (implemented): a `__test__` person stored with roles `pastor` is read as an elder (`me` roles
+`["elder"]`, every area incl. Projects/Updates, Design requests and Calendar; `listPeopleAdmin` works; design
+`canChangeStatus` and calendar `canEdit` are true) · `savePerson` with role `pastor` (add, and on edit mixed with `design`)
+→ `validation-error` `field: "roles"`, nothing written · an elder may self-demote while the stored-`pastor` person remains (the
+legacy row counts as an elder) · when the stored-`pastor` person is the only elder, demoting, `active: false`,
+`deactivatePerson` and its preview are all refused (`cannot-remove-last-elder`) and the row is untouched · saving that
+person writes `elder` back to the Sheet and logs `roles normalized=elder` · `roleAreas` has no `pastor` row and starts
+with `elder`.
+
 Part 4 cases (implemented): group-leader-only person with no project involvement → `verifyCode`, `me` and `getHome` areas
 exclude projects/updates; a task in an archived project or a deleted task is not an invitation; after a live test task is
 assigned to them, areas include projects/updates; owning a `done` project is an invitation; elders get them without an
@@ -683,11 +706,12 @@ invitation · `listDesignRequests` (and save/status/delete) refused (`forbidden`
 by a design person works (requester = caller, status `open`; with assignee → `taken`), validation (title, neededBy, inactive
 assignee, non-http link, status), details formula stored as text · non-requester/non-assignee design person can't edit ·
 "take it" assigns caller + `taken` and ignores other fields · assignee can edit · elder can change status/unassign · list
-newest first with names, assignee picker design-first with no emails · `deleteDesignRequest` by a non-requester non-pastor
-(design assignee, elder) refused; requester and pastor can soft-delete; deleted → `not-found` · design logs carry title only ·
-`listEvents` refused without an area role · `saveEvent` by an elder refused (`forbidden`), by a calendar-role person works,
-validation (title, date, time format, end before start, end without start) · `deleteEvent` by an elder refused, by calendar
-works · pastor can edit · `listEvents` excludes soft-deleted and older-than-7-days events (keeps exactly today − 7), sort order,
+newest first with names (elder sees `canEdit`/`canDelete` true; a non-requester design person sees both false), assignee
+picker design-first with no emails · `deleteDesignRequest` by a non-requester non-elder (design) refused; requester and elder
+can soft-delete; deleted → `not-found` · design logs carry title only · `listEvents` refused without an area role ·
+`saveEvent` without the elder/calendar role refused (`forbidden`), by an elder and by a calendar-role person works,
+validation (title, date, time format, end before start, end without start) · `deleteEvent` without the role refused, by an
+elder and by calendar works · elder can edit any event · `listEvents` excludes soft-deleted and older-than-7-days events (keeps exactly today − 7), sort order,
 `today`, `canEdit` · default window ends at today + 62 (an event at +70 is left out; echoed `from`/`to`) · a `from`/`to`
 range returns an event inside it and not one outside it · half/reversed/malformed/over-long ranges → `validation-error` ·
 a range call without an area role is still `forbidden` · event logs carry no notes.
@@ -696,8 +720,8 @@ Changed Step 1/2 expectations (required by the Part 4 areas rule, nothing else c
 gets `design_requests` only (was `projects,design_requests`); a no-role person with no project gets `areas: []` (was
 `[projects]`); `roleAreas` "Everyone" lists Projects + Updates as `inviteOnly`.
 
-Test isolation: while `TEST_MODE` is on, the last-pastor guard counts only `__test__` people, so the tests never depend on
-(or touch) the real pastor rows. Step 2 and Part 4 tests also seed `__test__` Projects/Tasks rows and create DesignRequests /
+Test isolation: while `TEST_MODE` is on, the last-elder guard counts only `__test__` people, so the tests never depend on
+(or touch) the real elder rows (including Cristian's live row, whether it still says `pastor` or already says `elder`). Step 2 and Part 4 tests also seed `__test__` Projects/Tasks rows and create DesignRequests /
 Events rows from `__test__` people with `__test__` titles; `cleanupTestData_()` removes them along with `__test__` People,
 Codes, Devices and Log rows. `runTests()` first creates the DesignRequests / Events tabs if they're missing.
 
