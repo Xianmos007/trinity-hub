@@ -104,7 +104,7 @@ var LINK_MAX = 500;
 var LOCATION_MAX = 200;
 
 /* Planning Center feed (Dec 10, 2026). The token lives ONLY in Script Properties (PC_APP_ID, PC_SECRET), never in code. */
-var PC_CALENDAR_ID = '121340';  // Trinity's one Planning Center calendar, "Trinity Community Church" (an id, not a secret)
+var PC_CALENDAR_ID = '121340';  // Trinity's one Planning Center calendar (kept for reference; sync queries top-level event_instances)
 var PC_API_BASE = 'https://api.planningcenteronline.com/calendar/v2';
 var PC_SOURCE = 'planningcenter';   // Events.source for synced rows
 var PC_SYNC_PAST_DAYS = 7;          // sync window: today − 7 days …
@@ -2168,9 +2168,12 @@ function syncPlanningCenter_() {
   // Ask for one extra UTC day on each side, then keep only instances whose LOCAL date (Settings.timezone) is in
   // from..to — so the window is exact in the hub's timezone without any offset arithmetic.
   var q = function (k, v) { return encodeURIComponent(k) + '=' + encodeURIComponent(v); };
-  var url = PC_API_BASE + '/calendars/' + PC_CALENDAR_ID + '/event_instances?' + [
+  // Top-level event_instances: Planning Center has no /calendars/{id}/event_instances edge (it 404s),
+  // and Trinity has exactly one calendar, so the window query is the whole church calendar.
+  var url = PC_API_BASE + '/event_instances?' + [
     q('where[starts_at][gte]', addDaysYmd_(from, -1) + 'T00:00:00Z'),
     q('where[starts_at][lte]', addDaysYmd_(to, 1) + 'T23:59:59Z'),
+    q('filter', 'not_canceled'),
     q('per_page', String(PC_PER_PAGE)),
     q('order', 'starts_at')
   ].join('&');
@@ -3409,7 +3412,7 @@ function runTests() {
       var s = new Date(new Date(iso).getTime() + off * 60000).toISOString();
       return { date: s.slice(0, 10), time: s.slice(11, 16) };
     };
-    var pcBase = PC_API_BASE + '/calendars/' + PC_CALENDAR_ID + '/event_instances';
+    var pcBase = PC_API_BASE + '/event_instances';
     var pcInst = function (id, name, startIso, endIso, allDay, location) {
       return { type: 'EventInstance', id: TEST_PREFIX + id, attributes: { name: TEST_PREFIX + name,
         starts_at: startIso, ends_at: endIso, all_day_event: allDay, location: location } };

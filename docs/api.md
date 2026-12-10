@@ -636,8 +636,10 @@ Planning Center calendar, "Trinity Community Church") is the named constant `PC_
 - **`setupPlanningCenterSync()`** (run once): if the credentials are missing it logs how to add them and stops. Otherwise it
   removes any existing `syncPlanningCenter` triggers, creates one hourly time-driven trigger, runs one sync and logs the counts.
 - **`syncPlanningCenter()`** (hourly): window = today − 7 days through today + 180 days in `Settings.timezone`.
-  `GET https://api.planningcenteronline.com/calendar/v2/calendars/121340/event_instances` with
-  `where[starts_at][gte]`, `where[starts_at][lte]` (one extra UTC day each side), `per_page=100`, `order=starts_at`, header
+  `GET https://api.planningcenteronline.com/calendar/v2/event_instances` (top-level; there is no
+  `/calendars/{id}/event_instances` edge, it 404s, and Trinity has one calendar) with
+  `where[starts_at][gte]`, `where[starts_at][lte]` (one extra UTC day each side), `filter=not_canceled`,
+  `per_page=100`, `order=starts_at`, header
   `Authorization: Basic base64(PC_APP_ID:PC_SECRET)`; follows `links.next` until it's gone (cap 50 pages). Only
   `https://api.planningcenteronline.com/` URLs ever get the header. Instances whose **local** date falls outside the window are
   ignored. All pages are fetched before any Sheet write; any HTTP/parse error logs one line (status code only) and rethrows
