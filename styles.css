@@ -266,7 +266,88 @@ fieldset.field{border:0;padding:0;min-width:0}
 .sheet-actions{display:flex;gap:12px;margin-top:8px}
 .sheet-actions .btn{flex:1}
 
-@media (prefers-contrast:more){:root{--muted:#3a4540;--line:#9aa6a1;--ink2:#1f2a26}.card{box-shadow:0 0 0 1px var(--line)}.area,.empty,.tabbar,.label{box-shadow:0 0 0 1px var(--line)}.area.soon{opacity:.75}}
+/* ================= Part 4: Design requests + Calendar ================= */
+
+/* form controls (from reference-styles.css) */
+select.input{-webkit-appearance:none;appearance:none;padding-right:44px;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:calc(100% - 22px) 50%,calc(100% - 16px) 50%;background-size:6px 6px;background-repeat:no-repeat}
+textarea.input{min-height:120px;line-height:1.5;resize:vertical}
+textarea.input.links{min-height:96px;font-size:0.9375rem}
+input[type=date].input,input[type=time].input{-webkit-appearance:none;appearance:none;min-width:0;display:block}
+.field .hint{display:block;margin-top:6px}
+.field-pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.field-pair .field{margin-bottom:8px}
+.field-note{margin:0 0 16px}
+
+/* segmented control (from reference-styles.css; the pressed button gets the card background) */
+.seg{display:flex;background:var(--grey-bg);border-radius:999px;padding:4px;gap:4px}
+.seg button{flex:1;min-height:44px;border:0;background:transparent;border-radius:999px;font-weight:600;font-size:0.9375rem;color:var(--ink2);padding:0 8px;transition:background-color .2s var(--ease),color .2s var(--ease)}
+.seg button[aria-pressed=true]{background:var(--card);color:var(--brand-ink);box-shadow:var(--sh-1)}
+
+/* design request cards (docs/design-reference/06-design-requests.html) */
+.card.req{padding:18px}
+.req-top{min-height:28px}
+.req h3{margin:10px 0 2px;font-size:1.3125rem;line-height:1.25;overflow-wrap:anywhere}
+.req-sub{font-size:0.875rem;line-height:1.45;color:var(--muted)}
+.req-due{font-size:0.8125rem;font-weight:600;color:var(--muted);text-align:right}
+.req-due.late{color:var(--amber-label)}
+.req-details{margin-top:8px;font-size:0.9375rem;line-height:1.5;color:var(--ink2);white-space:pre-line;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.req-chips{margin-top:10px}
+.chip{display:inline-flex;align-items:center;gap:8px;min-height:36px;max-width:100%;padding:4px 14px 4px 4px;border-radius:999px;background:var(--sage2);font-size:0.875rem;font-weight:500;color:var(--ink)}
+.chip .ini{width:28px;height:28px;font-size:0.75rem}
+.req-links{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.linkchip{display:inline-flex;align-items:center;gap:6px;min-height:44px;max-width:100%;padding:4px 14px;border-radius:999px;background:var(--sage2);font-size:0.8125rem;font-weight:600;color:var(--brand-ink);text-decoration:none}
+.linkchip .ico{width:16px;height:16px}
+.linkchip:active{transform:scale(.97)}
+.req-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+
+/* calendar */
+.label.grey{color:var(--grey)}
+.stack>.label+.card,.stack>.label+.list-card{margin-top:8px}
+.events{padding:0 16px}
+.event{width:100%;display:flex;align-items:flex-start;gap:12px;padding:12px 0;min-height:64px;border:0;border-bottom:1px solid var(--line);background:none;text-align:left;color:var(--ink);font:inherit}
+.event:last-child{border-bottom:0}
+button.event{cursor:pointer}
+button.event:active{opacity:.7}
+.event .chev{align-self:center}
+.ev-time{width:80px;flex:none;display:flex;flex-direction:column;gap:2px;padding-top:1px}
+.ev-time b{font-size:0.875rem;font-weight:700;color:var(--brand-ink);font-variant-numeric:tabular-nums;line-height:1.3}
+.ev-time span{font-size:0.8125rem;color:var(--muted);line-height:1.3}
+.event .name{overflow-wrap:anywhere}
+.ev-notes{display:block;margin-top:4px;font-size:0.875rem;line-height:1.45;color:var(--ink2);white-space:pre-line;overflow-wrap:anywhere}
+
+/* calendar: Upcoming card (dark brand card, like Home's This week) */
+.cal-up .events{padding:0;margin-top:4px}
+.card.brand .event{color:#fff;border-bottom-color:rgba(255,255,255,.16);min-height:56px}
+.card.brand .ev-time{width:96px}
+.card.brand .ev-time b{color:var(--mint)}
+.card.brand .sub,.card.brand .chev{color:var(--on-brand)}
+
+/* calendar: Month / Week card */
+.cal-card{padding:12px}
+.cal-busy{opacity:.6;transition:opacity .2s var(--ease)}
+.cal-nav{gap:8px}
+.cal-nav h3{font-size:1.1875rem;line-height:1.25;text-align:center}
+.cal-nav .icon-btn{background:var(--bg);box-shadow:none}
+.cal-week-hd,.cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:2px}
+.cal-week-hd{margin-top:12px;padding-bottom:4px;text-align:center;font:700 0.75rem/1.3 var(--sans);color:var(--muted)}
+.cal-day{min-height:48px;padding:6px 0 4px;border:0;border-radius:var(--r-sm);background:none;color:var(--ink);font:600 0.9375rem/1 var(--sans);font-variant-numeric:tabular-nums;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;cursor:pointer;transition:transform .18s var(--ease),background-color .2s var(--ease)}
+.cal-day:active{transform:scale(.94)}
+.cal-day.out{color:var(--muted);font-weight:500}
+.cal-day.today{color:var(--accent);box-shadow:inset 0 0 0 2px var(--accent)}
+.cal-day[aria-pressed=true]{background:var(--brand);color:#fff;box-shadow:none}
+.cal-day.today[aria-pressed=true]{box-shadow:inset 0 0 0 2px var(--mint)}
+.cal-dots{display:flex;gap:3px;height:6px}
+.cal-dots i{width:6px;height:6px;border-radius:50%;background:var(--accent)}
+.cal-day[aria-pressed=true] .cal-dots i{background:var(--mint)}
+.wk-day{margin-top:8px}
+.wk-day+.wk-day{border-top:1px solid var(--line)}
+.wk-head{display:flex;align-items:center;gap:8px;margin:0;padding:12px 4px 4px;font:700 0.75rem/1.3 var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--brand-ink)}
+.wk-head .pill{min-height:24px;padding:2px 10px;letter-spacing:0;text-transform:none}
+.wk-day.past .wk-head{color:var(--grey)}
+.wk-day .event{padding-inline:4px}
+.wk-none{margin:0;padding:4px 4px 12px;font-size:0.875rem;color:var(--muted)}
+
+@media (prefers-contrast:more){:root{--muted:#3a4540;--line:#9aa6a1;--ink2:#1f2a26}.card{box-shadow:0 0 0 1px var(--line)}.area,.empty,.tabbar,.label{box-shadow:0 0 0 1px var(--line)}.area.soon{opacity:.75}.seg{box-shadow:0 0 0 1px var(--line)}}
 @media (prefers-contrast:more) and (prefers-color-scheme:dark){:root{--muted:#d0dad5;--line:#5d6b65;--ink2:#e6eeea}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
 @media (prefers-reduced-transparency:reduce){.scrim{background:rgba(10,20,17,.7)}}

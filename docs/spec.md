@@ -124,7 +124,7 @@ Roles (a person can have zero or more; validated against this allowlist): pastor
 
 | Area | Roles that see it | Part 1 state |
 |---|---|---|
-| Projects | everyone | Built |
+| Projects | pastor, elder, plus anyone invited to a project (owns one, or is assigned a task/subtask in a non-archived one) | Built |
 | Shepherding | pastor, elder | Coming soon |
 | Community Groups | pastor, elder, group_leader | Coming soon (separate in Part 1) |
 | Design requests | pastor, elder, design | Coming soon |
@@ -145,6 +145,7 @@ Keep this table in one server config object; the server returns each person's ar
   - Deactivation: revokes all devices immediately. Never delete People rows (so historical names resolve with an (inactive) indicator). Reject assigning tasks/projects to inactive people. deactivatePerson returns {activeOwnedProjects, openAssignedTasks} counts so the UI can warn the pastor to reassign.
 - Projects & tasks:
   - Pastors and elders create projects and see all non-archived projects.
+  - Projects access is invitation-only for everyone else (Cristian's rule, Dec 9, 2026): a person with no project involvement does not get the Projects area at all — the server leaves Projects out of their areas list (so no tile and no Projects tab) until they own a project or are assigned a task/subtask in one. The Updates tab follows the same rule, since its feed only contains project/task changes. Being assigned is the invitation; the Part 7 assignment email is how they learn of it.
   - Everyone else sees only non-archived projects they own or have a non-deleted task or subtask in.
   - Project owner and pastors edit anything in the project, assign tasks/subtasks to any active person, and soft-delete tasks. Elders who do not own a project are read-only on it (unless assigned a task).
   - Non-editor assignees may only: (a) change status on tasks/subtasks assigned to them (updateTaskStatus, field-whitelisted), and (b) add subtasks under their own top-level task assigned only to themselves or left unassigned (cannot assign to outsiders, preventing unauthorized project access).

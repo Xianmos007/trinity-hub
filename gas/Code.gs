@@ -9,6 +9,9 @@
  * API contract: docs/api.md (single source of truth — keep in lockstep).
  * Step 1 actions: requestCode, verifyCode, me, signOut.
  * Step 2 actions: getHome, updatePreferences, listPeopleAdmin, savePerson, deactivatePerson, revokeDevice.
+ * Part 4 (pulled forward, docs/part4-mini-spec.md): listDesignRequests, saveDesignRequest, updateDesignStatus,
+ *   deleteDesignRequest, listEvents, saveEvent, deleteEvent. Projects/Updates areas are invitation-only (hasProjectAccess_).
+ *   The DesignRequests and Events tabs are created on first use if missing — no need to re-run initHub on an existing Sheet.
  */
 
 /* ------------------------------------------------------------------ */
@@ -36,7 +39,12 @@ var DEFAULT_TIMEZONE = 'America/New_York';
 
 var GENERIC_CODE_MESSAGE = 'If that email is on our list, a code is on its way.';
 
-/** Exact tab headers from spec Part 5. */
+/**
+ * Exact tab headers from spec Part 5 (+ Part 4 mini-spec: DesignRequests, Events).
+ * Log.targetType: project | task | person | device | settings | design | event.
+ *   design/event rows carry only the title (and status/date) in detail — never details, notes, links or emails.
+ *   Step 3's getUpdates must return only project/task rows.
+ */
 var TABS = {
   People:   ['id', 'name', 'email', 'roles', 'active', 'assignmentEmails', 'createdAt', 'updatedAt'],
   Codes:    ['id', 'emailHash', 'codeHash', 'salt', 'createdAt', 'expiresAt', 'tries', 'usedAt'],
@@ -45,22 +53,50 @@ var TABS = {
   Tasks:    ['id', 'projectId', 'parentId', 'title', 'notes', 'assigneeId', 'notifiedAssigneeId', 'dueDate',
              'status', 'order', 'doneAt', 'deletedAt', 'createdAt', 'updatedAt'],
   Log:      ['id', 'at', 'actorId', 'action', 'targetType', 'targetId', 'projectId', 'affectedPersonId', 'detail'],
-  Settings: ['key', 'value']
+  Settings: ['key', 'value'],
+  DesignRequests: ['id', 'title', 'details', 'neededBy', 'requesterId', 'assigneeId', 'status', 'fileLinks',
+                   'createdAt', 'updatedAt', 'deletedAt'],
+  Events:   ['id', 'title', 'date', 'startTime', 'endTime', 'location', 'notes', 'createdBy',
+             'createdAt', 'updatedAt', 'deletedAt']
 };
 
-/** Role allowlist (spec Part 4). Empty roles = Projects-only team member. */
+/** Tabs added after Step 2: created with headers on first use (ensureTab_), so a live 7-tab Sheet needs no initHub re-run. */
+var LAZY_TABS = { DesignRequests: true, Events: true };
+
+/** Role allowlist (spec Part 4). Empty roles = Projects-only team member (once invited to a project). */
 var ROLES = ['pastor', 'elder', 'group_leader', 'design', 'calendar'];
+
+/* Part 4 area permissions (docs/part4-mini-spec.md). */
+var PROJECT_SEE_ALL_ROLES = ['pastor', 'elder'];          // always get Projects/Updates
+var DESIGN_AREA_ROLES = ['pastor', 'elder', 'design'];    // see + submit design requests
+var DESIGN_STATUS_ROLES = ['pastor', 'elder', 'design'];  // take / assign / change status
+var DESIGN_EDIT_ROLES = ['pastor', 'elder'];              // edit any request (plus its requester and assignee)
+var DESIGN_DELETE_ROLES = ['pastor'];                     // delete any request (plus its requester)
+var DESIGN_STATUSES = ['open', 'taken', 'done'];
+var CALENDAR_AREA_ROLES = ['pastor', 'elder', 'calendar'];
+var CALENDAR_EDIT_ROLES = ['pastor', 'calendar'];         // elders are view-only
+var EVENTS_PAST_DAYS = 7;                                 // listEvents default window: today − 7 …
+var EVENTS_AHEAD_DAYS = 62;                               // … through today + 62
+var EVENTS_RANGE_MAX_DAYS = 366;                          // longest from/to window a client may ask for
+var TITLE_MAX = 200;
+var TEXT_MAX = 2000;                                      // details / notes (safeCell_ default cap)
+var LINKS_MAX = 2000;
+var LINKS_MAX_LINES = 20;
+var LINK_MAX = 500;
+var LOCATION_MAX = 200;
 
 /**
  * Areas and which roles see each tile (spec Part 4) — the one server config object.
- * roles: '*' means everyone. state: 'built' | 'soon'.
+ * invite: true = Projects/Updates, shown only when hasProjectAccess_(person) (pastor/elder, or invited to a project).
+ * state: 'built' | 'soon'. "updates" is the Updates tab, not a Home tile (the client draws no tile for it).
  */
 var AREAS = [
-  { key: 'projects',         title: 'Projects',         roles: '*',                                 state: 'built' },
+  { key: 'projects',         title: 'Projects',         roles: PROJECT_SEE_ALL_ROLES, invite: true, state: 'built' },
+  { key: 'updates',          title: 'Updates',          roles: PROJECT_SEE_ALL_ROLES, invite: true, state: 'built' },
   { key: 'shepherding',      title: 'Shepherding',      roles: ['pastor', 'elder'],                 state: 'soon' },
   { key: 'community_groups', title: 'Community Groups', roles: ['pastor', 'elder', 'group_leader'], state: 'soon' },
-  { key: 'design_requests',  title: 'Design requests',  roles: ['pastor', 'elder', 'design'],       state: 'soon' },
-  { key: 'calendar',         title: 'Calendar',         roles: ['pastor', 'elder', 'calendar'],     state: 'soon' },
+  { key: 'design_requests',  title: 'Design requests',  roles: DESIGN_AREA_ROLES,                   state: 'built' },
+  { key: 'calendar',         title: 'Calendar',         roles: CALENDAR_AREA_ROLES,                 state: 'built' },
   { key: 'journey_class',    title: 'Journey Class',    roles: ['pastor', 'elder'],                 state: 'soon' }
 ];
 
@@ -77,7 +113,15 @@ var ACTIONS = {
   listPeopleAdmin:   function (p) { return listPeopleAdmin_(p); },   // pastor only
   savePerson:        function (p) { return savePerson_(p); },        // pastor only
   deactivatePerson:  function (p) { return deactivatePerson_(p); },  // pastor only
-  revokeDevice:      function (p) { return revokeDevice_(p); }       // pastor only
+  revokeDevice:      function (p) { return revokeDevice_(p); },      // pastor only
+  // Part 4 (pulled forward): Design requests + Calendar
+  listDesignRequests:  function (p) { return listDesignRequests_(p); },   // pastor, elder, design
+  saveDesignRequest:   function (p) { return saveDesignRequest_(p); },    // pastor, elder, design (edit: requester, assignee, pastor, elder)
+  updateDesignStatus:  function (p) { return updateDesignStatus_(p); },   // pastor, elder, design; status/assigneeId only
+  deleteDesignRequest: function (p) { return deleteDesignRequest_(p); },  // requester or pastor
+  listEvents:          function (p) { return listEvents_(p); },           // pastor, elder, calendar
+  saveEvent:           function (p) { return saveEvent_(p); },            // pastor, calendar
+  deleteEvent:         function (p) { return deleteEvent_(p); }           // pastor, calendar
 };
 
 /* Test hooks. TEST_MODE routes email into sentEmails[] instead of MailApp. */
@@ -99,8 +143,9 @@ function setupHub() {
 }
 
 /**
- * Creates all 7 tabs with exact headers (frozen row 1, plain text), seeds Settings,
+ * Creates all 9 tabs with exact headers (frozen row 1, plain text), seeds Settings,
  * generates AUTH_SALT if absent, and seeds one active pastor row. Safe to re-run.
+ * (An existing 7-tab Sheet does not need this re-run: DesignRequests/Events are created on first use.)
  */
 function initHub(name, email) {
   var cleanName = String(name == null ? '' : name).trim();
@@ -116,23 +161,7 @@ function initHub(name, email) {
   try {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
 
-    Object.keys(TABS).forEach(function (tabName) {
-      var headers = TABS[tabName];
-      var sheet = ss.getSheetByName(tabName) || ss.insertSheet(tabName);
-      if (sheet.getMaxColumns() < headers.length) {
-        sheet.insertColumnsAfter(sheet.getMaxColumns(), headers.length - sheet.getMaxColumns());
-      }
-      // Plain text (@) for every data column so IDs, dates and booleans never get coerced.
-      sheet.getRange(1, 1, sheet.getMaxRows(), headers.length).setNumberFormat('@');
-      var existing = sheet.getRange(1, 1, 1, headers.length).getValues()[0];
-      var empty = existing.every(function (v) { return v === '' || v === null; });
-      if (empty) {
-        sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
-      } else if (existing.join('|') !== headers.join('|')) {
-        throw new Error('initHub: tab "' + tabName + '" has unexpected headers: ' + existing.join(', '));
-      }
-      sheet.setFrozenRows(1);
-    });
+    Object.keys(TABS).forEach(function (tabName) { setupTab_(ss, tabName); });
 
     // Remove the default empty "Sheet1" if present.
     var def = ss.getSheetByName('Sheet1');
@@ -171,6 +200,49 @@ function initHub(name, email) {
   } finally {
     try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
   }
+}
+
+/**
+ * Creates (or verifies) one tab: exact headers in bold, frozen row 1, plain text (@) data columns.
+ * Throws if the tab exists with different headers. Call with the script lock held.
+ */
+function setupTab_(ss, tabName) {
+  var headers = TABS[tabName];
+  var sheet = ss.getSheetByName(tabName) || ss.insertSheet(tabName);
+  if (sheet.getMaxColumns() < headers.length) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), headers.length - sheet.getMaxColumns());
+  }
+  // Plain text (@) for every data column so IDs, dates and booleans never get coerced.
+  sheet.getRange(1, 1, sheet.getMaxRows(), headers.length).setNumberFormat('@');
+  var existing = sheet.getRange(1, 1, 1, headers.length).getValues()[0];
+  var empty = existing.every(function (v) { return v === '' || v === null; });
+  if (empty) {
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+  } else if (existing.join('|') !== headers.join('|')) {
+    throw new Error('Tab "' + tabName + '" has unexpected headers: ' + existing.join(', '));
+  }
+  sheet.setFrozenRows(1);
+  return sheet;
+}
+
+/**
+ * Makes sure a lazily-added tab (DesignRequests, Events) exists, creating it with its headers on first use.
+ * Lock-free when the tab is already there. Call OUTSIDE any held lock. Returns false only if the lock was busy.
+ */
+function ensureTab_(name) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (ss.getSheetByName(name)) return true;
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_WAIT_MS)) return false;
+  try {
+    if (!ss.getSheetByName(name)) {
+      setupTab_(ss, name);
+      console.log('ensureTab_: created tab ' + name);
+    }
+  } finally {
+    try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+  }
+  return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -361,7 +433,7 @@ function verifyCode_(p) {
       expiresAt: new Date(nowMs + TOKEN_SLIDING_MS).toISOString(),
       revoked: false
     });
-    return { ok: true, token: token, me: publicMe_(person), areas: areasForRoles_(parseRoles_(person.roles)) };
+    return { ok: true, token: token, me: publicMe_(person), areas: areasFor_(person) };
   });
 }
 
@@ -369,7 +441,7 @@ function verifyCode_(p) {
 function me_(p) {
   var auth = authenticate(p.token);
   if (!auth) return fail_('signed-out', 'Please sign in again.');
-  return { ok: true, me: publicMe_(auth.person), areas: areasForRoles_(auth.roles) };
+  return { ok: true, me: publicMe_(auth.person), areas: areasFor_(auth.person) };
 }
 
 /** signOut {token} → revokes this device server-side. */
@@ -463,7 +535,7 @@ function getHome_(p) {
   return {
     ok: true,
     me: publicMe_(auth.person),
-    areas: areasForRoles_(auth.roles),
+    areas: areasFor_(auth.person, { projects: projects, tasks: tasks }),
     thisWeek: { dueThisWeek: dueThisWeek, waiting: waiting },
     topProject: topProject,
     device: publicDevice_(auth.device)
@@ -803,10 +875,21 @@ function emailQuota_() {
   }
 }
 
-/** "What each role sees": one row per role plus role: null for people with no roles. From the AREAS config. */
+/**
+ * "What each role sees": one row per role plus role: null for people with no roles. From the AREAS config.
+ * Invitation-only areas (Projects, Updates) are listed for every role; for roles that don't get them
+ * automatically they carry inviteOnly: true ("if invited to a project").
+ */
 function roleAreas_() {
-  return ROLES.map(function (r) { return { role: r, areas: areasForRoles_([r]) }; })
-    .concat([{ role: null, areas: areasForRoles_([]) }]);
+  var forRoles = function (roles) {
+    var auto = hasAnyRole_(roles, PROJECT_SEE_ALL_ROLES);
+    return areasForRoles_(roles, true).map(function (a) {
+      if (!auto && areaByKey_(a.key).invite) a.inviteOnly = true;
+      return a;
+    });
+  };
+  return ROLES.map(function (r) { return { role: r, areas: forRoles([r]) }; })
+    .concat([{ role: null, areas: forRoles([]) }]);
 }
 
 /** Appends a Log row. Never pass emails, codes or tokens in detail. */
@@ -846,6 +929,445 @@ function addDaysYmd_(ymd, n) {
 function ymd_(v) {
   var m = /^'?(\d{4}-\d{2}-\d{2})/.exec(String(v == null ? '' : v).trim());
   return m ? m[1] : '';
+}
+
+/* ------------------------------------------------------------------ */
+/* Part 4 (pulled forward): Design requests + Calendar                  */
+/* docs/part4-mini-spec.md. Every action: authenticate → explicit role  */
+/* check → ensureTab_ → (writes) inside withLock_ via safeCell_ → Log.  */
+/* ------------------------------------------------------------------ */
+
+/** Authenticates and requires at least one of roles (fresh from People). Returns {auth} or {error}. */
+function requireRoles_(p, roles, message) {
+  var auth = authenticate(p.token);
+  if (!auth) return { error: signedOut_() };
+  if (!hasAnyRole_(auth.roles, roles)) return { error: fail_('forbidden', message) };
+  return { auth: auth };
+}
+
+function busy_() {
+  return fail_('busy', 'The hub is busy. Please try again in a moment.');
+}
+
+function invalid_(message, field) {
+  return fail_('validation-error', message, field ? { field: field } : null);
+}
+
+function indexById_(rows) {
+  var out = {};
+  rows.forEach(function (r) { out[r.id] = r; });
+  return out;
+}
+
+/** Optional string field: undefined/null → '', string → itself, anything else → null (invalid). */
+function optStr_(v) {
+  if (v === undefined || v === null) return '';
+  return typeof v === 'string' ? v : null;
+}
+
+/** One-line text: control chars and <> → space, whitespace collapsed, capped. */
+function cleanLine_(v, max) {
+  if (typeof v !== 'string') return '';
+  var s = v.replace(/[\u0000-\u001f\u007f-\u009f<>]/g, ' ').replace(/\s+/g, ' ').trim();
+  return s.length > max ? s.slice(0, max).trim() : s;
+}
+
+/** Multi-line text: keeps newlines, strips other control chars, at most 2 blank lines in a row, capped. */
+function cleanText_(v, max) {
+  if (typeof v !== 'string') return '';
+  var s = v.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '')
+    .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  return s.length > max ? s.slice(0, max).trim() : s;
+}
+
+/**
+ * fileLinks: a string (one link per line) or an array of strings. Blank lines dropped. Each link must be an
+ * http(s) URL without spaces (≤ 500 chars), ≤ 20 links, ≤ 2000 chars total. Returns the newline-joined text or null.
+ */
+function cleanLinks_(v) {
+  if (v === undefined || v === null) return '';
+  if (Array.isArray(v)) {
+    if (v.some(function (x) { return typeof x !== 'string'; })) return null;
+    v = v.join('\n');
+  }
+  if (typeof v !== 'string') return null;
+  var lines = v.split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+  if (lines.length > LINKS_MAX_LINES) return null;
+  for (var i = 0; i < lines.length; i++) {
+    if (lines[i].length > LINK_MAX || !/^https?:\/\/[^\s<>"'`]+$/i.test(lines[i])) return null;
+  }
+  var out = lines.join('\n');
+  return out.length > LINKS_MAX ? null : out;
+}
+
+function splitLinks_(v) {
+  return String(v == null ? '' : v).split('\n').map(function (s) { return s.trim(); })
+    .filter(function (s) { return /^https?:\/\//i.test(s); });
+}
+
+/** Strict calendar date YYYY-MM-DD (rejects 2026-02-30). */
+function validYmd_(s) {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  var d = new Date(s + 'T00:00:00Z');
+  return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+
+/** Strict 24h time HH:MM. */
+function validHm_(s) {
+  return typeof s === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(s);
+}
+
+/** Normalizes a time cell to HH:MM ('' if blank or malformed). */
+function hm_(v) {
+  var m = /^'?(\d{1,2}):(\d{2})/.exec(String(v == null ? '' : v).trim());
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) return '';
+  return ('0' + m[1]).slice(-2) + ':' + m[2];
+}
+
+/** Assignee must be '' or an existing active person. */
+function assigneeOk_(peopleById, id) {
+  if (id === '') return true;
+  var r = peopleById[id];
+  return !!(r && bool_(r.active));
+}
+
+/* ---- Design requests ---- */
+
+function designStatus_(v) {
+  var s = status_(v);
+  return DESIGN_STATUSES.indexOf(s) === -1 ? 'open' : s;
+}
+
+function canEditDesign_(row, auth) {
+  var me = auth.person.id;
+  return row.requesterId === me || (!!row.assigneeId && row.assigneeId === me) ||
+    hasAnyRole_(auth.roles, DESIGN_EDIT_ROLES);
+}
+
+function canDeleteDesign_(row, auth) {
+  return row.requesterId === auth.person.id || hasAnyRole_(auth.roles, DESIGN_DELETE_ROLES);
+}
+
+/** Public shape of a DesignRequests row (names resolved; never emails). */
+function publicDesign_(r, peopleById, auth) {
+  var req = peopleById[r.requesterId];
+  var asg = r.assigneeId ? peopleById[r.assigneeId] : null;
+  return {
+    id: r.id,
+    title: r.title,
+    details: r.details,
+    neededBy: ymd_(r.neededBy),
+    requesterId: r.requesterId,
+    requesterName: req ? req.name : 'Unknown',
+    requesterActive: !!(req && bool_(req.active)),
+    assigneeId: r.assigneeId || '',
+    assigneeName: asg ? asg.name : '',
+    assigneeActive: !!(asg && bool_(asg.active)),
+    status: designStatus_(r.status),
+    fileLinks: splitLinks_(r.fileLinks),
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+    canEdit: canEditDesign_(r, auth),
+    canDelete: canDeleteDesign_(r, auth)
+  };
+}
+
+/** Assignee picker: active people {id, name, design} — design-role people first, then everyone else, by name. */
+function designAssignees_(peopleRows) {
+  return peopleRows.filter(function (r) { return bool_(r.active); }).map(function (r) {
+    return { id: r.id, name: r.name, design: parseRoles_(r.roles).indexOf('design') !== -1 };
+  }).sort(function (a, b) {
+    if (a.design !== b.design) return a.design ? -1 : 1;
+    var x = String(a.name).toLowerCase();
+    var y = String(b.name).toLowerCase();
+    return x < y ? -1 : x > y ? 1 : 0;
+  });
+}
+
+var DESIGN_FORBIDDEN = 'Design requests are for pastors, elders and the design team.';
+
+/** listDesignRequests {token} → {requests (non-deleted, newest first), assignees, canChangeStatus}. */
+function listDesignRequests_(p) {
+  var g = requireRoles_(p, DESIGN_AREA_ROLES, DESIGN_FORBIDDEN);
+  if (g.error) return g.error;
+  if (!ensureTab_('DesignRequests')) return busy_();
+  var people = readTable_('People').rows;
+  var byId = indexById_(people);
+  var rows = readTable_('DesignRequests').rows.filter(function (r) { return r.id && !r.deletedAt; });
+  rows.sort(function (a, b) { return parseMs_(b.createdAt) - parseMs_(a.createdAt) || b._row - a._row; });
+  return {
+    ok: true,
+    requests: rows.map(function (r) { return publicDesign_(r, byId, g.auth); }),
+    assignees: designAssignees_(people),
+    canChangeStatus: hasAnyRole_(g.auth.roles, DESIGN_STATUS_ROLES)
+  };
+}
+
+/**
+ * saveDesignRequest {token, id?, title, details?, neededBy?, assigneeId?, fileLinks?, status?} → {request}.
+ * No id = create (requesterId = caller; status = given status, else "taken" if assigned, else "open").
+ * With id = edit (requester, assignee, pastors, elders); every editable field is replaced by the payload.
+ */
+function saveDesignRequest_(p) {
+  var g = requireRoles_(p, DESIGN_AREA_ROLES, DESIGN_FORBIDDEN);
+  if (g.error) return g.error;
+  var auth = g.auth;
+  var isNew = p.id === undefined || p.id === null || p.id === '';
+  if (!isNew && typeof p.id !== 'string') return invalid_('Unknown request.');
+  var title = cleanLine_(p.title, TITLE_MAX);
+  if (!title) return invalid_('Please give the request a title.', 'title');
+  var detailsRaw = optStr_(p.details);
+  if (detailsRaw === null) return invalid_('Details must be text.', 'details');
+  var details = cleanText_(detailsRaw, TEXT_MAX);
+  var neededBy = optStr_(p.neededBy);
+  if (neededBy === null || (neededBy.trim() && !validYmd_(neededBy.trim()))) {
+    return invalid_('Needed-by must be a date (YYYY-MM-DD) or blank.', 'neededBy');
+  }
+  neededBy = neededBy.trim();
+  var links = cleanLinks_(p.fileLinks);
+  if (links === null) {
+    return invalid_('File links: one link per line, each starting with https:// (up to ' + LINKS_MAX_LINES + ').', 'fileLinks');
+  }
+  var assigneeId = optStr_(p.assigneeId);
+  if (assigneeId === null) return invalid_('Unknown assignee.', 'assigneeId');
+  var status = optStr_(p.status);
+  if (status === null || (status && DESIGN_STATUSES.indexOf(status) === -1)) {
+    return invalid_('Status must be open, taken or done.', 'status');
+  }
+  // Explicit: only design/pastor/elder may set status or assign (today that is everyone in the area).
+  if ((status || assigneeId) && !hasAnyRole_(auth.roles, DESIGN_STATUS_ROLES)) {
+    return fail_('forbidden', 'Only the design team, pastors and elders can assign requests or change their status.');
+  }
+  if (!ensureTab_('DesignRequests')) return busy_();
+
+  return withLock_(function () {
+    var byId = indexById_(readTable_('People').rows);
+    if (!assigneeOk_(byId, assigneeId)) return invalid_('Pick someone who is active on the hub.', 'assigneeId');
+    var table = readTable_('DesignRequests');
+    var now = isoNow_();
+    if (isNew) {
+      var id = Utilities.getUuid();
+      var st = status || (assigneeId ? 'taken' : 'open');
+      appendRow_('DesignRequests', {
+        id: id, title: title, details: details, neededBy: neededBy, requesterId: auth.person.id,
+        assigneeId: assigneeId, status: st, fileLinks: links, createdAt: now, updatedAt: now, deletedAt: ''
+      });
+      log_(auth.person.id, 'design.add', 'design', id, assigneeId, 'title=' + title + '; status=' + st);
+      var fresh = findById_(readTable_('DesignRequests').rows, id);
+      return { ok: true, request: publicDesign_(fresh, byId, auth) };
+    }
+    var row = findById_(table.rows, p.id);
+    if (!row || row.deletedAt) return fail_('not-found', 'That request was not found. It may have been deleted.');
+    if (!canEditDesign_(row, auth)) {
+      return fail_('forbidden', 'Only the person who asked, the person it is assigned to, pastors and elders can edit this request.');
+    }
+    var patch = { title: title, details: details, neededBy: neededBy, assigneeId: assigneeId, fileLinks: links, updatedAt: now };
+    if (status) patch.status = status;
+    var changes = ['title=' + title];
+    if (status && status !== designStatus_(row.status)) changes.push('status=' + status);
+    if (assigneeId !== (row.assigneeId || '')) changes.push(assigneeId ? 'assigned' : 'unassigned');
+    updateRow_(table, row, patch);
+    log_(auth.person.id, 'design.update', 'design', row.id, assigneeId, changes.join('; '));
+    return { ok: true, request: publicDesign_(row, byId, auth) };
+  });
+}
+
+/**
+ * updateDesignStatus {token, id, take?: true, status?, assigneeId?} → {request}.
+ * Field-whitelisted: only status and/or assigneeId change. take: true = assign to caller + status "taken".
+ */
+function updateDesignStatus_(p) {
+  var g = requireRoles_(p, DESIGN_AREA_ROLES, DESIGN_FORBIDDEN);
+  if (g.error) return g.error;
+  var auth = g.auth;
+  if (!hasAnyRole_(auth.roles, DESIGN_STATUS_ROLES)) {
+    return fail_('forbidden', 'Only the design team, pastors and elders can take, assign or change the status of requests.');
+  }
+  if (typeof p.id !== 'string' || !p.id) return invalid_('Unknown request.');
+  var patch = {};
+  if (p.take === true) {
+    patch.assigneeId = auth.person.id;
+    patch.status = 'taken';
+  } else {
+    if (p.status !== undefined) {
+      if (typeof p.status !== 'string' || DESIGN_STATUSES.indexOf(p.status) === -1) {
+        return invalid_('Status must be open, taken or done.', 'status');
+      }
+      patch.status = p.status;
+    }
+    if (p.assigneeId !== undefined) {
+      if (p.assigneeId !== null && typeof p.assigneeId !== 'string') return invalid_('Unknown assignee.', 'assigneeId');
+      patch.assigneeId = p.assigneeId || '';
+    }
+  }
+  if (!Object.keys(patch).length) return invalid_('Nothing to change.');
+  if (!ensureTab_('DesignRequests')) return busy_();
+
+  return withLock_(function () {
+    var byId = indexById_(readTable_('People').rows);
+    if (patch.assigneeId !== undefined && !assigneeOk_(byId, patch.assigneeId)) {
+      return invalid_('Pick someone who is active on the hub.', 'assigneeId');
+    }
+    var table = readTable_('DesignRequests');
+    var row = findById_(table.rows, p.id);
+    if (!row || row.deletedAt) return fail_('not-found', 'That request was not found. It may have been deleted.');
+    var detail = ['title=' + row.title];
+    if (patch.status !== undefined) detail.push('status=' + patch.status);
+    if (patch.assigneeId !== undefined) detail.push(p.take === true ? 'taken' : patch.assigneeId ? 'assigned' : 'unassigned');
+    patch.updatedAt = isoNow_();
+    updateRow_(table, row, patch);
+    log_(auth.person.id, 'design.status', 'design', row.id, row.assigneeId, detail.join('; '));
+    return { ok: true, request: publicDesign_(row, byId, auth) };
+  });
+}
+
+/** deleteDesignRequest {token, id} → {id}. Soft delete (deletedAt = now); requester or pastor only. */
+function deleteDesignRequest_(p) {
+  var g = requireRoles_(p, DESIGN_AREA_ROLES, DESIGN_FORBIDDEN);
+  if (g.error) return g.error;
+  var auth = g.auth;
+  if (typeof p.id !== 'string' || !p.id) return invalid_('Unknown request.');
+  if (!ensureTab_('DesignRequests')) return busy_();
+  return withLock_(function () {
+    var table = readTable_('DesignRequests');
+    var row = findById_(table.rows, p.id);
+    if (!row || row.deletedAt) return fail_('not-found', 'That request was not found. It may have been deleted.');
+    if (!canDeleteDesign_(row, auth)) {
+      return fail_('forbidden', 'Only the person who asked, or a pastor, can delete this request.');
+    }
+    var now = isoNow_();
+    updateRow_(table, row, { deletedAt: now, updatedAt: now });
+    log_(auth.person.id, 'design.delete', 'design', row.id, row.assigneeId, 'title=' + row.title);
+    return { ok: true, id: row.id };
+  });
+}
+
+/* ---- Calendar ---- */
+
+var CALENDAR_FORBIDDEN = 'The calendar is for pastors, elders and the calendar team.';
+var CALENDAR_EDIT_FORBIDDEN = 'Only pastors and the calendar team can add or change events.';
+
+function publicEvent_(r, peopleById) {
+  var by = peopleById[r.createdBy];
+  return {
+    id: r.id,
+    title: r.title,
+    date: ymd_(r.date),
+    startTime: hm_(r.startTime),
+    endTime: hm_(r.endTime),
+    location: r.location,
+    notes: r.notes,
+    createdBy: r.createdBy,
+    createdByName: by ? by.name : 'Unknown',
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt
+  };
+}
+
+/**
+ * listEvents {token, from?, to?} → {today, from, to, events, canEdit}.
+ * Non-deleted events with from <= date <= to, sorted by date, then startTime (all-day first), then createdAt.
+ * No from/to: today − 7 days through today + 62 days (Settings.timezone).
+ * from/to (YYYY-MM-DD) must be sent together, from <= to, spanning at most EVENTS_RANGE_MAX_DAYS days.
+ */
+function listEvents_(p) {
+  var g = requireRoles_(p, CALENDAR_AREA_ROLES, CALENDAR_FORBIDDEN);
+  if (g.error) return g.error;
+  var today = todayIn_(hubTimezone_());
+  var from = addDaysYmd_(today, -EVENTS_PAST_DAYS);
+  var to = addDaysYmd_(today, EVENTS_AHEAD_DAYS);
+  var hasFrom = p.from !== undefined && p.from !== null && p.from !== '';
+  var hasTo = p.to !== undefined && p.to !== null && p.to !== '';
+  if (hasFrom || hasTo) {
+    if (!hasFrom || !hasTo || !validYmd_(p.from) || !validYmd_(p.to) || p.from > p.to ||
+        p.to > addDaysYmd_(p.from, EVENTS_RANGE_MAX_DAYS - 1)) {
+      return invalid_('That date range is not valid.', 'from');
+    }
+    from = p.from;
+    to = p.to;
+  }
+  if (!ensureTab_('Events')) return busy_();
+  var byId = indexById_(readTable_('People').rows);
+  var events = readTable_('Events').rows.filter(function (r) {
+    var d = ymd_(r.date);
+    return r.id && !r.deletedAt && d && d >= from && d <= to;
+  }).map(function (r) {
+    var e = publicEvent_(r, byId);
+    e._ms = parseMs_(r.createdAt);
+    return e;
+  });
+  events.sort(function (a, b) {
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    if (a.startTime !== b.startTime) return a.startTime < b.startTime ? -1 : 1;
+    return a._ms - b._ms;
+  });
+  events.forEach(function (e) { delete e._ms; });
+  return { ok: true, today: today, from: from, to: to, events: events,
+    canEdit: hasAnyRole_(g.auth.roles, CALENDAR_EDIT_ROLES) };
+}
+
+/** saveEvent {token, id?, title, date, startTime?, endTime?, location?, notes?} → {event}. Pastor or calendar role. */
+function saveEvent_(p) {
+  var g = requireRoles_(p, CALENDAR_EDIT_ROLES, CALENDAR_EDIT_FORBIDDEN);
+  if (g.error) return g.error;
+  var auth = g.auth;
+  var isNew = p.id === undefined || p.id === null || p.id === '';
+  if (!isNew && typeof p.id !== 'string') return invalid_('Unknown event.');
+  var title = cleanLine_(p.title, TITLE_MAX);
+  if (!title) return invalid_('Please give the event a title.', 'title');
+  var date = typeof p.date === 'string' ? p.date.trim() : '';
+  if (!validYmd_(date)) return invalid_('Please pick a date.', 'date');
+  var start = optStr_(p.startTime);
+  var end = optStr_(p.endTime);
+  if (start === null || (start && !validHm_(start))) return invalid_('Start time must be HH:MM (24-hour) or blank.', 'startTime');
+  if (end === null || (end && !validHm_(end))) return invalid_('End time must be HH:MM (24-hour) or blank.', 'endTime');
+  if (end && !start) return invalid_('Add a start time before an end time.', 'startTime');
+  if (start && end && end < start) return invalid_('The event can\'t end before it starts.', 'endTime');
+  var locRaw = optStr_(p.location);
+  var notesRaw = optStr_(p.notes);
+  if (locRaw === null) return invalid_('Location must be text.', 'location');
+  if (notesRaw === null) return invalid_('Notes must be text.', 'notes');
+  var location = cleanLine_(locRaw, LOCATION_MAX);
+  var notes = cleanText_(notesRaw, TEXT_MAX);
+  if (!ensureTab_('Events')) return busy_();
+
+  return withLock_(function () {
+    var byId = indexById_(readTable_('People').rows);
+    var table = readTable_('Events');
+    var now = isoNow_();
+    var fields = { title: title, date: date, startTime: start, endTime: end, location: location, notes: notes };
+    if (isNew) {
+      var id = Utilities.getUuid();
+      var obj = { id: id, createdBy: auth.person.id, createdAt: now, updatedAt: now, deletedAt: '' };
+      Object.keys(fields).forEach(function (k) { obj[k] = fields[k]; });
+      appendRow_('Events', obj);
+      log_(auth.person.id, 'event.add', 'event', id, '', 'title=' + title + '; date=' + date);
+      return { ok: true, event: publicEvent_(findById_(readTable_('Events').rows, id), byId) };
+    }
+    var row = findById_(table.rows, p.id);
+    if (!row || row.deletedAt) return fail_('not-found', 'That event was not found. It may have been deleted.');
+    fields.updatedAt = now;
+    updateRow_(table, row, fields);
+    log_(auth.person.id, 'event.update', 'event', row.id, '', 'title=' + title + '; date=' + date);
+    return { ok: true, event: publicEvent_(row, byId) };
+  });
+}
+
+/** deleteEvent {token, id} → {id}. Soft delete; pastor or calendar role. */
+function deleteEvent_(p) {
+  var g = requireRoles_(p, CALENDAR_EDIT_ROLES, CALENDAR_EDIT_FORBIDDEN);
+  if (g.error) return g.error;
+  if (typeof p.id !== 'string' || !p.id) return invalid_('Unknown event.');
+  if (!ensureTab_('Events')) return busy_();
+  return withLock_(function () {
+    var table = readTable_('Events');
+    var row = findById_(table.rows, p.id);
+    if (!row || row.deletedAt) return fail_('not-found', 'That event was not found. It may have been deleted.');
+    var now = isoNow_();
+    updateRow_(table, row, { deletedAt: now, updatedAt: now });
+    log_(g.auth.person.id, 'event.delete', 'event', row.id, '', 'title=' + row.title + '; date=' + ymd_(row.date));
+    return { ok: true, id: row.id };
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -931,13 +1453,57 @@ function parseRoles_(v) {
     });
 }
 
-/** Areas visible for a role list, in AREAS order. */
-function areasForRoles_(roles) {
+/**
+ * Areas visible for a role list, in AREAS order. Invitation-only areas (Projects, Updates) are included
+ * only when projectAccess is true; if projectAccess is omitted it comes from the roles alone (pastor/elder).
+ */
+function areasForRoles_(roles, projectAccess) {
   roles = roles || [];
+  if (projectAccess === undefined) projectAccess = hasAnyRole_(roles, PROJECT_SEE_ALL_ROLES);
   return AREAS.filter(function (a) {
+    if (a.invite) return !!projectAccess;
     if (a.roles === '*') return true;
-    return a.roles.some(function (r) { return roles.indexOf(r) !== -1; });
+    return hasAnyRole_(roles, a.roles);
   }).map(function (a) { return { key: a.key, title: a.title, state: a.state }; });
+}
+
+/** Areas for a People row: role areas + Projects/Updates only when hasProjectAccess_ (docs/part4-mini-spec.md). */
+function areasFor_(person, data) {
+  return areasForRoles_(parseRoles_(person.roles), hasProjectAccess_(person, data));
+}
+
+/**
+ * Projects access is invitation-only (spec Part 4, Dec 9 patch): true when the person is a pastor or elder,
+ * OR owns a non-archived project, OR is the assignee of a non-deleted task/subtask in a non-archived project.
+ * data (optional) = { projects: Projects rows, tasks: non-deleted Tasks rows } to reuse rows already read.
+ */
+function hasProjectAccess_(person, data) {
+  if (!person) return false;
+  if (hasAnyRole_(parseRoles_(person.roles), PROJECT_SEE_ALL_ROLES)) return true;
+  var projects = data && data.projects ? data.projects : readTable_('Projects').rows;
+  var tasks = data && data.tasks ? data.tasks : liveTasks_();
+  var live = {};
+  for (var i = 0; i < projects.length; i++) {
+    var pr = projects[i];
+    if (status_(pr.status) === 'archived') continue;
+    if (pr.ownerId === person.id) return true;
+    live[pr.id] = true;
+  }
+  for (var j = 0; j < tasks.length; j++) {
+    var t = tasks[j];
+    if (!t.deletedAt && t.assigneeId === person.id && live[t.projectId]) return true;
+  }
+  return false;
+}
+
+function hasAnyRole_(roles, list) {
+  for (var i = 0; i < list.length; i++) if (roles.indexOf(list[i]) !== -1) return true;
+  return false;
+}
+
+function areaByKey_(key) {
+  for (var i = 0; i < AREAS.length; i++) if (AREAS[i].key === key) return AREAS[i];
+  return {};
 }
 
 /* ------------------------------------------------------------------ */
@@ -1174,6 +1740,9 @@ var TEST_PREFIX = '__test__';
 
 function runTests() {
   authSalt_(); // fail early if initHub has not run
+  Object.keys(LAZY_TABS).forEach(function (name) {
+    if (!ensureTab_(name)) throw new Error('runTests: busy creating tab ' + name + ', try again.');
+  });
   Object.keys(TABS).forEach(getSheet_);
 
   TEST_MODE = true;
@@ -1288,7 +1857,9 @@ function runTests() {
     check('prior code invalidated on resend', !rOld.ok, rOld);
     var rNew = verifyCode_({ email: emailB, code: codeB2, label: TEST_PREFIX + 'phone' });
     check('new code signs in', rNew.ok && /^[A-Za-z0-9_-]{43}$/.test(rNew.token) && rNew.me.id === TEST_PREFIX + 'pB', rNew);
-    check('areas returned for roles', rNew.ok && rNew.areas.map(function (a) { return a.key; }).join(',') === 'projects,design_requests', rNew.areas);
+    // Part 4: Projects is invitation-only, so a design-only person with no project involvement gets just Design requests.
+    check('areas returned for roles (no project invitation → no projects)',
+      rNew.ok && rNew.areas.map(function (a) { return a.key; }).join(',') === 'design_requests', rNew.areas);
     var rReuse = verifyCode_({ email: emailB, code: codeB2 });
     check('code is one use only', !rReuse.ok, rReuse);
     var devB = readTable_('Devices').rows.filter(function (r) { return r.personId === TEST_PREFIX + 'pB'; })[0];
@@ -1368,9 +1939,10 @@ function runTests() {
 
     // getHome on empty data.
     var hEmpty = getHome_({ token: tokM1 });
-    check('getHome: no projects/tasks → zeros and null topProject',
+    // Part 4: a no-role person with no project involvement gets no areas at all (Projects is invitation-only).
+    check('getHome: no projects/tasks → zeros and null topProject (and no areas until invited)',
       hEmpty.ok && hEmpty.thisWeek.dueThisWeek === 0 && hEmpty.thisWeek.waiting === 0 && hEmpty.topProject === null &&
-      hEmpty.me.id === pM1 && hEmpty.areas.length === 1 && hEmpty.areas[0].key === 'projects' && hEmpty.device && !hEmpty.device.tokenHash, hEmpty);
+      hEmpty.me.id === pM1 && hEmpty.areas.length === 0 && hEmpty.device && !hEmpty.device.tokenHash, hEmpty);
     check('getHome without a valid token → signed-out', getHome_({ token: 'nope' }).error === 'signed-out');
 
     // getHome counts (Settings.timezone calendar days).
@@ -1436,9 +2008,11 @@ function runTests() {
     check('listPeopleAdmin email quota status',
       lp.ok && typeof lp.emailQuota.remaining === 'number' && lp.emailQuota.warning === (lp.emailQuota.remaining < QUOTA_WARN_BELOW), lp.emailQuota);
     var everyone = lp.ok ? lp.roleAreas.filter(function (r) { return r.role === null; })[0] : null;
-    check('listPeopleAdmin returns "What each role sees" from AREAS',
-      lp.ok && lp.roleAreas.length === ROLES.length + 1 && everyone && everyone.areas.length === 1 &&
-      lp.roleAreas[0].role === 'pastor' && lp.roleAreas[0].areas.length === AREAS.length, lp.roleAreas);
+    check('listPeopleAdmin returns "What each role sees" from AREAS (Projects/Updates invite-only for non-pastor/elder)',
+      lp.ok && lp.roleAreas.length === ROLES.length + 1 && everyone && everyone.areas.length === 2 &&
+      everyone.areas.every(function (a) { return a.inviteOnly === true; }) &&
+      lp.roleAreas[0].role === 'pastor' && lp.roleAreas[0].areas.length === AREAS.length &&
+      lp.roleAreas[0].areas.every(function (a) { return !a.inviteOnly; }), lp.roleAreas);
     var lpJson = JSON.stringify(lp);
     check('listPeopleAdmin never exposes token hashes', lpJson.indexOf('tokenHash') === -1 &&
       readTable_('Devices').rows.every(function (d) { return !d.tokenHash || lpJson.indexOf(d.tokenHash) === -1; }));
@@ -1540,6 +2114,224 @@ function runTests() {
       rvLogs[0].affectedPersonId === n1Id, rvLogs);
     check('revokeDevice on unknown id → not-found', revokeDevice_({ token: tokP1, deviceId: TEST_PREFIX + 'ghost' }).error === 'not-found');
 
+    /* ---------------- Part 4: Projects invitation-only, Design requests, Calendar ---------------- */
+    var pG = TEST_PREFIX + 'pG', pDs = TEST_PREFIX + 'pDs', pDs2 = TEST_PREFIX + 'pDs2';
+    var pCal = TEST_PREFIX + 'pCal', pE = TEST_PREFIX + 'pE';
+    var emailG = TEST_PREFIX + 'leader.g@example.test';
+    var emailDs = TEST_PREFIX + 'design.ds@example.test';
+    var emailDs2 = TEST_PREFIX + 'design.ds2@example.test';
+    var emailCal = TEST_PREFIX + 'calendar.cal@example.test';
+    var emailE = TEST_PREFIX + 'elder.e@example.test';
+    var now4 = isoNow_();
+    [
+      { id: pG, name: TEST_PREFIX + 'Leader G', email: emailG, roles: 'group_leader' },
+      { id: pDs, name: TEST_PREFIX + 'Design Ds', email: emailDs, roles: 'design' },
+      { id: pDs2, name: TEST_PREFIX + 'Design Ds2', email: emailDs2, roles: 'design' },
+      { id: pCal, name: TEST_PREFIX + 'Calendar Cal', email: emailCal, roles: 'calendar' },
+      { id: pE, name: TEST_PREFIX + 'Elder E', email: emailE, roles: 'elder' }
+    ].forEach(function (p) {
+      p.active = true; p.assignmentEmails = true; p.createdAt = now4; p.updatedAt = now4;
+      appendRow_('People', p);
+    });
+    SpreadsheetApp.flush();
+    var sG = signIn(emailG);
+    var tokG = sG.verify.token;
+    var tokDs = signIn(emailDs).verify.token;
+    var tokDs2 = signIn(emailDs2).verify.token;
+    var tokCal = signIn(emailCal).verify.token;
+    var tokE = signIn(emailE).verify.token;
+    check('part 4 test people signed in', !!(tokG && tokDs && tokDs2 && tokCal && tokE));
+    var keysOf = function (areas) { return (areas || []).map(function (a) { return a.key; }).join(','); };
+
+    // Projects invitation-only.
+    check('verifyCode: group leader with no project involvement → no projects/updates',
+      sG.verify.ok && keysOf(sG.verify.areas) === 'community_groups', sG.verify.areas);
+    var meG0 = me_({ token: tokG });
+    var hG0 = getHome_({ token: tokG });
+    check('me + getHome: areas exclude projects/updates for an uninvited person',
+      keysOf(meG0.areas) === 'community_groups' && keysOf(hG0.areas) === 'community_groups', [meG0.areas, hG0.areas]);
+    check('elder gets projects/updates without an invitation',
+      keysOf(me_({ token: tokE }).areas) === 'projects,updates,shepherding,community_groups,design_requests,calendar,journey_class');
+    appendRow_('Projects', { id: TEST_PREFIX + 'proj4', title: TEST_PREFIX + 'Project 4', notes: '', ownerId: pP1,
+      dueDate: '', status: 'active', createdAt: now4, updatedAt: now4 });
+    task('t20', 'proj2', '', 'open', '', { assignee: pG });                  // proj2 is archived
+    task('t21', 'proj4', '', 'open', '', { assignee: pG, deleted: true });   // soft-deleted
+    SpreadsheetApp.flush();
+    check('task in an archived project, or a deleted task, is not an invitation',
+      keysOf(me_({ token: tokG }).areas) === 'community_groups' && !hasProjectAccess_(findById_(readTable_('People').rows, pG)));
+    task('t22', 'proj4', '', 'open', day(2), { assignee: pG });
+    SpreadsheetApp.flush();
+    var meG1 = me_({ token: tokG });
+    var hG1 = getHome_({ token: tokG });
+    check('assigned a task in a live project → me + getHome areas include projects and updates',
+      keysOf(meG1.areas) === 'projects,updates,community_groups' && keysOf(hG1.areas) === 'projects,updates,community_groups',
+      [meG1.areas, hG1.areas]);
+    var calBefore = keysOf(me_({ token: tokCal }).areas);
+    appendRow_('Projects', { id: TEST_PREFIX + 'proj5', title: TEST_PREFIX + 'Project 5', notes: '', ownerId: pCal,
+      dueDate: '', status: 'done', createdAt: now4, updatedAt: now4 });
+    SpreadsheetApp.flush();
+    check('owning a non-archived (done) project is an invitation',
+      calBefore === 'calendar' && keysOf(me_({ token: tokCal }).areas) === 'projects,updates,calendar', calBefore);
+
+    // Design requests: area access.
+    var dF = listDesignRequests_({ token: tokG });
+    check('listDesignRequests refused (forbidden) without an area role', !dF.ok && dF.error === 'forbidden', dF);
+    var dF2 = [saveDesignRequest_({ token: tokG, title: TEST_PREFIX + 'x' }),
+      updateDesignStatus_({ token: tokG, id: TEST_PREFIX + 'x', take: true }),
+      deleteDesignRequest_({ token: tokG, id: TEST_PREFIX + 'x' })];
+    check('save/update/delete design refused (forbidden) without an area role',
+      dF2.every(function (r) { return !r.ok && r.error === 'forbidden'; }), dF2);
+    check('listDesignRequests without a valid token → signed-out', listDesignRequests_({ token: 'nope' }).error === 'signed-out');
+
+    // Design requests: validation.
+    var dBad = [
+      saveDesignRequest_({ token: tokDs, title: '   ' }),
+      saveDesignRequest_({ token: tokDs, title: TEST_PREFIX + 'x', neededBy: '2026-02-30' }),
+      saveDesignRequest_({ token: tokDs, title: TEST_PREFIX + 'x', assigneeId: pM1 }),          // pM1 is inactive
+      saveDesignRequest_({ token: tokDs, title: TEST_PREFIX + 'x', fileLinks: 'javascript:alert(1)' }),
+      saveDesignRequest_({ token: tokDs, title: TEST_PREFIX + 'x', status: 'archived' })
+    ];
+    check('saveDesignRequest validates title, neededBy, assignee, links, status',
+      dBad.every(function (r) { return !r.ok && r.error === 'validation-error'; }), dBad);
+
+    // Design requests: create by a design person.
+    var dNew = saveDesignRequest_({ token: tokDs, title: TEST_PREFIX + 'Slides', details: '=HYPERLINK("http://x","y")',
+      neededBy: day(5), fileLinks: 'https://example.org/a\n\n  https://example.org/b  ', requesterId: pP1 });
+    var dId = dNew.ok ? dNew.request.id : '';
+    check('saveDesignRequest by a design person works (requester = caller, status open)',
+      dNew.ok && dNew.request.requesterId === pDs && dNew.request.requesterName === TEST_PREFIX + 'Design Ds' &&
+      dNew.request.status === 'open' && dNew.request.neededBy === day(5) && dNew.request.fileLinks.length === 2 &&
+      dNew.request.canEdit === true && dNew.request.canDelete === true, dNew);
+    var dRow = findById_(readTable_('DesignRequests').rows, dId);
+    var dCell = dRow ? getSheet_('DesignRequests').getRange(dRow._row, TABS.DesignRequests.indexOf('details') + 1) : null;
+    check('design request details stored as text (formula escaped)', dCell && dCell.getFormula() === '',
+      dCell ? dCell.getFormula() : 'no row');
+    advance(1000);
+    var dNew2 = saveDesignRequest_({ token: tokDs, title: TEST_PREFIX + 'Bulletin', assigneeId: pDs });
+    check('create with an assignee starts as taken', dNew2.ok && dNew2.request.status === 'taken' &&
+      dNew2.request.assigneeName === TEST_PREFIX + 'Design Ds', dNew2);
+
+    // Edit / take / status.
+    var dEdit = saveDesignRequest_({ token: tokDs2, id: dId, title: TEST_PREFIX + 'Hijack' });
+    check('design person who is not requester/assignee cannot edit (forbidden)', dEdit.error === 'forbidden', dEdit);
+    var dTake = updateDesignStatus_({ token: tokDs2, id: dId, take: true, title: TEST_PREFIX + 'ignored', details: 'ignored' });
+    check('take it: assigns caller + status taken; other fields ignored (whitelist)',
+      dTake.ok && dTake.request.assigneeId === pDs2 && dTake.request.status === 'taken' &&
+      dTake.request.title === TEST_PREFIX + 'Slides' && dTake.request.details === dNew.request.details, dTake);
+    var dEdit2 = saveDesignRequest_({ token: tokDs2, id: dId, title: TEST_PREFIX + 'Slides v2', assigneeId: pDs2,
+      status: 'done', neededBy: '', fileLinks: ['https://example.org/c'] });
+    check('assignee can edit (incl. status)', dEdit2.ok && dEdit2.request.title === TEST_PREFIX + 'Slides v2' &&
+      dEdit2.request.status === 'done' && dEdit2.request.neededBy === '' && dEdit2.request.fileLinks.join() === 'https://example.org/c', dEdit2);
+    var dStatusBad = updateDesignStatus_({ token: tokDs, id: dId, status: 'nope' });
+    var dNothing = updateDesignStatus_({ token: tokDs, id: dId });
+    check('updateDesignStatus validates status and needs a change',
+      dStatusBad.error === 'validation-error' && dNothing.error === 'validation-error', [dStatusBad, dNothing]);
+    var dReopen = updateDesignStatus_({ token: tokE, id: dId, status: 'open', assigneeId: '' });
+    check('elder can change status and unassign', dReopen.ok && dReopen.request.status === 'open' && dReopen.request.assigneeId === '', dReopen);
+
+    // List.
+    var dList = listDesignRequests_({ token: tokE });
+    var dMine = dList.ok ? dList.requests.filter(function (r) { return r.title.indexOf(TEST_PREFIX) === 0; }) : [];
+    check('listDesignRequests: newest first, names resolved',
+      dList.ok && dMine.length === 2 && dMine[0].id === dNew2.request.id && dMine[1].id === dId &&
+      dMine[0].assigneeName === TEST_PREFIX + 'Design Ds' && dMine[1].canEdit === true && dMine[1].canDelete === false, dMine);
+    var dsIdx = dList.ok ? dList.assignees.map(function (a) { return a.id; }) : [];
+    check('assignee picker: active people, design team first, no emails or inactive people',
+      dList.ok && dsIdx.indexOf(pDs) !== -1 && dsIdx.indexOf(pM1) === -1 &&
+      dsIdx.indexOf(pDs) < dsIdx.indexOf(pE) && JSON.stringify(dList).indexOf('"email"') === -1 &&
+      dList.assignees.every(function (a, i, arr) { return i === 0 || !(a.design && !arr[i - 1].design); }), dList.assignees);
+
+    // Delete.
+    var dDelF = deleteDesignRequest_({ token: tokDs2, id: dId });   // design, not requester, not pastor
+    var dDelE = deleteDesignRequest_({ token: tokE, id: dId });     // elder, not requester
+    check('deleteDesignRequest by a non-requester non-pastor refused (forbidden)',
+      dDelF.error === 'forbidden' && dDelE.error === 'forbidden', [dDelF, dDelE]);
+    var dDel = deleteDesignRequest_({ token: tokDs, id: dId });     // requester
+    var dDelP = deleteDesignRequest_({ token: tokP1, id: dNew2.request.id }); // pastor
+    var dAfter = listDesignRequests_({ token: tokDs });
+    var dRowAfter = findById_(readTable_('DesignRequests').rows, dId);
+    check('requester and pastor can soft-delete; list excludes; row kept with deletedAt',
+      dDel.ok && dDelP.ok && dAfter.ok && dAfter.requests.every(function (r) { return r.id !== dId && r.id !== dNew2.request.id; }) &&
+      dRowAfter && !!dRowAfter.deletedAt, [dDel, dDelP]);
+    check('deleted request → not-found on edit/status/delete',
+      saveDesignRequest_({ token: tokDs, id: dId, title: TEST_PREFIX + 'x' }).error === 'not-found' &&
+      updateDesignStatus_({ token: tokDs, id: dId, take: true }).error === 'not-found' &&
+      deleteDesignRequest_({ token: tokDs, id: dId }).error === 'not-found');
+    var dLogs = readTable_('Log').rows.filter(function (r) { return r.targetId === dId; });
+    check('design changes logged as targetType design with title only (no details/links/emails)',
+      dLogs.length >= 5 && dLogs.every(function (r) {
+        return r.targetType === 'design' && r.detail.indexOf('HYPERLINK') === -1 && r.detail.indexOf('example.org') === -1 &&
+          r.detail.indexOf('@') === -1;
+      }), dLogs);
+
+    // Calendar.
+    var eF = listEvents_({ token: tokG });
+    check('listEvents refused (forbidden) without an area role', !eF.ok && eF.error === 'forbidden', eF);
+    var eElder = saveEvent_({ token: tokE, title: TEST_PREFIX + 'Elder event', date: day(1) });
+    check('saveEvent by an elder refused (forbidden)', !eElder.ok && eElder.error === 'forbidden', eElder);
+    var eBad = [
+      saveEvent_({ token: tokCal, title: ' ', date: day(1) }),
+      saveEvent_({ token: tokCal, title: TEST_PREFIX + 'x', date: '12/25/2026' }),
+      saveEvent_({ token: tokCal, title: TEST_PREFIX + 'x', date: day(1), startTime: '25:00' }),
+      saveEvent_({ token: tokCal, title: TEST_PREFIX + 'x', date: day(1), startTime: '10:00', endTime: '09:30' }),
+      saveEvent_({ token: tokCal, title: TEST_PREFIX + 'x', date: day(1), endTime: '09:30' })
+    ];
+    check('saveEvent validates title, date, times, end ≥ start',
+      eBad.every(function (r) { return !r.ok && r.error === 'validation-error'; }), eBad);
+    var ev = function (title, d, s, e) {
+      var r = saveEvent_({ token: tokCal, title: TEST_PREFIX + title, date: d, startTime: s || '', endTime: e || '',
+        location: TEST_PREFIX + 'Hall', notes: '' });
+      advance(1000);
+      return r;
+    };
+    var e1 = ev('Afternoon', day(1), '14:00', '15:30');
+    var e2 = ev('Morning', day(1), '09:00', '');
+    var e3 = ev('All day', day(1));
+    var eOld = ev('Too old', day(-8), '10:00');
+    var eEdge = ev('Week ago', day(-7));
+    var eGone = ev('Deleted', day(2));
+    var eFar = ev('Far ahead', day(70), '18:00');
+    check('saveEvent by a calendar-role person works',
+      e1.ok && e1.event.createdBy === pCal && e1.event.startTime === '14:00' && e1.event.endTime === '15:30' &&
+      e1.event.date === day(1) && e3.ok && e3.event.startTime === '', e1);
+    var eDelE = deleteEvent_({ token: tokE, id: eGone.event.id });
+    check('deleteEvent by an elder refused (forbidden)', eDelE.error === 'forbidden', eDelE);
+    var eDel = deleteEvent_({ token: tokCal, id: eGone.event.id });
+    check('deleteEvent by a calendar-role person works', eDel.ok, eDel);
+    var eEdit = saveEvent_({ token: tokP1, id: e1.event.id, title: TEST_PREFIX + 'Afternoon v2', date: day(1),
+      startTime: '14:00', endTime: '16:00', location: '', notes: '=1+1' });
+    check('pastor can edit an event', eEdit.ok && eEdit.event.title === TEST_PREFIX + 'Afternoon v2' && eEdit.event.endTime === '16:00', eEdit);
+    var eList = listEvents_({ token: tokE });
+    var eIds = eList.ok ? eList.events.filter(function (e) { return e.title.indexOf(TEST_PREFIX) === 0; })
+      .map(function (e) { return e.id; }) : [];
+    check('listEvents excludes soft-deleted and old events (keeps today − 7)',
+      eList.ok && eIds.indexOf(eOld.event.id) === -1 && eIds.indexOf(eGone.event.id) === -1 &&
+      eIds.indexOf(eEdge.event.id) !== -1 && eList.today === today && eList.canEdit === false, eIds);
+    check('listEvents default window ends at today + 62 (event at +70 left out)',
+      eList.ok && eIds.indexOf(eFar.event.id) === -1 && eList.from === day(-7) && eList.to === day(62), eList.to);
+    var eRange = listEvents_({ token: tokE, from: day(60), to: day(75) });
+    var eRangeIds = eRange.ok ? eRange.events.map(function (e) { return e.id; }) : [];
+    check('listEvents from/to returns an event inside the range and not one outside it',
+      eRange.ok && eRangeIds.indexOf(eFar.event.id) !== -1 && eRangeIds.indexOf(e1.event.id) === -1 &&
+      eRange.from === day(60) && eRange.to === day(75) && eRange.today === today, eRangeIds);
+    var eRangeBad = [
+      listEvents_({ token: tokE, from: day(1) }),
+      listEvents_({ token: tokE, from: day(5), to: day(1) }),
+      listEvents_({ token: tokE, from: '2026-13-01', to: day(1) }),
+      listEvents_({ token: tokE, from: day(0), to: day(400) })
+    ];
+    check('listEvents rejects a half, reversed, malformed or over-long range',
+      eRangeBad.every(function (r) { return !r.ok && r.error === 'validation-error'; }), eRangeBad);
+    var eRangeF = listEvents_({ token: tokG, from: day(60), to: day(75) });
+    check('listEvents with a range still refused (forbidden) without an area role',
+      !eRangeF.ok && eRangeF.error === 'forbidden', eRangeF);
+    check('listEvents sorted by date, then startTime (all-day first), then createdAt',
+      eIds.join(',') === [eEdge.event.id, e3.event.id, e2.event.id, e1.event.id].join(','), eIds);
+    check('calendar role sees canEdit', listEvents_({ token: tokCal }).canEdit === true);
+    var eLogs = readTable_('Log').rows.filter(function (r) { return r.targetId === e1.event.id; });
+    check('event changes logged as targetType event, no notes in detail',
+      eLogs.length === 2 && eLogs.every(function (r) { return r.targetType === 'event' && r.detail.indexOf('=1+1') === -1; }), eLogs);
+
     // Safety: no real mail was sent.
     check('all emails captured in TEST_MODE', sentEmails.every(function (m) { return m.to.indexOf(TEST_PREFIX) === 0; }));
   } catch (err) {
@@ -1576,7 +2368,8 @@ function cleanupTestData_() {
       }
     });
     ['member.a', 'member.b', 'pastor.c', 'member.d', 'nobody', 'inj',
-     'pastor.p1', 'pastor.p1b', 'pastor.p2', 'member.m1', 'member.m2', 'member.m2b', 'new.n1', 'dup.x'].forEach(function (n) {
+     'pastor.p1', 'pastor.p1b', 'pastor.p2', 'member.m1', 'member.m2', 'member.m2b', 'new.n1', 'dup.x',
+     'leader.g', 'design.ds', 'design.ds2', 'calendar.cal', 'elder.e'].forEach(function (n) {
       testEmailHashes[hmac_('email:' + TEST_PREFIX + n + '@example.test')] = true;
     });
     var isTest = function (v) { return String(v).indexOf(TEST_PREFIX) === 0 || !!testIds[v]; };
@@ -1590,6 +2383,15 @@ function cleanupTestData_() {
     });
     deleteWhere_('Tasks', function (r) { return r.id.indexOf(TEST_PREFIX) === 0 || r.projectId.indexOf(TEST_PREFIX) === 0; });
     deleteWhere_('Projects', function (r) { return r.id.indexOf(TEST_PREFIX) === 0; });
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (ss.getSheetByName('DesignRequests')) {
+      deleteWhere_('DesignRequests', function (r) {
+        return isTest(r.requesterId) || String(r.title).indexOf(TEST_PREFIX) === 0;
+      });
+    }
+    if (ss.getSheetByName('Events')) {
+      deleteWhere_('Events', function (r) { return isTest(r.createdBy) || String(r.title).indexOf(TEST_PREFIX) === 0; });
+    }
   } finally {
     try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
   }

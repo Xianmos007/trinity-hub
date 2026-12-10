@@ -1,7 +1,8 @@
 # Trinity Hub API
 
 Single source of truth for the request/response shapes between `app.js` and `gas/Code.gs`.
-Keep all three in lockstep. **Current build: Step 2** (sign-in + roles, Home, Me, People and roles).
+Keep all three in lockstep. **Current build: Step 2 + Part 4 pulled forward** (sign-in + roles, Home, Me, People and
+roles, Design requests, Calendar, invitation-only Projects areas — docs/part4-mini-spec.md). Step 3 (Projects screens/actions) is not built yet.
 
 ## Transport
 
@@ -11,7 +12,8 @@ Keep all three in lockstep. **Current build: Step 2** (sign-in + roles, Home, Me
 - Request body: a JSON object `{ action, token?, ... }`. Omit `token` only for `requestCode` and `verifyCode`.
 - Body larger than **32 KB** → `validation-error`.
 - `action` must be in the server allowlist (Step 1: `requestCode`, `verifyCode`, `me`, `signOut`; Step 2: `getHome`,
-  `updatePreferences`, `listPeopleAdmin`, `savePerson`, `deactivatePerson`, `revokeDevice`); anything else → `validation-error`.
+  `updatePreferences`, `listPeopleAdmin`, `savePerson`, `deactivatePerson`, `revokeDevice`; Part 4: `listDesignRequests`,
+  `saveDesignRequest`, `updateDesignStatus`, `deleteDesignRequest`, `listEvents`, `saveEvent`, `deleteEvent`); anything else → `validation-error`.
 - Every response is JSON: `{ ok: true, ... }` or `{ ok: false, error: "<code>", message?: "..." }`.
   `doPost` has a top-level try/catch, so the server never returns a Google HTML error page on purpose.
   If Google returns HTML anyway, the client's `res.json()` try/catch maps it to `bad-response`.
@@ -21,16 +23,16 @@ Keep all three in lockstep. **Current build: Step 2** (sign-in + roles, Home, Me
 
 | error | Meaning | Used by |
 |---|---|---|
-| `signed-out` | Token missing, unknown, revoked, expired (90-day sliding / 180-day absolute) or person inactive. Client clears its token and shows sign-in. | `me`, `signOut`, every Step 2 action |
+| `signed-out` | Token missing, unknown, revoked, expired (90-day sliding / 180-day absolute) or person inactive. Client clears its token and shows sign-in. | `me`, `signOut`, every Step 2 and Part 4 action |
 | `invalid-code` | Code wrong, malformed, or (indistinguishably) the email isn't an active person. May include `triesLeft`. | `verifyCode` |
 | `code-expired` | Latest code for this email is past 10 minutes, already used, or superseded. | `verifyCode` |
 | `too-many-tries` | 5 wrong tries on the latest code; it is now dead (6th+ try also returns this). | `verifyCode` |
 | `rate-limited` | 60-second resend cooldown, or 3 codes for this email in the last hour. Includes `retryAfterSec`. | `requestCode` |
-| `busy` | Could not get the script lock within 10 s. Retry. | `requestCode`, `verifyCode`, `signOut`, `updatePreferences`, `savePerson`, `deactivatePerson`, `revokeDevice` |
-| `validation-error` | Bad JSON, payload > 32 KB, unknown action, malformed email, or (Step 2) a bad field: empty name, unknown role, non-boolean flag, duplicate email. May include `field: "name" \| "email" \| "roles"`. | all |
+| `busy` | Could not get the script lock within 10 s (also: couldn't lock to create a missing DesignRequests/Events tab). Retry. | `requestCode`, `verifyCode`, `signOut`, `updatePreferences`, `savePerson`, `deactivatePerson`, `revokeDevice`, every Part 4 action |
+| `validation-error` | Bad JSON, payload > 32 KB, unknown action, malformed email, or a bad field: empty name, unknown role, non-boolean flag, duplicate email (Step 2); empty title, bad date/time, end before start, bad link, inactive assignee, unknown status (Part 4). May include `field`. | all |
 | `server-error` | Unexpected exception caught by doPost's top-level try/catch. Retry. (Not in the spec's canonical list; added as the catch-all.) | all |
-| `forbidden` | Signed in, but not a pastor (roles are re-read on every call). | `listPeopleAdmin`, `savePerson`, `deactivatePerson`, `revokeDevice` |
-| `not-found` | The person `id` or `deviceId` doesn't exist. | `savePerson` (edit), `deactivatePerson`, `revokeDevice` |
+| `forbidden` | Signed in, but the person's **current** roles don't allow it (roles are re-read on every call): not a pastor (Step 2 admin), no area role (Part 4), not allowed to edit/delete that request, elder trying to change the calendar. `message` says who may. | `listPeopleAdmin`, `savePerson`, `deactivatePerson`, `revokeDevice`, every Part 4 action |
+| `not-found` | The `id` / `deviceId` doesn't exist (or the request/event is soft-deleted). | `savePerson` (edit), `deactivatePerson`, `revokeDevice`, Part 4 edit/status/delete actions |
 | `cannot-remove-last-pastor` | The change would leave fewer than 1 active pastor (role removal or deactivation). | `savePerson`, `deactivatePerson` |
 
 Client-only codes (never sent by the server, produced in `app.js`): `network` (fetch threw), `bad-response`
@@ -49,15 +51,27 @@ Me = {
 Role = "pastor" | "elder" | "group_leader" | "design" | "calendar"   // [] = Projects-only team member
 
 Area = {
-  key: "projects" | "shepherding" | "community_groups" | "design_requests" | "calendar" | "journey_class",
-  title: string,            // "Projects", "Shepherding", "Community Groups", "Design requests", "Calendar", "Journey Class"
-  state: "built" | "soon"   // "soon" = dimmed, non-tappable "Coming soon" tile
+  key: "projects" | "updates" | "shepherding" | "community_groups" | "design_requests" | "calendar" | "journey_class",
+  title: string,            // "Projects", "Updates", "Shepherding", "Community Groups", "Design requests", "Calendar", "Journey Class"
+  state: "built" | "soon",  // "soon" = dimmed, non-tappable "Coming soon" tile
+  inviteOnly?: true         // only in listPeopleAdmin.roleAreas: "Projects (if invited)"
 }
 ```
 
-Areas come from the server `AREAS` config (spec Part 4), filtered by `areasForRoles_(roles)`, in this order:
-Projects (everyone, built) · Shepherding (pastor, elder) · Community Groups (pastor, elder, group_leader) ·
-Design requests (pastor, elder, design) · Calendar (pastor, elder, calendar) · Journey Class (pastor, elder).
+Areas come from the server `AREAS` config (spec Part 4), in this order:
+Projects (invite) · Updates (invite) · Shepherding (pastor, elder, soon) · Community Groups (pastor, elder, group_leader, soon) ·
+Design requests (pastor, elder, design, **built**) · Calendar (pastor, elder, calendar, **built**) · Journey Class (pastor, elder, soon).
+
+**Areas rule (Projects invitation-only, spec Part 4 Dec 9 patch).** `verifyCode`, `me` and `getHome` build `areas` with
+`areasFor_(person)`. Role-based areas come from the roles. `"projects"` and `"updates"` are included **only when
+`hasProjectAccess_(person)`** is true:
+- the person has role `pastor` or `elder`, **or**
+- owns a project whose status isn't `archived` (active **or** done), **or**
+- is the assignee of a non-deleted task/subtask in a project that isn't `archived`.
+
+Otherwise both are left out, so the client draws no Projects tile and no Projects/Updates tabs. A person with no roles
+and no project involvement gets `areas: []`. Areas are recomputed on every call, so being assigned a task (the
+"invitation") makes Projects appear on the next `getHome`/`me`. `"updates"` is a tab, never a Home tile.
 
 ## Step 1 actions
 
@@ -286,7 +300,10 @@ Success:
     { "role": "group_leader", "areas": [ …Area ] },
     { "role": "design", "areas": [ …Area ] },
     { "role": "calendar", "areas": [ …Area ] },
-    { "role": null, "areas": [ { "key": "projects", "title": "Projects", "state": "built" } ] }
+    { "role": null, "areas": [
+      { "key": "projects", "title": "Projects", "state": "built", "inviteOnly": true },
+      { "key": "updates", "title": "Updates", "state": "built", "inviteOnly": true }
+    ] }
   ]
 }
 ```
@@ -298,8 +315,9 @@ Server behaviour:
   includes all their Devices rows (revoked and expired included) without `tokenHash`.
 - `emailQuota.remaining` = `MailApp.getRemainingDailyQuota()`; `warning` = `remaining < 300` (80% of the 1,500/day
   Workspace quota used). If the quota call throws: `{ remaining: null, warning: false }`.
-- `roleAreas` ("What each role sees") is generated from the server `AREAS` config with `areasForRoles_([role])`.
-  The client merges roles that see the same areas into one row (e.g. "Pastor, elder").
+- `roleAreas` ("What each role sees") is generated from the server `AREAS` config. Projects and Updates are listed for every
+  role; for roles other than pastor/elder they carry `inviteOnly: true` and the client shows "Projects (if invited)" (Updates is
+  not listed separately). The client merges roles that see the same areas into one row (e.g. "Pastor, elder").
 
 ### `savePerson` (pastor only)
 
@@ -410,11 +428,195 @@ device; the client then clears its token and shows sign-in.
 
 These are admin logs: Step 3's `getUpdates` must never return them.
 
-## Client routes (Step 2)
+## Part 4 (pulled forward): Design requests + Calendar
 
-Hash routes: `#home`, `#projects`, `#updates`, `#me`, `#people`. Any other hash (e.g. Step 3's `#project/{id}`) shows Home
-without rewriting the hash, so it survives sign-in. `#people` is guarded: people who aren't pastors are redirected to `#me` (and
-the server refuses anyway). Projects and Updates are empty-state placeholders until Step 3.
+Source: docs/part4-mini-spec.md. Every action needs `token`, runs `authenticate(token)` first (→ `signed-out`), then an
+explicit role check against the person's **current** roles (→ `forbidden` with a message saying who may). Writes go through
+`safeCell_()` inside the script lock with `SpreadsheetApp.flush()` before release, and are logged.
+
+### Sheet tabs (new)
+
+| Tab | Columns |
+|---|---|
+| **DesignRequests** | id, title, details, neededBy (`YYYY-MM-DD` or ""), requesterId, assigneeId (or ""), status (`open` \| `taken` \| `done`), fileLinks (plain text, one http(s) link per line — no uploads), createdAt, updatedAt, deletedAt (soft delete, "" while live) |
+| **Events** | id, title, date (`YYYY-MM-DD`), startTime (`HH:MM` 24 h or ""), endTime (`HH:MM` or ""), location, notes, createdBy, createdAt, updatedAt, deletedAt (soft delete) |
+
+`initHub()` now creates all **9** tabs. On an existing Sheet (7 tabs) there is no need to re-run it: the first Part 4 call
+creates a missing DesignRequests / Events tab with its headers (bold, frozen row 1, plain-text columns) via `ensureTab_()`,
+under the script lock (`busy` if the lock can't be had).
+
+### Permissions
+
+| | pastor | elder | design | calendar | requester | assignee |
+|---|---|---|---|---|---|---|
+| See Design requests, submit one | ✓ | ✓ | ✓ | – | | |
+| Take / assign / change status (`updateDesignStatus`) | ✓ | ✓ | ✓ | – | | |
+| Edit a request (`saveDesignRequest` with `id`) | ✓ | ✓ | – | – | ✓ | ✓ |
+| Delete a request | ✓ | – | – | – | ✓ | – |
+| See the Calendar | ✓ | ✓ | – | ✓ | | |
+| Add / edit / delete events | ✓ | – (view only) | – | ✓ | | |
+
+(Requester/assignee rights apply only to people who are also in the area, since every call first checks the area roles.)
+
+### Shapes
+
+```ts
+DesignRequest = {
+  id: string, title: string,
+  details: string,            // multi-line, ≤ 2000 chars
+  neededBy: string,           // "YYYY-MM-DD" or ""
+  requesterId: string, requesterName: string, requesterActive: boolean,
+  assigneeId: string,         // "" when unassigned
+  assigneeName: string, assigneeActive: boolean,
+  status: "open" | "taken" | "done",
+  fileLinks: string[],        // http(s) URLs only
+  createdAt: string, updatedAt: string,
+  canEdit: boolean,           // caller is requester, assignee, pastor or elder
+  canDelete: boolean          // caller is requester or pastor
+}
+Assignee = { id: string, name: string, design: boolean }   // active people only; never emails or roles beyond this flag
+Event = {
+  id: string, title: string,
+  date: string,               // "YYYY-MM-DD"
+  startTime: string,          // "HH:MM" or "" (= all day)
+  endTime: string,            // "HH:MM" or ""
+  location: string, notes: string,
+  createdBy: string, createdByName: string,
+  createdAt: string, updatedAt: string
+}
+```
+
+### `listDesignRequests` (pastor, elder, design)
+
+```json
+{ "action": "listDesignRequests", "token": "…" }
+```
+Success:
+```json
+{ "ok": true, "requests": [ …DesignRequest ], "assignees": [ …Assignee ], "canChangeStatus": true }
+```
+`requests`: all non-deleted rows, newest `createdAt` first, names resolved from People. `assignees`: the assignee picker —
+active people with the design role first, then everyone else active, each group by name.
+Errors: `signed-out`, `forbidden`, `busy`.
+
+### `saveDesignRequest` (pastor, elder, design)
+
+Create:
+```json
+{ "action": "saveDesignRequest", "token": "…", "title": "Christmas Eve slides", "details": "…", "neededBy": "2026-12-18",
+  "assigneeId": "", "fileLinks": "https://drive.google.com/…\nhttps://example.org/…" }
+```
+Edit (all editable fields are replaced, so send them all):
+```json
+{ "action": "saveDesignRequest", "token": "…", "id": "…", "title": "…", "details": "…", "neededBy": "",
+  "assigneeId": "…", "fileLinks": "…", "status": "taken" }
+```
+Success: `{ "ok": true, "request": { …DesignRequest } }`
+
+Rules:
+- Create: `requesterId` = caller (anything else in the payload is ignored). Status = `status` if given, else `taken` when an
+  assignee is given, else `open`.
+- Edit: requester, assignee, pastors and elders only (→ `forbidden`). Soft-deleted → `not-found`.
+- `title` required (one line, ≤ 200). `details` ≤ 2000. `neededBy` blank or a real `YYYY-MM-DD` date. `assigneeId` blank or an
+  **active** person. `fileLinks`: a string (one per line) or array; blank lines dropped; each must be an `http(s)://` URL without
+  spaces (≤ 500 chars); ≤ 20 links; ≤ 2000 chars total. `status` blank or `open|taken|done`. Setting status or an assignee also
+  requires design/pastor/elder (explicit check). Errors carry `field`: `title`, `details`, `neededBy`, `fileLinks`, `assigneeId`, `status`.
+- Log: `design.add` / `design.update`, targetType `design`, `affectedPersonId` = assignee, detail = title (+ `status=…`,
+  `assigned`/`unassigned`). Never details, links or emails.
+
+Errors: `validation-error`, `forbidden`, `not-found`, `signed-out`, `busy`.
+
+### `updateDesignStatus` (pastor, elder, design)
+
+```json
+{ "action": "updateDesignStatus", "token": "…", "id": "…", "take": true }
+{ "action": "updateDesignStatus", "token": "…", "id": "…", "status": "done" }
+{ "action": "updateDesignStatus", "token": "…", "id": "…", "assigneeId": "…", "status": "taken" }
+```
+Success: `{ "ok": true, "request": { …DesignRequest } }`
+
+Field-whitelisted: only `status` and/or `assigneeId` change; every other field in the payload is ignored. `take: true` =
+assign to the caller + status `taken` ("Take it"). Nothing to change → `validation-error`. Assignee must be active. Log:
+`design.status` (detail: title, `status=…`, `taken`/`assigned`/`unassigned`).
+Errors: `validation-error`, `forbidden`, `not-found`, `signed-out`, `busy`.
+
+### `deleteDesignRequest` (requester or pastor)
+
+```json
+{ "action": "deleteDesignRequest", "token": "…", "id": "…" }
+```
+Success: `{ "ok": true, "id": "…" }`. Soft delete: `deletedAt = updatedAt = now`; the row stays. Anyone else in the area →
+`forbidden`. Already deleted → `not-found`. Log: `design.delete` (detail: title).
+
+### `listEvents` (pastor, elder, calendar)
+
+```json
+{ "action": "listEvents", "token": "…" }
+{ "action": "listEvents", "token": "…", "from": "2027-01-31", "to": "2027-03-06" }
+```
+Success:
+```json
+{ "ok": true, "today": "2026-12-09", "from": "2026-12-02", "to": "2027-02-09", "events": [ …Event ], "canEdit": false }
+```
+- No `from`/`to`: the default window, `today − 7 days` through `today + 62 days`.
+- `from` + `to` (both `YYYY-MM-DD`, sent together): that window instead. `from ≤ to`, at most 366 days. A half range, a
+  malformed or impossible date, a reversed range or a longer one → `validation-error` (`field: "from"`). The area-role check
+  runs first, so callers without a role still get `forbidden`.
+
+`events`: non-deleted events with `from ≤ date ≤ to`, sorted by `date`, then `startTime` (all-day first), then `createdAt`.
+The response echoes the `from`/`to` window it used. `today` is the date in `Settings.timezone`. `canEdit` = caller is pastor
+or calendar.
+
+Client (`#calendar`): the first call uses the default window. The Upcoming card shows the next 5 events dated today or later.
+The Month view's visible window runs from the Sunday on or before the 1st to the Saturday on or after the last day; the Week
+view's runs Sunday to Saturday. When that window isn't fully inside a window already loaded, the client calls `listEvents`
+with `from`/`to` set to exactly that window. It then replaces the cached events in that window and merges in the new ones.
+Errors: `signed-out`, `forbidden`, `validation-error`, `busy`.
+
+### `saveEvent` (pastor, calendar — elders are view-only)
+
+```json
+{ "action": "saveEvent", "token": "…", "title": "Staff meeting", "date": "2026-12-10", "startTime": "10:00",
+  "endTime": "11:00", "location": "Church office", "notes": "" }
+```
+Add `"id": "…"` to edit (all fields replaced). Success: `{ "ok": true, "event": { …Event } }`
+
+Rules: `title` required (≤ 200). `date` required, a real `YYYY-MM-DD`. Times blank or `HH:MM` (24 h). An end time needs a
+start time; `endTime ≥ startTime` when both are present. `location` ≤ 200, `notes` ≤ 2000. Log: `event.add` / `event.update`,
+targetType `event`, detail = title + date (never notes).
+Errors: `validation-error` (`field`: `title`, `date`, `startTime`, `endTime`, `location`, `notes`), `forbidden`, `not-found`, `signed-out`, `busy`.
+
+### `deleteEvent` (pastor, calendar)
+
+```json
+{ "action": "deleteEvent", "token": "…", "id": "…" }
+```
+Success: `{ "ok": true, "id": "…" }`. Soft delete. Log: `event.delete`. Errors: `forbidden`, `not-found`, `signed-out`, `busy`.
+
+### Log actions written in Part 4
+
+`Log.targetType` is now `project | task | person | device | settings | design | event`.
+
+| action | targetType | detail |
+|---|---|---|
+| `design.add` | `design` | `title=…; status=…` |
+| `design.update` | `design` | `title=…` (+ `status=…`, `assigned` / `unassigned`) |
+| `design.status` | `design` | `title=…; status=…; taken\|assigned\|unassigned` |
+| `design.delete` | `design` | `title=…` |
+| `event.add` / `event.update` / `event.delete` | `event` | `title=…; date=…` |
+
+Step 3's `getUpdates` must return only `project` / `task` rows (never design, event or admin logs).
+
+## Client routes
+
+Hash routes: `#home`, `#projects`, `#updates`, `#me`, `#people`, `#design`, `#calendar`. Any other hash (e.g. Step 3's
+`#project/{id}`) shows Home without rewriting the hash, so it survives sign-in. Guards (the server refuses anyway):
+- `#people`: people who aren't pastors are redirected to `#me`.
+- `#projects`, `#updates`, `#design`, `#calendar`: redirected to `#home` unless `areas` includes `projects`, `updates`,
+  `design_requests`, `calendar` respectively.
+
+The Projects and Updates tabs in the bottom bar are drawn only when `areas` includes them. Home tiles: Projects, Design requests
+and Calendar are live when present; the rest are "Coming soon". Projects and Updates are still empty-state placeholders until Step 3.
 
 ## Client storage (localStorage, all namespaced `trinity_hub_v1_`)
 
@@ -443,6 +645,15 @@ real Home. Other switches:
 - `&fail=prefs`: `updatePreferences` answers `busy`, to check the toggle revert + toast.
 The mock pastor is the only active pastor, so removing their own pastor role shows `cannot-remove-last-pastor`.
 
+Part 4 additions: in-memory fixtures for all seven Design/Calendar actions (placeholder requests and events with dates
+relative to today, so Today/Tomorrow/past groups and an overdue request always show). Screens: `&screen=design`,
+`&screen=calendar`. `&as=` now also takes `calendar` ("Calendar Helper": group leader + calendar, can edit events, not
+invited to a project → no Projects tile or tabs). `&as=design` is also uninvited (Design tile only, no Projects tab);
+`&as=member` is invited (Projects only); `&as=elder` sees the calendar read-only (no + button). `&empty=1` also empties the
+design and calendar lists (empty states). Calendar view fix: `&view=week` opens the Calendar in Week view (default
+Month). The mock `listEvents` honours `from`/`to` like the server. Two extra fixtures sit outside the default window (20 days
+back, 75 days ahead), so paging to those months shows the range fetch.
+
 ## Tests (`runTests()` in gas/Code.gs)
 
 Run from the Apps Script editor. `TEST_MODE = true` routes every email into `sentEmails[]` (no quota used);
@@ -465,9 +676,30 @@ on empty data, `dueThisWeek` (≤ today+7 incl. overdue, skips done-parent subta
 `waiting`, `topProject` progress and visibility · `listPeopleAdmin` shape, quota status, role config, no token hashes ·
 validation (name, email, roles) · `not-found` for unknown ids · Log rows use targetType `person` with no email in the detail.
 
+Part 4 cases (implemented): group-leader-only person with no project involvement → `verifyCode`, `me` and `getHome` areas
+exclude projects/updates; a task in an archived project or a deleted task is not an invitation; after a live test task is
+assigned to them, areas include projects/updates; owning a `done` project is an invitation; elders get them without an
+invitation · `listDesignRequests` (and save/status/delete) refused (`forbidden`) without an area role · `saveDesignRequest`
+by a design person works (requester = caller, status `open`; with assignee → `taken`), validation (title, neededBy, inactive
+assignee, non-http link, status), details formula stored as text · non-requester/non-assignee design person can't edit ·
+"take it" assigns caller + `taken` and ignores other fields · assignee can edit · elder can change status/unassign · list
+newest first with names, assignee picker design-first with no emails · `deleteDesignRequest` by a non-requester non-pastor
+(design assignee, elder) refused; requester and pastor can soft-delete; deleted → `not-found` · design logs carry title only ·
+`listEvents` refused without an area role · `saveEvent` by an elder refused (`forbidden`), by a calendar-role person works,
+validation (title, date, time format, end before start, end without start) · `deleteEvent` by an elder refused, by calendar
+works · pastor can edit · `listEvents` excludes soft-deleted and older-than-7-days events (keeps exactly today − 7), sort order,
+`today`, `canEdit` · default window ends at today + 62 (an event at +70 is left out; echoed `from`/`to`) · a `from`/`to`
+range returns an event inside it and not one outside it · half/reversed/malformed/over-long ranges → `validation-error` ·
+a range call without an area role is still `forbidden` · event logs carry no notes.
+
+Changed Step 1/2 expectations (required by the Part 4 areas rule, nothing else changed): a design-only person signing in now
+gets `design_requests` only (was `projects,design_requests`); a no-role person with no project gets `areas: []` (was
+`[projects]`); `roleAreas` "Everyone" lists Projects + Updates as `inviteOnly`.
+
 Test isolation: while `TEST_MODE` is on, the last-pastor guard counts only `__test__` people, so the tests never depend on
-(or touch) the real pastor rows. Step 2 tests also seed `__test__` Projects/Tasks rows; `cleanupTestData_()` removes
-them along with `__test__` People, Codes, Devices and Log rows.
+(or touch) the real pastor rows. Step 2 and Part 4 tests also seed `__test__` Projects/Tasks rows and create DesignRequests /
+Events rows from `__test__` people with `__test__` titles; `cleanupTestData_()` removes them along with `__test__` People,
+Codes, Devices and Log rows. `runTests()` first creates the DesignRequests / Events tabs if they're missing.
 
 Pending for Step 3 (project suite, not built yet): design-team person requesting unassigned project refused ·
 non-editor assignee assigning subtask to outsider refused · duplicate assignment email suppressed.

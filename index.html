@@ -126,11 +126,11 @@
           <p class="week-sub" id="weekEmpty" hidden>No active projects yet. Your top project shows here once there is one.</p>
         </div>
 
-        <p class="label">Your areas</p>
+        <p class="label" id="areasLabel">Your areas</p>
         <div class="areas" id="areaGrid"></div>
         <div class="hintcard" id="areasHint" hidden>
           <svg class="ico brand-stroke" aria-hidden="true" focusable="false"><use href="#i-info"/></svg>
-          <span>You see the areas for your teams. New areas show up here when a pastor adds you to a team.</span>
+          <span id="areasHintText">You see the areas for your teams. New areas show up here when a pastor adds you to a team.</span>
         </div>
       </div>
     </section>
@@ -222,14 +222,67 @@
       <div class="card list-card" id="roleSees" hidden></div>
       <p class="tiny muted">Only pastors can change roles. Role changes apply the next time that person opens the app.</p>
     </section>
+
+    <!-- Design requests (Part 4; pastor, elder, design — the server checks every call) -->
+    <section id="viewDesign" class="stack" hidden>
+      <div class="titlebar">
+        <a class="icon-btn" href="#home" aria-label="Back to Home"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
+        <h2>Design requests</h2>
+        <button class="icon-btn primary" type="button" id="addDesignBtn" aria-label="New request"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg></button>
+      </div>
+      <div class="seg" id="designSeg" role="group" aria-label="Show requests">
+        <button type="button" data-v="open" aria-pressed="true">Open</button>
+        <button type="button" data-v="taken" aria-pressed="false">Taken</button>
+        <button type="button" data-v="done" aria-pressed="false">Done</button>
+      </div>
+      <div class="card skel-card" id="designSkel" aria-busy="true" aria-label="Loading requests">
+        <span class="skel w40"></span><span class="skel h32 w80"></span><span class="skel w60"></span>
+      </div>
+      <div class="stack" id="designList" hidden></div>
+      <p class="tiny muted">Share files as Drive or web links, one per line. Uploads aren’t supported.</p>
+    </section>
+
+    <!-- Calendar (Part 4; pastor, elder, calendar view — pastor, calendar edit) -->
+    <section id="viewCalendar" class="stack" hidden>
+      <div class="titlebar">
+        <a class="icon-btn" href="#home" aria-label="Back to Home"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
+        <h2>Calendar</h2>
+        <button class="icon-btn primary" type="button" id="addEventBtn" aria-label="New event" hidden><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg></button>
+      </div>
+      <div class="card list-card skel-card" id="calSkel" aria-busy="true" aria-label="Loading events">
+        <div class="row skel-row"><span class="skel round40"></span><span class="grow skel-lines"><span class="skel w60"></span><span class="skel w40"></span></span></div>
+        <div class="row skel-row"><span class="skel round40"></span><span class="grow skel-lines"><span class="skel w40"></span><span class="skel w60"></span></span></div>
+      </div>
+      <div id="calMsg" hidden></div>
+      <div class="stack" id="calList" hidden>
+        <section class="card brand cal-up" aria-labelledby="calUpTitle">
+          <p class="eyebrow" id="calUpTitle">Upcoming</p>
+          <div id="calUpList"></div>
+        </section>
+        <div class="seg" id="calSeg" role="group" aria-label="Calendar view">
+          <button type="button" data-view="month" aria-pressed="true">Month</button>
+          <button type="button" data-view="week" aria-pressed="false">Week</button>
+        </div>
+        <div class="card cal-card" id="calCard">
+          <div class="row cal-nav">
+            <button class="icon-btn" type="button" id="calPrev" aria-label="Previous month"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></button>
+            <h3 class="grow" id="calTitle" aria-live="polite"></h3>
+            <button class="btn ghost sm" type="button" id="calTodayBtn">Today</button>
+            <button class="icon-btn" type="button" id="calNext" aria-label="Next month"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-chev"/></svg></button>
+          </div>
+          <div id="calGrid"></div>
+        </div>
+        <div class="stack" id="calDay"></div>
+      </div>
+    </section>
   </main>
 </div>
 
 <!-- Bottom tab bar (signed in only) -->
 <nav class="tabbar" id="tabbar" aria-label="Sections" hidden>
   <a href="#home" data-tab="home"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-home"/></svg>Home</a>
-  <a href="#projects" data-tab="projects"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-projects"/></svg>Projects</a>
-  <a href="#updates" data-tab="updates"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-updates"/></svg>Updates</a>
+  <a href="#projects" data-tab="projects" data-area="projects" hidden><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-projects"/></svg>Projects</a>
+  <a href="#updates" data-tab="updates" data-area="updates" hidden><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-updates"/></svg>Updates</a>
   <a href="#me" data-tab="me"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-me"/></svg>Me</a>
 </nav>
 
@@ -257,7 +310,7 @@
       <label class="check"><input type="checkbox" name="role" value="group_leader"> Group leader</label>
       <label class="check"><input type="checkbox" name="role" value="design"> Design team</label>
       <label class="check"><input type="checkbox" name="role" value="calendar"> Calendar team</label>
-      <p class="hint">No roles = Projects only. Pastors can manage people and roles.</p>
+      <p class="hint">No roles = Projects only, once they’re added to a project. Pastors can manage people and roles.</p>
     </fieldset>
     <p class="err" id="pfErr" role="alert"></p>
     <button class="btn primary block" type="submit" id="pfSave"><span class="btn-label">Save</span></button>
@@ -275,6 +328,83 @@
     <hr class="soft">
     <p class="field-label">Devices</p>
     <ul class="devices" id="pfDevices"></ul>
+  </div>
+</section>
+
+<section class="sheet" id="designSheet" role="dialog" aria-modal="true" aria-labelledby="designSheetTitle" hidden>
+  <div class="grab" aria-hidden="true"></div>
+  <div class="row between sheet-head">
+    <h2 id="designSheetTitle">New request</h2>
+    <button class="btn ghost sm" type="button" data-close>Close</button>
+  </div>
+  <form id="designForm" novalidate>
+    <label class="field"><span>What do you need?</span>
+      <input class="input" id="dfTitle" name="title" type="text" maxlength="200" autocomplete="off" required>
+    </label>
+    <label class="field"><span>Details</span>
+      <textarea class="input" id="dfDetails" name="details" rows="4" maxlength="2000"></textarea>
+    </label>
+    <label class="field"><span>Needed by</span>
+      <input class="input" id="dfNeeded" name="neededBy" type="date">
+    </label>
+    <label class="field"><span>Assigned to</span>
+      <select class="input" id="dfAssignee" name="assigneeId"></select>
+    </label>
+    <label class="field"><span>File links</span>
+      <textarea class="input links" id="dfLinks" name="fileLinks" rows="3" maxlength="2000" autocapitalize="off"
+                autocorrect="off" spellcheck="false" placeholder="https://drive.google.com/…"></textarea>
+      <small class="hint">One Drive or web link per line. No uploads.</small>
+    </label>
+    <label class="field" id="dfStatusField" hidden><span>Status</span>
+      <select class="input" id="dfStatus" name="status">
+        <option value="open">Open</option>
+        <option value="taken">Taken</option>
+        <option value="done">Done</option>
+      </select>
+    </label>
+    <p class="err" id="dfErr" role="alert"></p>
+    <button class="btn primary block" type="submit" id="dfSave"><span class="btn-label">Send request</span></button>
+  </form>
+  <div id="dfDeleteWrap" hidden>
+    <hr class="soft">
+    <button class="btn danger block" type="button" id="dfDelete"><span class="btn-label">Delete request</span></button>
+  </div>
+</section>
+
+<section class="sheet" id="eventSheet" role="dialog" aria-modal="true" aria-labelledby="eventSheetTitle" hidden>
+  <div class="grab" aria-hidden="true"></div>
+  <div class="row between sheet-head">
+    <h2 id="eventSheetTitle">New event</h2>
+    <button class="btn ghost sm" type="button" data-close>Close</button>
+  </div>
+  <form id="eventForm" novalidate>
+    <label class="field"><span>Title</span>
+      <input class="input" id="efTitle" name="title" type="text" maxlength="200" autocomplete="off" required>
+    </label>
+    <label class="field"><span>Date</span>
+      <input class="input" id="efDate" name="date" type="date" required>
+    </label>
+    <div class="field-pair">
+      <label class="field"><span>Starts</span>
+        <input class="input" id="efStart" name="startTime" type="time">
+      </label>
+      <label class="field"><span>Ends</span>
+        <input class="input" id="efEnd" name="endTime" type="time">
+      </label>
+    </div>
+    <p class="hint field-note">Leave the start time empty for an all-day event.</p>
+    <label class="field"><span>Location</span>
+      <input class="input" id="efLocation" name="location" type="text" maxlength="200" autocomplete="off">
+    </label>
+    <label class="field"><span>Notes</span>
+      <textarea class="input" id="efNotes" name="notes" rows="3" maxlength="2000"></textarea>
+    </label>
+    <p class="err" id="efErr" role="alert"></p>
+    <button class="btn primary block" type="submit" id="efSave"><span class="btn-label">Add event</span></button>
+  </form>
+  <div id="efDeleteWrap" hidden>
+    <hr class="soft">
+    <button class="btn danger block" type="button" id="efDelete"><span class="btn-label">Delete event</span></button>
   </div>
 </section>
 
@@ -310,6 +440,7 @@
   <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.5v.5"/></symbol>
   <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/><path d="M12 10v4"/><path d="M12 17v.5"/></symbol>
   <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="3"/><path d="M10.5 18.5h3"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol>
   <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.5 3.3-5.5 6.5-5.5s5.7 2 6.5 5.5"/><path d="M15.5 4.8a3.5 3.5 0 0 1 0 6.4"/><path d="M17.5 14.8c2 .7 3.4 2.4 4 5.2"/></symbol>
 </svg>
 </body>
