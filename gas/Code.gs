@@ -1,12 +1,14 @@
 /**
- * Trinity Hub — Apps Script backend (Step 1: Sheet + sign-in).
+ * Trinity Hub — Apps Script backend (Step 1: Sheet + sign-in; Step 2: roles, Home, Me, People and roles).
  *
  * Paste this whole file into Extensions › Apps Script of the private Google Sheet.
  * First run: edit setupHub() below with your name + Workspace email, then Run › setupHub.
  * Deploy: Web app, Execute as Me, Who has access Anyone. Every call is checked in code.
+ * Updating: Deploy › Manage deployments › Edit (pencil) › Version: New version › Deploy (keeps the /exec URL).
  *
  * API contract: docs/api.md (single source of truth — keep in lockstep).
  * Step 1 actions: requestCode, verifyCode, me, signOut.
+ * Step 2 actions: getHome, updatePreferences, listPeopleAdmin, savePerson, deactivatePerson, revokeDevice.
  */
 
 /* ------------------------------------------------------------------ */
@@ -28,6 +30,9 @@ var TOKEN_ABSOLUTE_MS = 180 * DAY_MS;       // 180-day absolute lifetime
 var TOKEN_TOUCH_MS = DAY_MS;                // lastSeenAt/expiresAt updated at most once per 24h
 var LOCK_WAIT_MS = 10000;
 var LABEL_MAX = 60;
+var NAME_MAX = 80;
+var QUOTA_WARN_BELOW = 300;                 // 80% of the 1,500/day Workspace quota used
+var DEFAULT_TIMEZONE = 'America/New_York';
 
 var GENERIC_CODE_MESSAGE = 'If that email is on our list, a code is on its way.';
 
@@ -59,12 +64,20 @@ var AREAS = [
   { key: 'journey_class',    title: 'Journey Class',    roles: ['pastor', 'elder'],                 state: 'soon' }
 ];
 
-/** Step 1 action allowlist. Only requestCode and verifyCode run without a token. */
+/** Action allowlist. Only requestCode and verifyCode run without a token; every other action calls authenticate(). */
 var ACTIONS = {
-  requestCode: function (p) { return requestCode_(p); },
-  verifyCode:  function (p) { return verifyCode_(p); },
-  me:          function (p) { return me_(p); },
-  signOut:     function (p) { return signOut_(p); }
+  // Step 1
+  requestCode:       function (p) { return requestCode_(p); },
+  verifyCode:        function (p) { return verifyCode_(p); },
+  me:                function (p) { return me_(p); },
+  signOut:           function (p) { return signOut_(p); },
+  // Step 2
+  getHome:           function (p) { return getHome_(p); },
+  updatePreferences: function (p) { return updatePreferences_(p); },
+  listPeopleAdmin:   function (p) { return listPeopleAdmin_(p); },   // pastor only
+  savePerson:        function (p) { return savePerson_(p); },        // pastor only
+  deactivatePerson:  function (p) { return deactivatePerson_(p); },  // pastor only
+  revokeDevice:      function (p) { return revokeDevice_(p); }       // pastor only
 };
 
 /* Test hooks. TEST_MODE routes email into sentEmails[] instead of MailApp. */
@@ -370,6 +383,469 @@ function signOut_(p) {
     if (row) updateRow_(devices, row, { revoked: true });
     return { ok: true };
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* Step 2 actions: Home, preferences, People and roles                 */
+/* ------------------------------------------------------------------ */
+
+/**
+ * getHome {token} → {me, areas, thisWeek: {dueThisWeek, waiting}, topProject, device}.
+ * Counts only the caller's own tasks/subtasks in active projects (spec Part 6 Home).
+ */
+function getHome_(p) {
+  var auth = authenticate(p.token);
+  if (!auth) return signedOut_();
+  var meId = auth.person.id;
+  var today = todayIn_(hubTimezone_());
+  var limit = addDaysYmd_(today, 7);
+
+  var projects = readTable_('Projects').rows;
+  var tasks = liveTasks_();
+  var taskById = {};
+  tasks.forEach(function (t) { taskById[t.id] = t; });
+  var activeById = {};
+  projects.forEach(function (pr) { if (status_(pr.status) === 'active') activeById[pr.id] = pr; });
+
+  var dueThisWeek = 0;
+  var waiting = 0;
+  tasks.forEach(function (t) {
+    if (t.assigneeId !== meId || !activeById[t.projectId]) return;
+    var st = status_(t.status);
+    if (st !== 'open' && st !== 'waiting') return;
+    var parent = null;
+    if (t.parentId) {
+      parent = taskById[t.parentId];
+      if (!parent) return; // parent missing or soft-deleted
+    }
+    if (st === 'waiting') waiting++;
+    if (parent && status_(parent.status) === 'done') return; // subtasks of a done parent are not "due"
+    var due = ymd_(t.dueDate);
+    if (due && due <= limit) dueThisWeek++;               // includes overdue
+  });
+
+  // Visible active projects: pastors/elders see all; everyone else owned or with a task/subtask of theirs.
+  var seesAll = auth.roles.indexOf('pastor') !== -1 || auth.roles.indexOf('elder') !== -1;
+  var involved = {};
+  tasks.forEach(function (t) { if (t.assigneeId === meId) involved[t.projectId] = true; });
+  var top = null;
+  Object.keys(activeById).forEach(function (id) {
+    var pr = activeById[id];
+    if (!seesAll && pr.ownerId !== meId && !involved[pr.id]) return;
+    if (!top) { top = pr; return; }
+    var a = ymd_(pr.dueDate);
+    var b = ymd_(top.dueDate);
+    if (a && !b) { top = pr; return; }                     // earliest dueDate wins
+    if (!a && b) return;
+    if (a && b && a !== b) { if (a < b) top = pr; return; }
+    if (parseMs_(pr.updatedAt) > parseMs_(top.updatedAt)) top = pr; // fallback: most recently updated
+  });
+
+  var topProject = null;
+  if (top) {
+    var total = 0;
+    var done = 0;
+    tasks.forEach(function (t) {
+      if (t.projectId !== top.id || t.parentId) return;    // top-level, non-deleted only
+      total++;
+      if (status_(t.status) === 'done') done++;
+    });
+    topProject = {
+      id: top.id,
+      title: top.title,
+      dueDate: ymd_(top.dueDate),
+      done: done,
+      total: total,
+      progress: total === 0 ? 0 : done / total
+    };
+  }
+
+  return {
+    ok: true,
+    me: publicMe_(auth.person),
+    areas: areasForRoles_(auth.roles),
+    thisWeek: { dueThisWeek: dueThisWeek, waiting: waiting },
+    topProject: topProject,
+    device: publicDevice_(auth.device)
+  };
+}
+
+/** updatePreferences {token, assignmentEmails: boolean} → {me}. Always the caller's own row; any id in the payload is ignored. */
+function updatePreferences_(p) {
+  var auth = authenticate(p.token);
+  if (!auth) return signedOut_();
+  if (typeof p.assignmentEmails !== 'boolean') {
+    return fail_('validation-error', 'assignmentEmails must be true or false.');
+  }
+  var meId = auth.person.id;
+  return withLock_(function () {
+    var people = readTable_('People');
+    var row = findById_(people.rows, meId);
+    if (!row || !bool_(row.active)) return signedOut_();
+    updateRow_(people, row, { assignmentEmails: p.assignmentEmails, updatedAt: isoNow_() });
+    log_(meId, 'person.preferences', 'person', meId, meId, 'assignmentEmails=' + (p.assignmentEmails ? 'on' : 'off'));
+    return { ok: true, me: publicMe_(row) };
+  });
+}
+
+/** listPeopleAdmin {token} (pastor only) → {people, emailQuota, roles, roleAreas}. */
+function listPeopleAdmin_(p) {
+  var g = requirePastor_(p);
+  if (g.error) return g.error;
+  var devices = readTable_('Devices').rows;
+  var people = readTable_('People').rows.map(function (r) {
+    return adminPerson_(r, devices, g.auth.device.id);
+  });
+  people.sort(function (a, b) {
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : a.name.toLowerCase() > b.name.toLowerCase() ? 1 : 0;
+  });
+  return { ok: true, people: people, emailQuota: emailQuota_(), roles: ROLES.slice(), roleAreas: roleAreas_() };
+}
+
+/**
+ * savePerson {token, id?, name, email, roles[], active?} (pastor only) → {person, revokedDevices}.
+ * No id = add. Email is unique across ALL People rows. Editing an email invalidates the person's
+ * pending codes and revokes their other devices. Last-pastor guard applies.
+ */
+function savePerson_(p) {
+  var g = requirePastor_(p);
+  if (g.error) return g.error;
+  var actor = g.auth;
+  var isNew = p.id === undefined || p.id === null || p.id === '';
+  if (!isNew && typeof p.id !== 'string') return fail_('validation-error', 'Unknown person.');
+  var name = cleanName_(p.name);
+  if (!name) return fail_('validation-error', 'Please enter a name.', { field: 'name' });
+  var email = normEmail_(p.email);
+  if (!isEmail_(email)) return fail_('validation-error', 'Please enter a valid email address.', { field: 'email' });
+  var roles = validateRoles_(p.roles);
+  if (!roles) return fail_('validation-error', 'Roles must come from: ' + ROLES.join(', ') + '.', { field: 'roles' });
+  if (p.active !== undefined && typeof p.active !== 'boolean') {
+    return fail_('validation-error', 'active must be true or false.');
+  }
+
+  return withLock_(function () {
+    var people = readTable_('People');
+    var row = null;
+    if (!isNew) {
+      row = findById_(people.rows, p.id);
+      if (!row) return fail_('not-found', 'That person was not found.');
+    }
+    var clash = people.rows.some(function (r) {
+      return (!row || r.id !== row.id) && normEmail_(r.email) === email;
+    });
+    if (clash) return fail_('validation-error', 'Someone already uses that email.', { field: 'email' });
+
+    var now = isoNow_();
+    if (isNew) {
+      var id = Utilities.getUuid();
+      var created = {
+        id: id, name: name, email: email, roles: roles.join(','),
+        active: p.active === undefined ? true : p.active, assignmentEmails: true, createdAt: now, updatedAt: now
+      };
+      appendRow_('People', created);
+      log_(actor.person.id, 'person.add', 'person', id, id, 'roles=' + (roles.join(',') || 'none'));
+      var fresh = findById_(readTable_('People').rows, id);
+      return { ok: true, person: adminPerson_(fresh, [], actor.device.id), revokedDevices: 0 };
+    }
+
+    var oldRoles = parseRoles_(row.roles);
+    var wasActive = bool_(row.active);
+    var willBeActive = p.active === undefined ? wasActive : p.active;
+    var wasPastor = wasActive && oldRoles.indexOf('pastor') !== -1;
+    var staysPastor = willBeActive && roles.indexOf('pastor') !== -1;
+    if (wasPastor && !staysPastor && otherActivePastors_(people.rows, row.id) < 1) {
+      return lastPastorFail_();
+    }
+
+    var oldEmail = normEmail_(row.email);
+    var emailChanged = oldEmail !== email;
+    var changes = [];
+    if (row.name !== name) changes.push('name');
+    if (emailChanged) changes.push('email');
+    if (oldRoles.join(',') !== roles.join(',')) changes.push('roles=' + (roles.join(',') || 'none'));
+    if (wasActive !== willBeActive) changes.push('active=' + willBeActive);
+
+    updateRow_(people, row, { name: name, email: email, roles: roles.join(','), active: willBeActive, updatedAt: now });
+
+    var revoked = 0;
+    if (emailChanged) {
+      invalidateCodes_(hmac_('email:' + oldEmail), now);
+      // "Other" devices: keep only the device making this call (when a pastor edits their own email).
+      revoked += revokeDevicesFor_(row.id, row.id === actor.person.id ? actor.device.id : null);
+    }
+    if (wasActive && !willBeActive) revoked += revokeDevicesFor_(row.id, null);
+
+    log_(actor.person.id, 'person.update', 'person', row.id, row.id,
+      (changes.join('; ') || 'no changes') + (revoked ? '; revokedDevices=' + revoked : ''));
+    return { ok: true, person: adminPerson_(row, readTable_('Devices').rows, actor.device.id), revokedDevices: revoked };
+  });
+}
+
+/**
+ * deactivatePerson {token, id, preview?} (pastor only) → {activeOwnedProjects, openAssignedTasks, revokedDevices, person}.
+ * preview: true returns the counts (and runs the last-pastor guard) without changing anything,
+ * so the UI can show the warning in its confirm step. Never deletes the People row.
+ */
+function deactivatePerson_(p) {
+  var g = requirePastor_(p);
+  if (g.error) return g.error;
+  var actor = g.auth;
+  if (typeof p.id !== 'string' || !p.id) return fail_('validation-error', 'Unknown person.');
+  var preview = p.preview === true;
+
+  var run = function () {
+    var people = readTable_('People');
+    var row = findById_(people.rows, p.id);
+    if (!row) return fail_('not-found', 'That person was not found.');
+    var wasActive = bool_(row.active);
+    if (wasActive && parseRoles_(row.roles).indexOf('pastor') !== -1 && otherActivePastors_(people.rows, row.id) < 1) {
+      return lastPastorFail_();
+    }
+    var counts = workloadCounts_(row.id);
+    if (preview) {
+      return {
+        ok: true, preview: true, alreadyInactive: !wasActive,
+        activeOwnedProjects: counts.activeOwnedProjects, openAssignedTasks: counts.openAssignedTasks
+      };
+    }
+    if (wasActive) updateRow_(people, row, { active: false, updatedAt: isoNow_() });
+    var revoked = revokeDevicesFor_(row.id, null);
+    log_(actor.person.id, 'person.deactivate', 'person', row.id, row.id, 'revokedDevices=' + revoked);
+    return {
+      ok: true,
+      activeOwnedProjects: counts.activeOwnedProjects,
+      openAssignedTasks: counts.openAssignedTasks,
+      revokedDevices: revoked,
+      person: adminPerson_(row, readTable_('Devices').rows, actor.device.id)
+    };
+  };
+  return preview ? run() : withLock_(run);
+}
+
+/** revokeDevice {token, deviceId} (pastor only) → {device, signedOutSelf}. */
+function revokeDevice_(p) {
+  var g = requirePastor_(p);
+  if (g.error) return g.error;
+  var actor = g.auth;
+  if (typeof p.deviceId !== 'string' || !p.deviceId) return fail_('validation-error', 'Unknown device.');
+  return withLock_(function () {
+    var devices = readTable_('Devices');
+    var row = findById_(devices.rows, p.deviceId);
+    if (!row) return fail_('not-found', 'That device was not found.');
+    var already = bool_(row.revoked);
+    if (!already) updateRow_(devices, row, { revoked: true });
+    log_(actor.person.id, 'device.revoke', 'device', row.id, row.personId, already ? 'already revoked' : 'revoked');
+    var out = publicDevice_(row);
+    out.current = row.id === actor.device.id;
+    return { ok: true, device: out, signedOutSelf: row.id === actor.device.id };
+  });
+}
+
+/* ---- Step 2 helpers ---- */
+
+function signedOut_() {
+  return fail_('signed-out', 'Please sign in again.');
+}
+
+function lastPastorFail_() {
+  return fail_('cannot-remove-last-pastor', 'There must always be at least one active pastor.');
+}
+
+/** Authenticates and requires the pastor role (fresh from People). Returns {auth} or {error}. */
+function requirePastor_(p) {
+  var auth = authenticate(p.token);
+  if (!auth) return { error: signedOut_() };
+  if (auth.roles.indexOf('pastor') === -1) return { error: fail_('forbidden', 'Only pastors can do that.') };
+  return { auth: auth };
+}
+
+function findById_(rows, id) {
+  for (var i = 0; i < rows.length; i++) if (rows[i].id === id) return rows[i];
+  return null;
+}
+
+/**
+ * Active pastors other than excludeId. In TEST_MODE only __test__ people count, so runTests()
+ * can exercise the last-pastor guard without touching (or depending on) the real pastor rows.
+ */
+function otherActivePastors_(rows, excludeId) {
+  return rows.filter(function (r) {
+    if (r.id === excludeId || !bool_(r.active)) return false;
+    if (parseRoles_(r.roles).indexOf('pastor') === -1) return false;
+    return !TEST_MODE || isTestPerson_(r);
+  }).length;
+}
+
+function isTestPerson_(r) {
+  return String(r.id).indexOf(TEST_PREFIX) === 0 || normEmail_(r.email).indexOf(TEST_PREFIX) === 0;
+}
+
+/** Roles payload → deduped array in allowlist order, or null if not an array / unknown role. */
+function validateRoles_(v) {
+  if (v === undefined || v === null) v = [];
+  if (!Array.isArray(v) || v.length > 20) return null;
+  var picked = {};
+  for (var i = 0; i < v.length; i++) {
+    if (typeof v[i] !== 'string') return null;
+    var r = v[i].trim().toLowerCase();
+    if (ROLES.indexOf(r) === -1) return null;
+    picked[r] = true;
+  }
+  return ROLES.filter(function (r) { return picked[r]; });
+}
+
+/** Person name: strip control chars and <>, collapse whitespace, cap length. */
+function cleanName_(v) {
+  if (typeof v !== 'string') return '';
+  var s = v.replace(/[\u0000-\u001f\u007f-\u009f<>]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (s.length > NAME_MAX) s = s.slice(0, NAME_MAX).trim();
+  return s;
+}
+
+function publicDevice_(d) {
+  return {
+    id: d.id,
+    label: d.label,
+    createdAt: d.createdAt,
+    lastSeenAt: d.lastSeenAt,
+    revoked: bool_(d.revoked)
+  };
+}
+
+function deviceExpired_(d, nowMs) {
+  var created = parseMs_(d.createdAt);
+  var expires = parseMs_(d.expiresAt);
+  return !created || !expires || nowMs >= expires || nowMs >= created + TOKEN_ABSOLUTE_MS;
+}
+
+/** Admin view of a person (pastors only): never includes token hashes. */
+function adminPerson_(r, deviceRows, currentDeviceId) {
+  var nowMs = nowMs_();
+  var devices = deviceRows.filter(function (d) { return d.personId === r.id; }).map(function (d) {
+    var o = publicDevice_(d);
+    o.expired = deviceExpired_(d, nowMs);
+    o.current = d.id === currentDeviceId;
+    return o;
+  });
+  devices.sort(function (a, b) {
+    var aLive = !a.revoked && !a.expired;
+    var bLive = !b.revoked && !b.expired;
+    if (aLive !== bLive) return aLive ? -1 : 1;
+    return parseMs_(b.lastSeenAt) - parseMs_(a.lastSeenAt);
+  });
+  return {
+    id: r.id,
+    name: r.name,
+    email: normEmail_(r.email),
+    roles: parseRoles_(r.roles),
+    active: bool_(r.active),
+    assignmentEmails: bool_(r.assignmentEmails),
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+    devices: devices
+  };
+}
+
+/** Revokes every live device for personId except keepDeviceId. Call inside the lock. Returns count. */
+function revokeDevicesFor_(personId, keepDeviceId) {
+  var devices = readTable_('Devices');
+  var n = 0;
+  devices.rows.forEach(function (d) {
+    if (d.personId !== personId || d.id === keepDeviceId || bool_(d.revoked)) return;
+    updateRow_(devices, d, { revoked: true });
+    n++;
+  });
+  return n;
+}
+
+/** Marks every unused Codes row for emailHash as used. Call inside the lock. */
+function invalidateCodes_(emailHash, nowIso) {
+  var codes = readTable_('Codes');
+  codes.rows.forEach(function (r) {
+    if (r.emailHash === emailHash && !r.usedAt) updateRow_(codes, r, { usedAt: nowIso });
+  });
+}
+
+/** Counts for the deactivation warning: active projects they own, open/waiting non-deleted tasks in active projects. */
+function workloadCounts_(personId) {
+  var active = {};
+  var owned = 0;
+  readTable_('Projects').rows.forEach(function (pr) {
+    if (status_(pr.status) !== 'active') return;
+    active[pr.id] = true;
+    if (pr.ownerId === personId) owned++;
+  });
+  var open = 0;
+  liveTasks_().forEach(function (t) {
+    if (t.assigneeId === personId && active[t.projectId] && status_(t.status) !== 'done') open++;
+  });
+  return { activeOwnedProjects: owned, openAssignedTasks: open };
+}
+
+/** Non-deleted Tasks rows. */
+function liveTasks_() {
+  return readTable_('Tasks').rows.filter(function (t) { return !t.deletedAt; });
+}
+
+function status_(v) {
+  return String(v == null ? '' : v).trim().toLowerCase();
+}
+
+/** Email quota status for the People and roles banner (warning below 300 = 80% used). */
+function emailQuota_() {
+  try {
+    var remaining = MailApp.getRemainingDailyQuota();
+    return { remaining: remaining, warning: remaining < QUOTA_WARN_BELOW };
+  } catch (e) {
+    console.error('emailQuota_: ' + e);
+    return { remaining: null, warning: false };
+  }
+}
+
+/** "What each role sees": one row per role plus role: null for people with no roles. From the AREAS config. */
+function roleAreas_() {
+  return ROLES.map(function (r) { return { role: r, areas: areasForRoles_([r]) }; })
+    .concat([{ role: null, areas: areasForRoles_([]) }]);
+}
+
+/** Appends a Log row. Never pass emails, codes or tokens in detail. */
+function log_(actorId, action, targetType, targetId, affectedPersonId, detail) {
+  appendRow_('Log', {
+    id: Utilities.getUuid(),
+    at: isoNow_(),
+    actorId: actorId,
+    action: action,
+    targetType: targetType,
+    targetId: targetId,
+    projectId: '',
+    affectedPersonId: affectedPersonId || '',
+    detail: String(detail || '').slice(0, 500)
+  });
+}
+
+/* ---- Dates (Settings.timezone) ---- */
+
+function hubTimezone_() {
+  var tz = String(setting_('timezone', DEFAULT_TIMEZONE)).trim();
+  return /^[A-Za-z_]+(\/[A-Za-z0-9_+\-]+)*$/.test(tz) ? tz : DEFAULT_TIMEZONE;
+}
+
+/** Today's calendar date (YYYY-MM-DD) in the hub timezone. */
+function todayIn_(tz) {
+  return Utilities.formatDate(new Date(nowMs_()), tz, 'yyyy-MM-dd');
+}
+
+function addDaysYmd_(ymd, n) {
+  var d = new Date(ymd + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+/** Normalizes a dueDate cell to YYYY-MM-DD ('' if blank or malformed). */
+function ymd_(v) {
+  var m = /^'?(\d{4}-\d{2}-\d{2})/.exec(String(v == null ? '' : v).trim());
+  return m ? m[1] : '';
 }
 
 /* ------------------------------------------------------------------ */
@@ -862,6 +1338,208 @@ function runTests() {
       { formula: cell.getFormula(), display: cell.getDisplayValue() });
     check('label sanitized to 60 chars', sanitizeLabel_(new Array(100).join('ab') + '\n<x>').length <= LABEL_MAX);
 
+    /* ---------------- Step 2: Home, preferences, People and roles ---------------- */
+    // The last-pastor guard only counts __test__ people while TEST_MODE is on (see otherActivePastors_).
+    var pP1 = TEST_PREFIX + 'pP1', pP2 = TEST_PREFIX + 'pP2', pM1 = TEST_PREFIX + 'pM1', pM2 = TEST_PREFIX + 'pM2';
+    var pC = TEST_PREFIX + 'pC';
+    var emailP1 = TEST_PREFIX + 'pastor.p1@example.test';
+    var emailP1b = TEST_PREFIX + 'pastor.p1b@example.test';
+    var emailP2 = TEST_PREFIX + 'pastor.p2@example.test';
+    var emailM1 = TEST_PREFIX + 'member.m1@example.test';
+    var emailM2 = TEST_PREFIX + 'member.m2@example.test';
+    var emailM2b = TEST_PREFIX + 'member.m2b@example.test';
+    var emailN1 = TEST_PREFIX + 'new.n1@example.test';
+    var now2 = isoNow_();
+    [
+      { id: pP1, name: TEST_PREFIX + 'Pastor P1', email: emailP1, roles: 'pastor' },
+      { id: pP2, name: TEST_PREFIX + 'Pastor P2', email: emailP2, roles: 'pastor' },
+      { id: pM1, name: TEST_PREFIX + 'Member M1', email: emailM1, roles: '' },
+      { id: pM2, name: TEST_PREFIX + 'Member M2', email: emailM2, roles: 'design' }
+    ].forEach(function (p) {
+      p.active = true; p.assignmentEmails = true; p.createdAt = now2; p.updatedAt = now2;
+      appendRow_('People', p);
+    });
+    SpreadsheetApp.flush();
+    var tokP1 = signIn(emailP1).verify.token;
+    var tokP2 = signIn(emailP2).verify.token;
+    var tokM1 = signIn(emailM1).verify.token;
+    var tokM2 = signIn(emailM2).verify.token;
+    check('step 2 test people signed in', !!(tokP1 && tokP2 && tokM1 && tokM2));
+
+    // getHome on empty data.
+    var hEmpty = getHome_({ token: tokM1 });
+    check('getHome: no projects/tasks → zeros and null topProject',
+      hEmpty.ok && hEmpty.thisWeek.dueThisWeek === 0 && hEmpty.thisWeek.waiting === 0 && hEmpty.topProject === null &&
+      hEmpty.me.id === pM1 && hEmpty.areas.length === 1 && hEmpty.areas[0].key === 'projects' && hEmpty.device && !hEmpty.device.tokenHash, hEmpty);
+    check('getHome without a valid token → signed-out', getHome_({ token: 'nope' }).error === 'signed-out');
+
+    // getHome counts (Settings.timezone calendar days).
+    var today = todayIn_(hubTimezone_());
+    var day = function (n) { return addDaysYmd_(today, n); };
+    appendRow_('Projects', { id: TEST_PREFIX + 'proj1', title: TEST_PREFIX + 'Project 1', notes: '', ownerId: pM1,
+      dueDate: day(3), status: 'active', createdAt: now2, updatedAt: now2 });
+    appendRow_('Projects', { id: TEST_PREFIX + 'proj2', title: TEST_PREFIX + 'Project 2', notes: '', ownerId: pP1,
+      dueDate: day(1), status: 'archived', createdAt: now2, updatedAt: now2 });
+    var order = 0;
+    var task = function (id, proj, parent, status, due, opts) {
+      opts = opts || {};
+      appendRow_('Tasks', {
+        id: TEST_PREFIX + id, projectId: TEST_PREFIX + proj, parentId: parent ? TEST_PREFIX + parent : '',
+        title: TEST_PREFIX + id, notes: '', assigneeId: opts.assignee || pM1, notifiedAssigneeId: opts.assignee || pM1,
+        dueDate: due, status: status, order: ++order, doneAt: status === 'done' ? now2 : '',
+        deletedAt: opts.deleted ? now2 : '', createdAt: now2, updatedAt: now2
+      });
+    };
+    task('t1', 'proj1', '', 'open', day(2));       // due
+    task('t2', 'proj1', '', 'waiting', '');        // waiting, no date
+    task('t3', 'proj1', '', 'open', day(-5));      // overdue → due
+    task('t4', 'proj1', '', 'open', day(30));      // later
+    task('t5', 'proj1', '', 'done', day(0));       // done
+    task('t6', 'proj1', 't5', 'open', day(0));     // subtask of a done parent → not due
+    task('t7', 'proj1', 't1', 'open', day(1));     // subtask → due
+    task('t8', 'proj1', '', 'open', day(0), { deleted: true }); // soft-deleted
+    task('t9', 'proj2', '', 'open', day(0));       // archived project
+    task('t10', 'proj1', '', 'waiting', day(7));   // today+7 boundary → due and waiting
+    task('t11', 'proj1', '', 'open', day(8));      // later
+    task('t12', 'proj1', '', 'open', day(0), { assignee: pP2 }); // someone else's
+    SpreadsheetApp.flush();
+    var hM1 = getHome_({ token: tokM1 });
+    check('getHome dueThisWeek (open/waiting, ≤ today+7 incl. overdue, skips done-parent subtasks, deleted, archived)',
+      hM1.ok && hM1.thisWeek.dueThisWeek === 4, hM1.thisWeek);
+    check('getHome waiting count', hM1.ok && hM1.thisWeek.waiting === 2, hM1.thisWeek);
+    check('getHome topProject with top-level progress',
+      hM1.ok && hM1.topProject && hM1.topProject.id === TEST_PREFIX + 'proj1' && hM1.topProject.done === 1 &&
+      hM1.topProject.total === 8 && hM1.topProject.progress === 0.125 && hM1.topProject.dueDate === day(3), hM1.topProject);
+    var hM2 = getHome_({ token: tokM2 });
+    check('getHome hides projects the person is not in', hM2.ok && hM2.topProject === null &&
+      hM2.thisWeek.dueThisWeek === 0 && hM2.thisWeek.waiting === 0, hM2);
+
+    // Non-pastors are refused by every admin action.
+    var fSave = savePerson_({ token: tokM1, name: TEST_PREFIX + 'X', email: TEST_PREFIX + 'dup.x@example.test', roles: [] });
+    check('non-pastor savePerson refused (forbidden)', !fSave.ok && fSave.error === 'forbidden', fSave);
+    var fRole = savePerson_({ token: tokM1, id: pM1, name: TEST_PREFIX + 'Member M1', email: emailM1, roles: ['pastor'] });
+    var m1Row = findById_(readTable_('People').rows, pM1);
+    check('non-pastor changing roles refused, row unchanged', fRole.error === 'forbidden' && m1Row.roles === '', fRole);
+    var fOthers = [listPeopleAdmin_({ token: tokM1 }), deactivatePerson_({ token: tokM1, id: pM2 }),
+      revokeDevice_({ token: tokM1, deviceId: TEST_PREFIX + 'x' })];
+    check('non-pastor listPeopleAdmin / deactivatePerson / revokeDevice refused',
+      fOthers.every(function (r) { return !r.ok && r.error === 'forbidden'; }), fOthers);
+
+    // listPeopleAdmin (pastor).
+    var lp = listPeopleAdmin_({ token: tokP1 });
+    var lpM1 = lp.ok ? findById_(lp.people, pM1) : null;
+    var lpC = lp.ok ? findById_(lp.people, pC) : null;
+    check('listPeopleAdmin returns people with devices',
+      lp.ok && lpM1 && lpM1.devices.length >= 1 && typeof lpM1.devices[0].revoked === 'boolean' &&
+      !!lpM1.devices[0].createdAt && !!lpM1.devices[0].lastSeenAt && lpM1.email === emailM1, lpM1);
+    check('listPeopleAdmin includes inactive people, marked', lpC && lpC.active === false, lpC);
+    check('listPeopleAdmin email quota status',
+      lp.ok && typeof lp.emailQuota.remaining === 'number' && lp.emailQuota.warning === (lp.emailQuota.remaining < QUOTA_WARN_BELOW), lp.emailQuota);
+    var everyone = lp.ok ? lp.roleAreas.filter(function (r) { return r.role === null; })[0] : null;
+    check('listPeopleAdmin returns "What each role sees" from AREAS',
+      lp.ok && lp.roleAreas.length === ROLES.length + 1 && everyone && everyone.areas.length === 1 &&
+      lp.roleAreas[0].role === 'pastor' && lp.roleAreas[0].areas.length === AREAS.length, lp.roleAreas);
+    var lpJson = JSON.stringify(lp);
+    check('listPeopleAdmin never exposes token hashes', lpJson.indexOf('tokenHash') === -1 &&
+      readTable_('Devices').rows.every(function (d) { return !d.tokenHash || lpJson.indexOf(d.tokenHash) === -1; }));
+
+    // savePerson: add + validation.
+    var sNoName = savePerson_({ token: tokP1, name: '   ', email: emailN1, roles: [] });
+    var sBadRole = savePerson_({ token: tokP1, name: TEST_PREFIX + 'New N1', email: emailN1, roles: ['calendar', 'admin'] });
+    var sBadEmail = savePerson_({ token: tokP1, name: TEST_PREFIX + 'New N1', email: 'not-an-email', roles: [] });
+    check('savePerson validates name, email and roles',
+      sNoName.error === 'validation-error' && sBadRole.error === 'validation-error' && sBadEmail.error === 'validation-error',
+      [sNoName, sBadRole, sBadEmail]);
+    var sNew = savePerson_({ token: tokP1, name: '  ' + TEST_PREFIX + 'New   N1 ', email: '  ' + emailN1.toUpperCase() + ' ',
+      roles: ['calendar', 'calendar'] });
+    var n1Id = sNew.ok ? sNew.person.id : '';
+    check('savePerson adds a person (email normalized, roles deduped, active)',
+      sNew.ok && sNew.person.email === emailN1 && sNew.person.name === TEST_PREFIX + 'New N1' &&
+      sNew.person.roles.join(',') === 'calendar' && sNew.person.active === true, sNew);
+
+    // Duplicate emails (active row, inactive row, and on edit), case-insensitive.
+    var d1 = savePerson_({ token: tokP1, name: TEST_PREFIX + 'Dup', email: emailA.toUpperCase(), roles: [] });
+    var d2 = savePerson_({ token: tokP1, name: TEST_PREFIX + 'Dup', email: emailC, roles: [] });
+    var d3 = savePerson_({ token: tokP1, id: n1Id, name: TEST_PREFIX + 'New N1', email: emailM2, roles: ['calendar'] });
+    check('duplicate email rejected (active row)', d1.error === 'validation-error', d1);
+    check('duplicate email rejected (inactive row)', d2.error === 'validation-error', d2);
+    check('duplicate email rejected on edit', d3.error === 'validation-error', d3);
+    check('no duplicate rows written', readTable_('People').rows.filter(function (r) {
+      return normEmail_(r.email) === emailA;
+    }).length === 1);
+    var nLogs = readTable_('Log').rows.filter(function (r) { return r.targetId === n1Id; });
+    check('savePerson logged as targetType person, no email in detail', nLogs.length >= 1 && nLogs.every(function (r) {
+      return r.targetType === 'person' && r.actorId === pP1 && r.detail.indexOf('@') === -1;
+    }), nLogs);
+    check('savePerson on unknown id → not-found',
+      savePerson_({ token: tokP1, id: TEST_PREFIX + 'ghost', name: 'x', email: TEST_PREFIX + 'dup.x@example.test', roles: [] }).error === 'not-found');
+
+    // updatePreferences: only ever the caller's own row.
+    var up = updatePreferences_({ token: tokM1, id: pM2, personId: pM2, assignmentEmails: false });
+    var rowsNow = readTable_('People').rows;
+    check('updatePreferences cannot change another person\'s setting',
+      up.ok && up.me.id === pM1 && up.me.assignmentEmails === false &&
+      bool_(findById_(rowsNow, pM1).assignmentEmails) === false && bool_(findById_(rowsNow, pM2).assignmentEmails) === true, up);
+    var upBad = updatePreferences_({ token: tokM1, assignmentEmails: 'false' });
+    check('updatePreferences requires a boolean', upBad.error === 'validation-error', upBad);
+    var upBack = updatePreferences_({ token: tokM1, assignmentEmails: true });
+    check('updatePreferences turns emails back on', upBack.ok && upBack.me.assignmentEmails === true, upBack);
+
+    // Last-pastor guard.
+    var demoteP2 = savePerson_({ token: tokP2, id: pP2, name: TEST_PREFIX + 'Pastor P2', email: emailP2, roles: [] });
+    check('pastor may self-demote while another active pastor remains', demoteP2.ok, demoteP2);
+    check('demoted pastor loses admin access immediately', listPeopleAdmin_({ token: tokP2 }).error === 'forbidden');
+    var demoteP1 = savePerson_({ token: tokP1, id: pP1, name: TEST_PREFIX + 'Pastor P1', email: emailP1, roles: ['elder'] });
+    check('last-pastor self-demotion refused (cannot-remove-last-pastor)', demoteP1.error === 'cannot-remove-last-pastor', demoteP1);
+    var offP1 = savePerson_({ token: tokP1, id: pP1, name: TEST_PREFIX + 'Pastor P1', email: emailP1, roles: ['pastor'], active: false });
+    var deactP1 = deactivatePerson_({ token: tokP1, id: pP1 });
+    var deactP1Prev = deactivatePerson_({ token: tokP1, id: pP1, preview: true });
+    check('last pastor cannot be deactivated (savePerson, deactivatePerson, preview)',
+      offP1.error === 'cannot-remove-last-pastor' && deactP1.error === 'cannot-remove-last-pastor' &&
+      deactP1Prev.error === 'cannot-remove-last-pastor', [offP1, deactP1, deactP1Prev]);
+    var p1Row = findById_(readTable_('People').rows, pP1);
+    check('last pastor row unchanged', bool_(p1Row.active) && p1Row.roles === 'pastor', p1Row);
+
+    // Email edit: invalidates pending codes, revokes devices.
+    var pend = requestCode_({ email: emailM2 });
+    var hashM2 = hmac_('email:' + emailM2);
+    var unusedM2 = function () {
+      return readTable_('Codes').rows.filter(function (r) { return r.emailHash === hashM2 && !r.usedAt; }).length;
+    };
+    var pendingBefore = unusedM2();
+    var eM2 = savePerson_({ token: tokP1, id: pM2, name: TEST_PREFIX + 'Member M2', email: emailM2b, roles: ['design'] });
+    check('email edit invalidates pending codes', pend.ok && pendingBefore === 1 && eM2.ok && unusedM2() === 0,
+      { pend: pend, before: pendingBefore, edit: eM2 });
+    check('email edit revokes the person\'s devices', me_({ token: tokM2 }).error === 'signed-out');
+    advance(CODE_RESEND_COOLDOWN_MS + 1000);
+    var tokP1Other = signIn(emailP1).verify.token;
+    var eP1 = savePerson_({ token: tokP1, id: pP1, name: TEST_PREFIX + 'Pastor P1', email: emailP1b, roles: ['pastor'] });
+    check('own email edit keeps this device and revokes other devices',
+      eP1.ok && me_({ token: tokP1 }).ok && me_({ token: tokP1Other }).error === 'signed-out', eP1);
+
+    // deactivatePerson.
+    var prev = deactivatePerson_({ token: tokP1, id: pM1, preview: true });
+    check('deactivate preview returns counts and changes nothing',
+      prev.ok && prev.preview === true && prev.activeOwnedProjects === 1 && prev.openAssignedTasks === 8 && me_({ token: tokM1 }).ok, prev);
+    var dM1 = deactivatePerson_({ token: tokP1, id: pM1 });
+    check('deactivatePerson returns {activeOwnedProjects, openAssignedTasks}',
+      dM1.ok && dM1.activeOwnedProjects === 1 && dM1.openAssignedTasks === 8, dM1);
+    var m1After = findById_(readTable_('People').rows, pM1);
+    check('deactivated person row kept with active FALSE', m1After && !bool_(m1After.active), m1After);
+    check('deactivation revokes all devices immediately', me_({ token: tokM1 }).error === 'signed-out' &&
+      readTable_('Devices').rows.filter(function (d) { return d.personId === pM1; }).every(function (d) { return bool_(d.revoked); }));
+    check('deactivatePerson on unknown id → not-found', deactivatePerson_({ token: tokP1, id: TEST_PREFIX + 'ghost' }).error === 'not-found');
+
+    // revokeDevice.
+    var tokN1 = signIn(emailN1).verify.token;
+    var devN1 = readTable_('Devices').rows.filter(function (d) { return d.personId === n1Id && !bool_(d.revoked); })[0];
+    var rv = devN1 ? revokeDevice_({ token: tokP1, deviceId: devN1.id }) : { ok: false, error: 'no device' };
+    check('revokeDevice signs that device out', !!tokN1 && rv.ok && rv.device.revoked === true && me_({ token: tokN1 }).error === 'signed-out', rv);
+    var rvLogs = devN1 ? readTable_('Log').rows.filter(function (r) { return r.targetId === devN1.id; }) : [];
+    check('revokeDevice logged as targetType device', rvLogs.length === 1 && rvLogs[0].targetType === 'device' &&
+      rvLogs[0].affectedPersonId === n1Id, rvLogs);
+    check('revokeDevice on unknown id → not-found', revokeDevice_({ token: tokP1, deviceId: TEST_PREFIX + 'ghost' }).error === 'not-found');
+
     // Safety: no real mail was sent.
     check('all emails captured in TEST_MODE', sentEmails.every(function (m) { return m.to.indexOf(TEST_PREFIX) === 0; }));
   } catch (err) {
@@ -883,7 +1561,7 @@ function runTests() {
   return summary;
 }
 
-/** Removes every __test__ row from People, Codes, Devices and Log. */
+/** Removes every __test__ row from People, Codes, Devices, Log, Projects and Tasks. */
 function cleanupTestData_() {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(30000)) throw new Error('cleanupTestData_: busy');
@@ -892,19 +1570,26 @@ function cleanupTestData_() {
     var testIds = {};
     var testEmailHashes = {};
     people.rows.forEach(function (r) {
-      if (r.id.indexOf(TEST_PREFIX) === 0 || normEmail_(r.email).indexOf(TEST_PREFIX) === 0) testIds[r.id] = true;
+      if (isTestPerson_(r)) {
+        testIds[r.id] = true;
+        testEmailHashes[hmac_('email:' + normEmail_(r.email))] = true;
+      }
     });
-    ['member.a', 'member.b', 'pastor.c', 'member.d', 'nobody', 'inj'].forEach(function (n) {
+    ['member.a', 'member.b', 'pastor.c', 'member.d', 'nobody', 'inj',
+     'pastor.p1', 'pastor.p1b', 'pastor.p2', 'member.m1', 'member.m2', 'member.m2b', 'new.n1', 'dup.x'].forEach(function (n) {
       testEmailHashes[hmac_('email:' + TEST_PREFIX + n + '@example.test')] = true;
     });
+    var isTest = function (v) { return String(v).indexOf(TEST_PREFIX) === 0 || !!testIds[v]; };
     deleteWhere_('People', function (r) { return !!testIds[r.id]; });
     deleteWhere_('Codes', function (r) { return !!testEmailHashes[r.emailHash]; });
     deleteWhere_('Devices', function (r) {
-      return r.personId.indexOf(TEST_PREFIX) === 0 || r.label.indexOf(TEST_PREFIX) === 0;
+      return isTest(r.personId) || r.label.indexOf(TEST_PREFIX) === 0;
     });
     deleteWhere_('Log', function (r) {
-      return r.actorId.indexOf(TEST_PREFIX) === 0 || r.targetId.indexOf(TEST_PREFIX) === 0;
+      return isTest(r.actorId) || isTest(r.targetId) || isTest(r.affectedPersonId);
     });
+    deleteWhere_('Tasks', function (r) { return r.id.indexOf(TEST_PREFIX) === 0 || r.projectId.indexOf(TEST_PREFIX) === 0; });
+    deleteWhere_('Projects', function (r) { return r.id.indexOf(TEST_PREFIX) === 0; });
   } finally {
     try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
   }

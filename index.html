@@ -16,14 +16,14 @@
 </head>
 <body>
 <div class="app">
-  <header class="top">
+  <header class="top" id="topBar">
     <div class="brandmark">
       <span class="cmark" aria-hidden="true">
         <svg viewBox="0 0 512 512" focusable="false"><rect width="512" height="512" rx="112" fill="#1d4a3f"/><g fill="none" stroke="#eef4f1" stroke-width="22" stroke-linejoin="round"><rect x="132" y="132" width="104" height="104" rx="28"/><rect x="276" y="132" width="104" height="104" rx="28"/><rect x="132" y="276" width="104" height="104" rx="28"/><rect x="276" y="276" width="104" height="104" rx="28"/></g></svg>
       </span>
       <p class="eyebrow">Trinity · Team Hub</p>
     </div>
-    <span class="avatar" id="avatar" aria-hidden="true">·</span>
+    <button class="avatar" type="button" id="avatar" aria-label="Me" disabled>·</button>
   </header>
 
   <main id="main" class="stack">
@@ -96,18 +96,221 @@
       </div>
     </section>
 
-    <!-- Bare home (Step 1) -->
+    <!-- Home (Step 2) -->
     <section id="viewHome" class="stack" hidden>
-      <div class="card welcome-card">
-        <h1>Welcome, <em id="homeFirst"></em></h1>
-        <p class="lede muted" id="signedInAs"></p>
-        <div class="pills" id="rolePills"></div>
+      <div id="homeSkel" class="stack" aria-busy="true" aria-label="Loading your home screen">
+        <div class="card skel-card"><span class="skel h32 w60"></span><span class="skel w40"></span></div>
+        <div class="card brand skel-card on-brand"><span class="skel w40"></span><span class="skel w80"></span><span class="skel h8"></span><span class="skel w60"></span></div>
+        <span class="skel w40 skel-label"></span>
+        <div class="areas">
+          <div class="area skel-tile"><span class="skel tile-skel"></span><span class="skel w80"></span></div>
+          <div class="area skel-tile"><span class="skel tile-skel"></span><span class="skel w60"></span></div>
+          <div class="area skel-tile"><span class="skel tile-skel"></span><span class="skel w80"></span></div>
+          <div class="area skel-tile"><span class="skel tile-skel"></span><span class="skel w60"></span></div>
+        </div>
       </div>
+
+      <div id="homeBody" class="stack" hidden>
+        <div class="card welcome-card">
+          <h1>Welcome, <em id="homeFirst"></em></h1>
+          <div class="pills" id="rolePills"></div>
+        </div>
+
+        <div class="card brand week" id="weekCard">
+          <p class="eyebrow">This week</p>
+          <p class="week-line" id="weekLine"></p>
+          <div id="weekProject">
+            <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" id="weekBarWrap"><i id="weekBar"></i></div>
+            <p class="week-sub" id="weekSub"></p>
+          </div>
+          <p class="week-sub" id="weekEmpty" hidden>No active projects yet. Your top project shows here once there is one.</p>
+        </div>
+
+        <p class="label">Your areas</p>
+        <div class="areas" id="areaGrid"></div>
+        <div class="hintcard" id="areasHint" hidden>
+          <svg class="ico brand-stroke" aria-hidden="true" focusable="false"><use href="#i-info"/></svg>
+          <span>You see the areas for your teams. New areas show up here when a pastor adds you to a team.</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Projects (placeholder until Step 3) -->
+    <section id="viewProjects" class="stack" hidden>
+      <div class="titlebar"><h2>Projects</h2></div>
+      <div class="empty">
+        <span class="tile"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-projects"/></svg></span>
+        <p class="empty-title">Projects arrive in Step 3</p>
+        <p class="small">Projects, tasks and assignments are the next part of the build. They will show up here.</p>
+      </div>
+    </section>
+
+    <!-- Updates (placeholder until Step 3) -->
+    <section id="viewUpdates" class="stack" hidden>
+      <div class="titlebar"><h2>Updates</h2></div>
+      <div class="empty">
+        <span class="tile"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-updates"/></svg></span>
+        <p class="empty-title">Updates arrive in Step 3</p>
+        <p class="small">Recent project and task changes will be listed here once Projects are built.</p>
+      </div>
+    </section>
+
+    <!-- Me -->
+    <section id="viewMe" class="stack" hidden>
+      <div class="titlebar"><h2>Me</h2></div>
+      <div class="card">
+        <div class="row">
+          <span class="ini lg brand" id="meIni" aria-hidden="true"></span>
+          <div class="grow">
+            <p class="me-name" id="meName"></p>
+            <p class="small muted ellip" id="meEmail"></p>
+          </div>
+        </div>
+        <div class="pills" id="mePills"></div>
+      </div>
+
+      <div class="card settings">
+        <label class="setting" for="prefEmails" id="prefRow">
+          <span class="grow">
+            <span class="name">Assignment emails</span>
+            <span class="sub" id="prefSub">Email me when a task is assigned to me.</span>
+          </span>
+          <input class="switch" type="checkbox" role="switch" id="prefEmails">
+        </label>
+        <div class="setting">
+          <span class="grow">
+            <span class="name">This device</span>
+            <span class="sub" id="meDevice"></span>
+          </span>
+          <svg class="ico muted-stroke" aria-hidden="true" focusable="false"><use href="#i-phone"/></svg>
+        </div>
+      </div>
+
+      <a class="card linkrow" href="#people" id="peopleLink" hidden>
+        <span class="tile sm"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-people"/></svg></span>
+        <span class="grow">
+          <span class="name">People and roles</span>
+          <span class="sub">Add people, set roles, sign out devices</span>
+        </span>
+        <svg class="ico chev" aria-hidden="true" focusable="false"><use href="#i-chev"/></svg>
+      </a>
+
       <button class="btn sage block" type="button" id="signOutBtn"><span class="btn-label">Sign out</span></button>
+    </section>
+
+    <!-- People and roles (pastors only; the server refuses everyone else too) -->
+    <section id="viewPeople" class="stack" hidden>
+      <div class="titlebar">
+        <a class="icon-btn" href="#me" aria-label="Back to Me"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
+        <h2>People and roles</h2>
+        <button class="icon-btn primary" type="button" id="addPersonBtn" aria-label="Add person"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg></button>
+      </div>
+
+      <div class="hintcard warn" id="quotaBanner" role="status" hidden>
+        <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-warn"/></svg>
+        <span id="quotaText"></span>
+      </div>
+
+      <div class="card list-card skel-card" id="peopleSkel" aria-busy="true" aria-label="Loading people">
+        <div class="row skel-row"><span class="skel round40"></span><span class="grow skel-lines"><span class="skel w40"></span><span class="skel w60"></span></span></div>
+        <div class="row skel-row"><span class="skel round40"></span><span class="grow skel-lines"><span class="skel w60"></span><span class="skel w40"></span></span></div>
+        <div class="row skel-row"><span class="skel round40"></span><span class="grow skel-lines"><span class="skel w40"></span><span class="skel w60"></span></span></div>
+      </div>
+      <div class="card list-card" id="peopleList" hidden></div>
+
+      <p class="label" id="roleSeesLabel" hidden>What each role sees</p>
+      <div class="card list-card" id="roleSees" hidden></div>
+      <p class="tiny muted">Only pastors can change roles. Role changes apply the next time that person opens the app.</p>
     </section>
   </main>
 </div>
 
+<!-- Bottom tab bar (signed in only) -->
+<nav class="tabbar" id="tabbar" aria-label="Sections" hidden>
+  <a href="#home" data-tab="home"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-home"/></svg>Home</a>
+  <a href="#projects" data-tab="projects"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-projects"/></svg>Projects</a>
+  <a href="#updates" data-tab="updates"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-updates"/></svg>Updates</a>
+  <a href="#me" data-tab="me"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-me"/></svg>Me</a>
+</nav>
+
+<!-- Bottom sheets -->
+<div class="scrim" id="scrim" hidden></div>
+
+<section class="sheet" id="personSheet" role="dialog" aria-modal="true" aria-labelledby="personSheetTitle" hidden>
+  <div class="grab" aria-hidden="true"></div>
+  <div class="row between sheet-head">
+    <h2 id="personSheetTitle">Edit person</h2>
+    <button class="btn ghost sm" type="button" data-close>Close</button>
+  </div>
+  <form id="personForm" novalidate>
+    <label class="field"><span>Name</span>
+      <input class="input" id="pfName" name="name" type="text" maxlength="80" autocomplete="off" required>
+    </label>
+    <label class="field"><span>Email</span>
+      <input class="input" id="pfEmail" name="email" type="email" inputmode="email" autocomplete="off"
+             autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="254" required>
+    </label>
+    <fieldset class="field roles-field">
+      <legend>Roles</legend>
+      <label class="check"><input type="checkbox" name="role" value="pastor"> Pastor</label>
+      <label class="check"><input type="checkbox" name="role" value="elder"> Elder</label>
+      <label class="check"><input type="checkbox" name="role" value="group_leader"> Group leader</label>
+      <label class="check"><input type="checkbox" name="role" value="design"> Design team</label>
+      <label class="check"><input type="checkbox" name="role" value="calendar"> Calendar team</label>
+      <p class="hint">No roles = Projects only. Pastors can manage people and roles.</p>
+    </fieldset>
+    <p class="err" id="pfErr" role="alert"></p>
+    <button class="btn primary block" type="submit" id="pfSave"><span class="btn-label">Save</span></button>
+  </form>
+
+  <div id="pfExisting" hidden>
+    <hr class="soft">
+    <p class="field-label">Status</p>
+    <div class="row between">
+      <span class="pill" id="pfStatus"></span>
+      <button class="btn danger sm" type="button" id="pfDeactivate"><span class="btn-label">Deactivate</span></button>
+      <button class="btn sage sm" type="button" id="pfReactivate"><span class="btn-label">Reactivate</span></button>
+    </div>
+    <p class="hint" id="pfStatusHint"></p>
+    <hr class="soft">
+    <p class="field-label">Devices</p>
+    <ul class="devices" id="pfDevices"></ul>
+  </div>
+</section>
+
+<section class="sheet confirm" id="confirmSheet" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmText" hidden>
+  <div class="grab" aria-hidden="true"></div>
+  <h2 id="confirmTitle"></h2>
+  <p class="muted" id="confirmText"></p>
+  <ul class="confirm-list" id="confirmList"></ul>
+  <p class="err" id="confirmErr" role="alert"></p>
+  <div class="sheet-actions">
+    <button class="btn sage" type="button" id="confirmCancel">Cancel</button>
+    <button class="btn danger" type="button" id="confirmOk"><span class="btn-label">Confirm</span></button>
+  </div>
+</section>
+
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<!-- Icon sprite (static, no user data). Paths from docs/design-reference/. -->
+<svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="i-projects" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 9l1.5 1.5L12 8"/><path d="M14 9.5h3"/><path d="M8 15l1.5 1.5L12 14"/><path d="M14 15.5h3"/></symbol>
+  <symbol id="i-updates" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/></symbol>
+  <symbol id="i-me" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/></symbol>
+  <symbol id="i-shepherding" viewBox="0 0 24 24"><path d="M9 21V8.5a4 4 0 1 1 8 0v1.5"/><path d="M17 10a1.5 1.5 0 0 1-3 0"/><path d="M6 21h6"/></symbol>
+  <symbol id="i-community_groups" viewBox="0 0 24 24"><rect x="3.5" y="11" width="17" height="5.5" rx="1.8"/><rect x="5" y="7.5" width="14" height="4.5" rx="1.8"/><path d="M12 8.5v3"/><path d="M6.5 16.5v2.5"/><path d="M17.5 16.5v2.5"/></symbol>
+  <symbol id="i-design_requests" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18c1 0 1.6-.7 1.6-1.6 0-1.3-1.1-1.4-1.1-2.6 0-1 .8-1.6 1.8-1.6H17a4 4 0 0 0 4-4C21 6.8 17 3 12 3z"/><circle cx="7.5" cy="11.5" r="1"/><circle cx="10.5" cy="7.5" r="1"/><circle cx="15" cy="7.5" r="1"/></symbol>
+  <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 10h17"/><path d="M8 3v4"/><path d="M16 3v4"/></symbol>
+  <symbol id="i-journey_class" viewBox="0 0 24 24"><path d="M3.5 6.5l5.5-2 6 2 5.5-2v13l-5.5 2-6-2-5.5 2z"/><path d="M9 4.5v13"/><path d="M15 6.5v13"/></symbol>
+  <symbol id="i-area" viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="M5 12h14"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.5v.5"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/><path d="M12 10v4"/><path d="M12 17v.5"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="3"/><path d="M10.5 18.5h3"/></symbol>
+  <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.5 3.3-5.5 6.5-5.5s5.7 2 6.5 5.5"/><path d="M15.5 4.8a3.5 3.5 0 0 1 0 6.4"/><path d="M17.5 14.8c2 .7 3.4 2.4 4 5.2"/></symbol>
+</svg>
 </body>
 </html>
