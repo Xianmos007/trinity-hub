@@ -859,17 +859,125 @@ All with `projectId` set. `detail` = `;`-separated tokens, then `title=…` last
 | `task.status` | `task` | `subtask`, `status=…` |
 | `task.delete` | `task` | `subtask`, `subtasks=n` (cascade) |
 
+## Part 2: Community Groups (Cristian, Dec 10, 2026)
+
+The old Community Groups app moves into the hub as the `community_groups` area (`AREAS` state is now `built`). Hub
+emailed-code sign-in only (the old name + code sign-in is not carried over). Three rules from Cristian are built into the data,
+the actions, the import and the UI:
+
+1. **No interactive lessons.** No lesson / quiz / progress actions or tabs. Old lesson text can only become read-only guide
+   pages (`CgGuide` kind `page`).
+2. **Admin status and group membership are separate.** Roles (`elder`, `group_leader`) only open the area. Being *in* a group
+   is only ever an explicit `CgMembers` row created by an elder with `cgSaveMember`. `savePerson` never creates one, creating a
+   group never makes the creator a member, and the import never creates one. "My group" = a live group the caller has a
+   `CgMembers` row in. An elder may lead a group, be a plain participant (`teamRole: "member"`), or be in no group; an elder
+   viewing a group they are not in gets `group.label` = the group's own name, `mine: false` (the client shows "Admin view").
+3. **Elders add, edit and remove groups anytime** (name, meets, area). Removal = archive (soft, `archivedAt`) with a confirm
+   step; no people, families, assignments, placements or guests are deleted. There is no fixed group list or count anywhere.
+   A new group starts empty.
+
+### Sheet tabs (new; created by `setupCommunityGroups()`, or lazily by `ensureTab_` on first use)
+
+| Tab | Columns |
+|---|---|
+| `CgGroups` | id, name, meets, area, order, createdBy, createdAt, updatedAt, archivedAt, legacyId |
+| `CgMembers` | id, groupId, personId, teamRole, createdBy, createdAt, updatedAt, removedAt |
+| `CgHouseholds` | id, kind (`family`/`person`), lastName, status, ownHousehold, adultChild, fromHousehold, createdAt, updatedAt, removedAt, legacyId |
+| `CgHouseholdPeople` | id, householdId, name, isChild, age, phone, email, order, createdAt, updatedAt, removedAt, legacyId |
+| `CgPlacements` | id, householdId, groupId, status, addedBy, addedByName, createdAt, updatedAt, removedAt, legacyId |
+| `CgGuests` | id, groupId, name, contact, area, sunday, usher, note, status, loggedBy, loggedByName, createdAt, updatedAt, deletedAt, legacyId |
+| `CgGuide` | id, kind (`page`/`link`), title, subtitle, body, url, note, featured, order, createdBy, createdAt, updatedAt, deletedAt, legacyId |
+| `CgLegacyLeaders` | legacyId, name, groupId, groupName, teamRole, wasAdmin, note, importedAt (import checklist only; never read by the app) |
+
+`CgGuide.body` cells may hold up to 20,000 characters (`CELL_MAX`); every other cell keeps the 2,000 cap. All writes go
+through `safeCell_`. `CgHouseholds` / `CgHouseholdPeople` are the church list (the old app's Planning Center pool): they are
+filled and refreshed only by the import; the app has no action that edits them.
+
+Values: `teamRole` = `leader` | `support` | `connector` | `member` (member = plain participant). Placement `status` =
+`committed` | `reached` | `notnow` (new placements start `reached`). Guest `status` = `new` | `reached` | `came`.
+
+### Permissions (every action: authenticate → active person → area role → tabs ensured)
+
+| Who | Can |
+|---|---|
+| No `elder` / `group_leader` role | nothing (`forbidden`, "Community Groups is for elders and group leaders.") |
+| `group_leader` (or `elder`) with a `CgMembers` row | see and work in **their** groups: families (place, status, remove), new guests (add, edit, delete); a `teamRole: "leader"` may edit their group's name / meets / area; read the guide |
+| `group_leader` with no assignment | the area opens, with no groups ("You haven't been assigned to a group yet") and the guide |
+| `elder` | everything above for **every** live group, plus: add / archive / restore groups, assign and remove team members, hand a guest to another group, edit the guide, `cgAdmin` |
+
+### Shapes
+
+Group summary: `{id, name, meets, area, order, archived, archivedAt, team: [{id, personId, name, active, teamRole}],
+counts: {committed, reached, notnow, newGuests}, mine, myTeamRole, canEditDetails, label}` — `label` is `"My group"` only
+when `mine`; otherwise the group's name.
+
+Household (picker, names only): `{id, kind, name ("Sample family" / person's name), sub, people: [{name, child, age}],
+placement: null | {placementId, groupId, groupName, here, status}}`. In the group screen each person also has `phone` and
+`email`. Guest: `{id, groupId, groupName, name, contact, area, sunday, usher, note, status, loggedByName, createdAt,
+updatedAt}`. Guide item: `{id, kind, title, subtitle, note, featured, order, createdAt, updatedAt}` plus `body` (page) or
+`url` + `needsLink` (link).
+
+### Actions
+
+| Action | Who | Request → response |
+|---|---|---|
+| `cgOverview` | area | `{token}` → `{isAdmin, myGroups: [summary], groups: [summary] (elders: every live group; others: = myGroups), featured: guide link \| null, guidePages}` |
+| `cgGetGroup` | member of the group, elder | `{token, groupId}` → `{group, placements: [{id, householdId, status, addedByName, addedAt, updatedAt, household}], guests, isAdmin}`. Not a member → `forbidden`; archived/unknown → `not-found` |
+| `cgListHouseholds` | member, elder | `{token, groupId}` → `{groupId, groupName, households, total, available}` (available first; no phone/email) |
+| `cgPlace` | member, elder | `{token, groupId, householdId}` → group detail + `placementId`. Already in another live group → `validation-error` "Already in …" |
+| `cgUpdatePlacement` | member, elder | `{token, id, status}` or `{token, id, remove: true}` (soft `removedAt`) → group detail |
+| `cgSaveGuest` | member, elder | `{token, id?, groupId, name (≤80, required), contact? (≤120), area?, sunday? (YYYY-MM-DD or ""), usher?, note? (≤500), status?}` → group detail + `guest`. Changing `groupId` on an existing guest: elders only |
+| `cgDeleteGuest` | member, elder | `{token, id}` → group detail + `id` (soft `deletedAt`) |
+| `cgSaveGroup` | create: elder; edit: elder or the group's `leader` | `{token, id?, name (≤60, required, unique among live groups), meets?, area?}` → `{group}`. Creating adds **no** membership |
+| `cgArchiveGroup` | elder | `{token, id, archived: true \| false}` → `{group, released}`. Restore refuses if a live group has the same name; families placed elsewhere meanwhile stay there (`released` = how many of this group's placements were let go) |
+| `cgSaveMember` | elder | `{token, groupId, personId (active), teamRole}` → `{member, hasAreaRole}` (one row per person per group; re-saving changes the role). Roles are not touched |
+| `cgRemoveMember` | elder | `{token, id}` → `{id}` (soft `removedAt`) |
+| `cgListGuide` | area | `{token}` → `{pages, links, canEdit}`; links that still need a link (old uploads) only for elders |
+| `cgSaveGuide` | elder | `{token, id?, kind (create), title (≤120), …}` page: `body` (≤20,000, required), `subtitle?`, `order?` (1–9999); link: `url` (https only, ≤500), `note?`, `featured?` → `{item}`. Kind can't change |
+| `cgDeleteGuide` | elder | `{token, id}` → `{id}` (soft `deletedAt`) |
+| `cgAdmin` | elder | `{token}` → `{groups (live by order, then archived), members, people: [{id, name, groupLeader, elder}] (active, no emails), unassignedLeaders, guests (all live groups, with groupName), households: {total, unplaced}}` |
+
+Archiving a group: it leaves `cgOverview`, `cgGetGroup` (`not-found`) and every `myGroups`; its placements stop counting,
+so its families show as free in the picker. Its `CgMembers`, `CgPlacements` and `CgGuests` rows are kept as they are.
+
+### Log actions (targetType `cg`; `getUpdates` never shows them)
+
+`cg.group.add`, `cg.group.update`, `cg.group.archive`, `cg.group.restore` (`name=…`), `cg.member.add`,
+`cg.member.update` (`group=…; teamRole=…`, affectedPersonId = the person), `cg.member.remove`, `cg.place`, `cg.status`,
+`cg.unplace` (`group=…`), `cg.guest.add`, `cg.guest.update`, `cg.guest.delete` (`group=…`), `cg.guide.add`,
+`cg.guide.update` (`kind=…; title=…`), `cg.guide.delete`. Details never contain family, guest or congregant names, phone
+numbers or emails.
+
+### Setup and import (run from the Apps Script editor)
+
+- `setupCommunityGroups()`: creates the 8 tabs with headers; idempotent (existing tabs and rows untouched).
+- Script Property **`CG_IMPORT_SHEET_ID`** = the old Community Groups Sheet's ID. It is set by Cristian at run time and never
+  stored in the repo.
+- `importCommunityGroups()`: reads every tab of the old Sheet and matches tabs and columns by **header name** (lower-case,
+  letters and digits only). It accepts one tab per collection with flat columns, an `id` + JSON `data` column, or one shared
+  tab with a `collection` column. Unknown columns and tabs are skipped and logged. Upserts use a stable hub id
+  (`prefix-` + SHA-256 of the old id) and keep the old id in `legacyId`. A row edited in the hub since the import
+  (`updatedAt ≠ createdAt`) is kept. Archived, removed and deleted rows are never brought back. The church list is always
+  refreshed. One summary line is logged per tab (read / added / updated / unchanged / kept / skipped). Mapping:
+  groups → `CgGroups`; pool → `CgHouseholds` + `CgHouseholdPeople`; placements (keyed by the family's pool id) →
+  `CgPlacements`; guests → `CgGuests`; materials → `CgGuide` links (old uploads → `url: ""`, flagged "Needs a link");
+  lessons → `CgGuide` pages (title, sub, body, order only; quiz, minutes and progress dropped and logged); leaders →
+  `CgLegacyLeaders` only, as a checklist. **No memberships, People rows or roles are created, and no sign-in codes are
+  copied.** A leader flagged admin *and* in a group is marked "Ambiguous" and counted in an ATTENTION line.
+
 ## Client routes
 
-Hash routes: `#home`, `#projects`, `#project/{id}`, `#updates`, `#me`, `#people`, `#design`, `#calendar`. Any unknown
+Hash routes: `#home`, `#projects`, `#project/{id}`, `#updates`, `#me`, `#people`, `#design`, `#calendar`, and (Part 2)
+`#groups`, `#group/{id}`, `#guide`, `#guide/{id}`, `#groups-admin`. The Community Groups routes need the
+`community_groups` area; `#groups-admin` sends non-elders to `#groups`; `#group` with no id shows `#groups`. Any unknown
 hash shows Home. The hash is not rewritten while signed out, so `#project/{id}` (the assignment email link) survives
 sign-in and opens the project afterwards. Guards (the server refuses anyway):
 - `#people`: people who aren't elders are redirected to `#me`.
 - `#projects`, `#project/{id}`, `#updates`, `#design`, `#calendar`: redirected to `#home` unless `areas` includes
   `projects`, `projects`, `updates`, `design_requests`, `calendar` respectively. `#project` with no id shows `#projects`.
 
-The Projects and Updates tabs in the bottom bar are drawn only when `areas` includes them. Home tiles: Projects, Design requests
-and Calendar are live when present; the rest are "Coming soon". The This week card's top project links to `#project/{id}`.
+The Projects and Updates tabs in the bottom bar are drawn only when `areas` includes them. Home tiles: Projects, Design requests,
+Calendar and Community Groups are live when present; the rest are "Coming soon". The This week card's top project links to `#project/{id}`.
 
 Step 3 screens: Projects list (Mine / All (elders) / Done segments, + for elders, cards with due date, owner, progress bar,
 avatar stack and "x of y"), project detail (dark header with owner, people count, progress and Edit for owner/elders; task
@@ -929,6 +1037,21 @@ subtasks under "Greeters and ushers"; `&as=design` / `&as=calendar` are uninvite
 reset on reload, so the invitation itself is checked by runTests and on the phone). Other switches:
 `&empty=1` (empty lists, empty Updates, empty This week), `&fail=status` (`updateTaskStatus` answers `busy` to see the
 optimistic check revert + toast), `&quota=low` (assignment emails come back `paused`).
+
+Part 2 additions: in-memory fixtures for all 15 Community Groups actions with the server's rules. The data is three
+placeholder groups (Northside, Riverside, Hillcrest), six placeholder families/people with `555-01xx` numbers and
+`@example.org` emails, four placements, three guests, three guide pages (using every Markdown mark the reader supports) and
+three materials, one of which needs a link. Screens: `&screen=groups`, `&screen=group` (Northside; `&group=mock-group-2`
+etc.), `&screen=guide`, `&screen=guidepage` (first page; `&page=mock-guide-2` etc.), `&screen=groups-admin`. Personas:
+
+- `&as=elder` (default, Lead Elder) is in **no** group: no My group, admin view of every group, "Admin view" eyebrow.
+- `&as=elder2` (Sample Elder) leads Riverside: My group = Riverside, admin view elsewhere.
+- `&as=leader` (Group Leader) leads Northside and sees only it; there is no Admin link.
+- `&as=calendar` has the group_leader role but no group: the "not assigned yet" hint shows.
+- `&as=member` / `&as=design` have no area role, so there is no tile.
+
+Team Member is assigned to Northside as connector without an area role, so Groups admin › Leaders shows the
+"No area role" pill. `&empty=1` empties groups, assignments, placements and guests.
 
 ## Tests (`runTests()` in gas/Code.gs)
 
@@ -1030,3 +1153,64 @@ project's project/task rows, newest first, assignment item names actor and assig
 projects and never admin/design/event rows · Log rows carry `projectId`, no notes or emails in `detail` · archiving hides
 the project from lists and Updates and ends the invitation; elders can still open it, others can't, its tasks are frozen
 · every captured email went to a `__test__` address.
+
+Part 2 (Community Groups) cases. These are implemented but have not been run yet: run `runTests()` after the redeploy.
+The `__test__` people are elder E1 (no group), elder E2 (leads G2), elder E3 (plain member of G3), leader L1 (G1), support
+L2 (G2), a person who becomes group_leader with no group, a no-role person and an inactive person. Live `Cg*` rows may
+exist, so every check is relative to `__test__` rows. Cases:
+
+- **Access.** Signed out → `signed-out`. No area role → `forbidden` on every action. Area in `me` only with elder / group_leader. No lesson/quiz actions or tabs exist.
+- **Roles never create memberships.** `savePerson` granting group_leader, and granting elder, creates **no** `CgMembers` row. The newly granted elder has no My group.
+- **Groups.**
+  - Create is elder-only; name is required; duplicate live names are refused, case-insensitively.
+  - Live group count grows by exactly the number added (no fixed list).
+  - A new group is empty and the creator is not a member.
+  - Elder edits name / meets / area. A formula-like name is stored as text and shown as typed.
+- **Assignments.**
+  - Elder-only; validated (team role, inactive person, unknown group).
+  - Leader / support / member assignments work.
+  - Assigning a person with no area role reports `hasAreaRole: false` and changes no roles.
+  - Re-assigning upserts.
+- **My group vs admin view.**
+  - **An elder with no group has no My group** and sees every group with label = its name.
+  - **An elder viewing a group they're not in gets the group's name**, not "My group".
+  - An elder who leads a group gets My group for it and the group's name elsewhere.
+  - An elder plain participant gets My group with role member.
+  - A leader sees only their group and can't open another group, its picker or the admin.
+  - A group_leader with no assignment sees no groups.
+  - The admin lists group leaders who have no group.
+- **Details.** A leader edits their own group's details; support can't; leaders can't edit other groups.
+- **Import.**
+  - Fixture mapping covers groups, families, people, placement status, the old leader's name and guests.
+  - Old leaders and admin flags create no memberships and no People rows. No codes are copied. Admin + group is flagged "Ambiguous" with an ATTENTION line.
+  - Lessons become read-only guide pages with no quiz; an uploaded file becomes a link with an empty url plus an ATTENTION line.
+  - Skipped columns, dropped columns (with reasons) and non-CG tabs are logged.
+  - A re-run is idempotent: nothing is added twice.
+  - Rows edited in the hub are kept.
+- **Families.**
+  - The picker shows who is taken and has no phone numbers or emails.
+  - A leader places a family (status reached).
+  - A family can be in only one group at a time, and leaders can't place into other groups.
+  - Status changes work, with a whitelist; support from another group is refused.
+  - The group screen shows contact details and kids.
+- **Guests.**
+  - Validation covers name, date, status and the other-group check.
+  - A leader adds and updates a guest; moving a guest to another group is elders only.
+  - The admin lists guests with their group name.
+  - Deletes are soft, and a second delete → `not-found`.
+- **Guide.**
+  - Writes are elder-only.
+  - Validation covers kind, body and https-only links.
+  - A 2,500+ character page body is kept, and a formula-like subtitle is stored as text.
+  - Leaders read pages without edit rights. "Needs a link" items are shown to elders only.
+  - A page's kind can't change. Deletes are soft.
+- **Assignment removal.** Elder-only and soft. The person loses My group but keeps their roles.
+- **Archive and restore.**
+  - Archiving is elder-only and needs a boolean.
+  - An archived group leaves every list, its leader has no My group and gets `not-found`, and the admin shows it as archived.
+  - **People, families, assignments and placements all survive**, and its families become free to place.
+  - Restore brings the team back, and a family placed elsewhere meanwhile stays there (`released: 1`).
+- **Logs.** CG Log rows carry no family/guest names, phone numbers or emails, and `getUpdates` never shows them.
+
+`cleanupTestData_()` also removes `Cg*` rows made by `__test__` people, with `__test__` names or titles, or from the import
+fixture (`__test__` old ids).

@@ -17,6 +17,9 @@
  * Planning Center feed (Dec 10, 2026): syncPlanningCenter (hourly trigger; run setupPlanningCenterSync once) copies the
  *   church's Planning Center calendar into Events (source "planningcenter"). Missing trailing columns (Events.source,
  *   Events.externalId) are appended to an existing tab on first use — again, no initHub re-run.
+ * Part 2, Community Groups (Dec 10, 2026): cg* actions (see ACTIONS) over the Cg* tabs. Run setupCommunityGroups() once,
+ *   set the Script Property CG_IMPORT_SHEET_ID to the old Community Groups Sheet's ID, then run importCommunityGroups()
+ *   (safe to re-run). Roles grant access; group membership is only ever an explicit CgMembers row. No lessons/quizzes.
  */
 
 /* ------------------------------------------------------------------ */
@@ -62,13 +65,38 @@ var TABS = {
   DesignRequests: ['id', 'title', 'details', 'neededBy', 'requesterId', 'assigneeId', 'status', 'fileLinks',
                    'createdAt', 'updatedAt', 'deletedAt'],
   Events:   ['id', 'title', 'date', 'startTime', 'endTime', 'location', 'notes', 'createdBy',
-             'createdAt', 'updatedAt', 'deletedAt', 'source', 'externalId']
+             'createdAt', 'updatedAt', 'deletedAt', 'source', 'externalId'],
+  // Part 2: Community Groups (Dec 10, 2026). Group membership lives ONLY in CgMembers (explicit assignments); the
+  // elder / group_leader roles on People grant access and never imply a membership. No lessons/quiz tab, by design.
+  CgGroups:          ['id', 'name', 'meets', 'area', 'order', 'createdBy', 'createdAt', 'updatedAt', 'archivedAt', 'legacyId'],
+  CgMembers:         ['id', 'groupId', 'personId', 'teamRole', 'createdBy', 'createdAt', 'updatedAt', 'removedAt'],
+  CgHouseholds:      ['id', 'kind', 'lastName', 'status', 'ownHousehold', 'adultChild', 'fromHousehold',
+                      'createdAt', 'updatedAt', 'removedAt', 'legacyId'],
+  CgHouseholdPeople: ['id', 'householdId', 'name', 'isChild', 'age', 'phone', 'email', 'order',
+                      'createdAt', 'updatedAt', 'removedAt', 'legacyId'],
+  CgPlacements:      ['id', 'householdId', 'groupId', 'status', 'addedBy', 'addedByName', 'createdAt', 'updatedAt',
+                      'removedAt', 'legacyId'],
+  CgGuests:          ['id', 'groupId', 'name', 'contact', 'area', 'sunday', 'usher', 'note', 'status', 'loggedBy',
+                      'loggedByName', 'createdAt', 'updatedAt', 'deletedAt', 'legacyId'],
+  CgGuide:           ['id', 'kind', 'title', 'subtitle', 'body', 'url', 'note', 'featured', 'order', 'createdBy',
+                      'createdAt', 'updatedAt', 'deletedAt', 'legacyId'],
+  CgLegacyLeaders:   ['legacyId', 'name', 'groupId', 'groupName', 'teamRole', 'wasAdmin', 'note', 'importedAt']
 };
 // Events.source: "" = added in the hub (manual), "planningcenter" = copied by syncPlanningCenter (read-only in the hub).
 // Events.externalId: the Planning Center event instance id for synced rows, "" for manual rows.
 
-/** Tabs added after Step 2: created with headers on first use (ensureTab_), so a live 7-tab Sheet needs no initHub re-run. */
-var LAZY_TABS = { DesignRequests: true, Events: true };
+/**
+ * Tabs added after Step 2: created with headers on first use (ensureTab_), so a live 7-tab Sheet needs no initHub re-run.
+ * (Community Groups tabs are also created by setupCommunityGroups(), which Cristian runs once from the editor.)
+ */
+var LAZY_TABS = { DesignRequests: true, Events: true, CgGroups: true, CgMembers: true, CgHouseholds: true,
+  CgHouseholdPeople: true, CgPlacements: true, CgGuests: true, CgGuide: true, CgLegacyLeaders: true };
+
+/**
+ * Per-column cell caps for safeCell_ (default 2000). Only Community Groups guide pages need more: a guide page body is
+ * a long reading (old lesson text). Every other column keeps the 2000-character cap exactly as before.
+ */
+var CELL_MAX = { CgGuide: { body: 20000 } };
 
 /**
  * Role allowlist (spec Part 4; Elder role merge, Dec 10 2026). Empty roles = Projects-only team member
@@ -122,7 +150,7 @@ var AREAS = [
   { key: 'projects',         title: 'Projects',         roles: PROJECT_SEE_ALL_ROLES, invite: true, state: 'built' },
   { key: 'updates',          title: 'Updates',          roles: PROJECT_SEE_ALL_ROLES, invite: true, state: 'built' },
   { key: 'shepherding',      title: 'Shepherding',      roles: ['elder'],                 state: 'soon' },
-  { key: 'community_groups', title: 'Community Groups', roles: ['elder', 'group_leader'], state: 'soon' },
+  { key: 'community_groups', title: 'Community Groups', roles: ['elder', 'group_leader'], state: 'built' },
   { key: 'design_requests',  title: 'Design requests',  roles: DESIGN_AREA_ROLES,         state: 'built' },
   { key: 'calendar',         title: 'Calendar',         roles: CALENDAR_AREA_ROLES,       state: 'built' },
   { key: 'journey_class',    title: 'Journey Class',    roles: ['elder'],                 state: 'soon' }
@@ -158,7 +186,24 @@ var ACTIONS = {
   saveTask:            function (p) { return saveTask_(p); },             // owner/elder; assignees: own subtasks only
   updateTaskStatus:    function (p) { return updateTaskStatus_(p); },     // assignee, owner or elder; status only
   deleteTask:          function (p) { return deleteTask_(p); },           // owner or elder (soft delete, cascades)
-  getUpdates:          function (p) { return getUpdates_(p); }            // project/task Log rows of visible projects
+  getUpdates:          function (p) { return getUpdates_(p); },           // project/task Log rows of visible projects
+  // Part 2: Community Groups (elder, group_leader; every call: authenticate → area role → group membership / elder).
+  // No lesson or quiz actions exist, by design (Cristian, Dec 10 2026): guide pages are read-only reading.
+  cgOverview:          function (p) { return cgOverview_(p); },           // my groups (+ all groups for elders)
+  cgGetGroup:          function (p) { return cgGetGroup_(p); },           // members of that group, or elders
+  cgListHouseholds:    function (p) { return cgListHouseholds_(p); },     // people picker (no contact details)
+  cgPlace:             function (p) { return cgPlace_(p); },              // add a family/person to a group
+  cgUpdatePlacement:   function (p) { return cgUpdatePlacement_(p); },    // status, or remove (soft)
+  cgSaveGuest:         function (p) { return cgSaveGuest_(p); },          // log / edit a new guest
+  cgDeleteGuest:       function (p) { return cgDeleteGuest_(p); },        // soft delete
+  cgSaveGroup:         function (p) { return cgSaveGroup_(p); },          // create: elders; edit: elders or the group's leader
+  cgArchiveGroup:      function (p) { return cgArchiveGroup_(p); },       // elders: remove (archive) / restore
+  cgSaveMember:        function (p) { return cgSaveMember_(p); },         // elders: explicit group assignment
+  cgRemoveMember:      function (p) { return cgRemoveMember_(p); },       // elders (soft)
+  cgListGuide:         function (p) { return cgListGuide_(p); },          // guide pages + materials (read-only)
+  cgSaveGuide:         function (p) { return cgSaveGuide_(p); },          // elders
+  cgDeleteGuide:       function (p) { return cgDeleteGuide_(p); },        // elders (soft)
+  cgAdmin:             function (p) { return cgAdmin_(p); }               // elders: groups, assignments, guests
 };
 
 /* Test hooks. TEST_MODE routes email into sentEmails[] instead of MailApp. */
@@ -172,6 +217,9 @@ var TEST_PC_CREDS = null;
 var TEST_PC_FETCHES = [];
 /* Step 3 test seam: in TEST_MODE mailQuota_() returns this instead of MailApp.getRemainingDailyQuota(). */
 var TEST_MAIL_QUOTA = 1500;
+/* Part 2 test seam: in TEST_MODE importCommunityGroups_() reads these fake legacy tabs ([{name, values}]) instead of
+   opening the old Community Groups Sheet. No other spreadsheet is ever opened by runTests. */
+var TEST_CG_SOURCE = null;
 
 /* ------------------------------------------------------------------ */
 /* Setup                                                                */
@@ -187,9 +235,10 @@ function setupHub() {
 }
 
 /**
- * Creates all 9 tabs with exact headers (frozen row 1, plain text), seeds Settings,
+ * Creates every tab in TABS with exact headers (frozen row 1, plain text), seeds Settings,
  * generates AUTH_SALT if absent, and seeds one active elder row. Safe to re-run.
- * (An existing 7-tab Sheet does not need this re-run: DesignRequests/Events are created on first use.)
+ * (An existing Sheet does not need this re-run: DesignRequests/Events and the Community Groups tabs are created on first
+ * use, and setupCommunityGroups() creates the Community Groups tabs on their own.)
  */
 function initHub(name, email) {
   var cleanName = String(name == null ? '' : name).trim();
@@ -1642,7 +1691,7 @@ function requireProjectArea_(p) {
 /** Row object as it is stored (every cell through safeCell_), so a fresh row can join d without re-reading. */
 function asStored_(name, obj, rowNum) {
   var out = { _row: rowNum };
-  TABS[name].forEach(function (h) { out[h] = safeCell_(obj[h]); });
+  TABS[name].forEach(function (h) { out[h] = safeCell_(obj[h], cellMax_(name, h)); });
   return out;
 }
 
@@ -2346,6 +2395,1326 @@ function fetchJson_(url, creds) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Part 2: Community Groups (Cristian, Dec 10 2026)                     */
+/* The old Community Groups app's data and screens become the hub's     */
+/* Community Groups area. Rules baked in here:                          */
+/*  - Roles grant access (elder, group_leader). Group membership is     */
+/*    ONLY an explicit CgMembers row; no role change ever creates one,  */
+/*    and creating a group never makes its creator a member.            */
+/*  - "My group" = a live group the caller has a CgMembers row in.      */
+/*    Elders browsing any other group get that group's own name.        */
+/*  - Groups are added / edited / archived in the app; there is no      */
+/*    fixed group list or count anywhere.                               */
+/*  - No lessons, quizzes or progress: old lesson text can only become  */
+/*    read-only guide pages (CgGuide kind "page").                      */
+/* ------------------------------------------------------------------ */
+
+var CG_AREA_ROLES = ['elder', 'group_leader'];          // see the area at all (same as AREAS)
+var CG_ADMIN_ROLES = ['elder'];                         // every group + admin (groups, assignments, guide, guests)
+var CG_TEAM_ROLES = ['leader', 'support', 'connector', 'member'];   // member = plain participant, no team duties
+var CG_TEAM_RANK = { leader: 0, support: 1, connector: 2, member: 3 };
+var CG_PLACEMENT_STATUSES = ['committed', 'reached', 'notnow'];
+var CG_GUEST_STATUSES = ['new', 'reached', 'came'];
+var CG_GUIDE_KINDS = ['page', 'link'];                  // page = readable guide page; link = material (Drive / web link)
+var CG_TABS = ['CgGroups', 'CgMembers', 'CgHouseholds', 'CgHouseholdPeople', 'CgPlacements', 'CgGuests', 'CgGuide',
+  'CgLegacyLeaders'];
+var CG_GROUP_NAME_MAX = 60;
+var CG_FIELD_MAX = 80;                                  // meets, area, guest name/area/usher
+var CG_CONTACT_MAX = 120;
+var CG_NOTE_MAX = 500;
+var CG_GUIDE_TITLE_MAX = 120;
+var CG_GUIDE_SUB_MAX = 200;
+var CG_BODY_MAX = 20000;                                // = CELL_MAX.CgGuide.body
+var CG_MY_GROUP_LABEL = 'My group';
+var CG_FORBIDDEN = 'Community Groups is for elders and group leaders.';
+var CG_ADMIN_FORBIDDEN = 'Only elders can do that in Community Groups.';
+var CG_NOT_YOUR_GROUP = 'You can only open the groups you belong to.';
+var CG_GROUP_GONE = 'That group was not found. It may have been removed.';
+var CG_GROUP_EDIT_FORBIDDEN = 'Only elders and the group’s leader can change the group’s name and meeting details.';
+var CG_IMPORT_PROP = 'CG_IMPORT_SHEET_ID';              // Script Property: the OLD Community Groups Sheet's ID
+
+/** Stored text as it was typed: strips the ' that safeCell_ adds in front of a formula-like value (display only). */
+function unq_(v) {
+  var s = String(v == null ? '' : v);
+  return /^'[\s]*[=+\-@]/.test(s) ? s.slice(1) : s;
+}
+
+function cgIdOk_(v) {
+  return typeof v === 'string' && v.length > 0 && v.length <= 100;
+}
+
+function cgByName_(a, b) {
+  var x = String(a.name || '').toLowerCase();
+  var y = String(b.name || '').toLowerCase();
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+function cgTeamRole_(v) {
+  var s = status_(v);
+  return CG_TEAM_ROLES.indexOf(s) === -1 ? 'member' : s;
+}
+
+function cgPlacementStatus_(v) {
+  var s = status_(v);
+  return CG_PLACEMENT_STATUSES.indexOf(s) === -1 ? 'reached' : s;
+}
+
+function cgGuestStatus_(v) {
+  var s = status_(v);
+  return CG_GUEST_STATUSES.indexOf(s) === -1 ? 'new' : s;
+}
+
+function cgSortGroups_(a, b) {
+  return (toInt_(a.order) - toInt_(b.order)) || cgByName_(a, b) || (a._row - b._row);
+}
+
+/** Creates any missing Community Groups tab (lock-free once they exist). False only if the lock was busy. */
+function ensureCgTabs_() {
+  for (var i = 0; i < CG_TABS.length; i++) if (!ensureTab_(CG_TABS[i])) return false;
+  return true;
+}
+
+/** Authenticates, requires an area role (elder or group_leader), and makes sure the tabs exist. {auth} or {error}. */
+function requireCg_(p) {
+  var g = requireRoles_(p, CG_AREA_ROLES, CG_FORBIDDEN);
+  if (g.error) return g;
+  if (!ensureCgTabs_()) return { error: busy_() };
+  return g;
+}
+
+/** requireCg_ + elder. */
+function requireCgAdmin_(p) {
+  var g = requireCg_(p);
+  if (g.error) return g;
+  if (!hasAnyRole_(g.auth.roles, CG_ADMIN_ROLES)) return { error: fail_('forbidden', CG_ADMIN_FORBIDDEN) };
+  return g;
+}
+
+/**
+ * One read of groups, team assignments and People. d.mine = {groupId: teamRole} for the caller's LIVE memberships
+ * (explicit CgMembers rows only — never derived from roles). Placements / guests / households load on demand.
+ */
+function cgLoad_(auth) {
+  var d = { auth: auth, me: auth.person.id, elder: hasAnyRole_(auth.roles, CG_ADMIN_ROLES) };
+  d.groupsT = readTable_('CgGroups');
+  d.membersT = readTable_('CgMembers');
+  d.people = readTable_('People').rows;
+  d.peopleById = indexById_(d.people);
+  cgDerive_(d);
+  return d;
+}
+
+/** Recomputes the live views of every loaded table (after a write changed a row in memory). */
+function cgDerive_(d) {
+  d.groups = d.groupsT.rows.filter(function (r) { return r.id; });
+  d.liveGroups = d.groups.filter(function (r) { return !r.archivedAt; });
+  d.groupById = indexById_(d.liveGroups);
+  d.members = d.membersT.rows.filter(function (m) { return m.id && !m.removedAt && !!d.groupById[m.groupId]; });
+  d.mine = {};
+  d.members.forEach(function (m) {
+    if (m.personId !== d.me) return;
+    var cur = d.mine[m.groupId];
+    var role = cgTeamRole_(m.teamRole);
+    if (!cur || CG_TEAM_RANK[role] < CG_TEAM_RANK[cur]) d.mine[m.groupId] = role;
+  });
+  if (d.placementsT) {
+    // A placement counts only while its group is live: archiving a group frees its families in the picker.
+    d.placements = d.placementsT.rows.filter(function (r) { return r.id && !r.removedAt && !!d.groupById[r.groupId]; });
+  }
+  if (d.guestsT) {
+    d.guests = d.guestsT.rows.filter(function (r) { return r.id && !r.deletedAt && !!d.groupById[r.groupId]; });
+  }
+  if (d.householdsT) {
+    d.households = d.householdsT.rows.filter(function (r) { return r.id && !r.removedAt; });
+    d.householdById = indexById_(d.households);
+    d.hhPeople = {};
+    d.hhPeopleT.rows.forEach(function (x) {
+      if (!x.id || x.removedAt || !x.householdId) return;
+      (d.hhPeople[x.householdId] = d.hhPeople[x.householdId] || []).push(x);
+    });
+    Object.keys(d.hhPeople).forEach(function (k) {
+      d.hhPeople[k].sort(function (a, b) { return (toInt_(a.order) - toInt_(b.order)) || (a._row - b._row); });
+    });
+  }
+}
+
+function cgLoadPlacements_(d) {
+  if (!d.placementsT) { d.placementsT = readTable_('CgPlacements'); cgDerive_(d); }
+}
+
+function cgLoadGuests_(d) {
+  if (!d.guestsT) { d.guestsT = readTable_('CgGuests'); cgDerive_(d); }
+}
+
+function cgLoadHouseholds_(d) {
+  if (!d.householdsT) {
+    d.householdsT = readTable_('CgHouseholds');
+    d.hhPeopleT = readTable_('CgHouseholdPeople');
+    cgDerive_(d);
+  }
+}
+
+/** Elders see every live group; everyone else only the groups they belong to (explicit membership). */
+function cgCanSee_(d, groupId) {
+  return d.elder || !!d.mine[groupId];
+}
+
+/** Group name / meeting details: elders, or the group's own leader (as in the old app). */
+function cgCanEditDetails_(d, groupId) {
+  return d.elder || d.mine[groupId] === 'leader';
+}
+
+function cgPersonName_(d, id, fallback) {
+  var r = id ? d.peopleById[id] : null;
+  return r ? r.name : (fallback || '');
+}
+
+/** Team of a live group: explicit assignments only, leaders first. */
+function cgTeam_(d, groupId) {
+  return d.members.filter(function (m) { return m.groupId === groupId; }).map(function (m) {
+    var r = d.peopleById[m.personId];
+    return { id: m.id, personId: m.personId, name: r ? r.name : 'Unknown', active: !!(r && bool_(r.active)),
+      teamRole: cgTeamRole_(m.teamRole) };
+  }).sort(function (a, b) { return (CG_TEAM_RANK[a.teamRole] - CG_TEAM_RANK[b.teamRole]) || cgByName_(a, b); });
+}
+
+/**
+ * Group card / header. label = "My group" only when the caller has a live membership in it; otherwise the group's own
+ * name (an elder's admin view). counts need placements + guests loaded.
+ */
+function cgGroupSummary_(g, d) {
+  var counts = { committed: 0, reached: 0, notnow: 0, newGuests: 0 };
+  (d.placements || []).forEach(function (p) { if (p.groupId === g.id) counts[cgPlacementStatus_(p.status)]++; });
+  (d.guests || []).forEach(function (x) { if (x.groupId === g.id && cgGuestStatus_(x.status) === 'new') counts.newGuests++; });
+  var mine = !g.archivedAt && !!d.mine[g.id];
+  return {
+    id: g.id,
+    name: unq_(g.name),
+    meets: unq_(g.meets),
+    area: unq_(g.area),
+    order: toInt_(g.order),
+    archived: !!g.archivedAt,
+    archivedAt: g.archivedAt || '',
+    team: g.archivedAt ? [] : cgTeam_(d, g.id),
+    counts: counts,
+    mine: mine,
+    myTeamRole: mine ? d.mine[g.id] : '',
+    canEditDetails: !g.archivedAt && cgCanEditDetails_(d, g.id),
+    label: mine ? CG_MY_GROUP_LABEL : unq_(g.name)
+  };
+}
+
+/** "Smith family" / "Pat Lee" + a short line, like the old app's entryName / entrySub. Contact only when allowed. */
+function cgPublicHousehold_(hh, d, withContact) {
+  var ppl = d.hhPeople[hh.id] || [];
+  var kind = status_(hh.kind) === 'family' ? 'family' : 'person';
+  var people = ppl.map(function (x) {
+    var o = { name: unq_(x.name), child: bool_(x.isChild), age: unq_(x.age) };
+    if (withContact) { o.phone = unq_(x.phone); o.email = unq_(x.email); }
+    return o;
+  });
+  var last = unq_(hh.lastName);
+  var name = kind === 'family' ? (last ? last + ' family' : 'Family') : ((people[0] && people[0].name) || last || 'Unnamed');
+  var sub;
+  if (kind === 'family') {
+    var adults = people.filter(function (x) { return !x.child; }).map(function (x) { return String(x.name).split(/\s+/)[0]; });
+    var kids = people.filter(function (x) { return x.child; }).length;
+    sub = adults.join(' & ') + (kids ? (adults.length ? ' · ' : '') + kids + (kids > 1 ? ' kids' : ' kid') : '');
+  } else if (bool_(hh.ownHousehold)) {
+    sub = (bool_(hh.adultChild) ? 'Adult child' : 'On their own') + (hh.fromHousehold ? ' · ' + unq_(hh.fromHousehold) + ' household' : '');
+  } else {
+    var st = status_(hh.status);
+    sub = st === 'member' ? 'Member' : st === 'visitor' ? 'Visitor' : 'Attender';
+  }
+  return { id: hh.id, kind: kind, name: name, sub: sub, people: people };
+}
+
+function cgPublicGuest_(x, d) {
+  var g = d.groupById[x.groupId];
+  return {
+    id: x.id, groupId: x.groupId, groupName: g ? unq_(g.name) : '',
+    name: unq_(x.name), contact: unq_(x.contact), area: unq_(x.area), sunday: ymd_(x.sunday), usher: unq_(x.usher),
+    note: unq_(x.note), status: cgGuestStatus_(x.status),
+    loggedByName: cgPersonName_(d, x.loggedBy, unq_(x.loggedByName)),
+    createdAt: x.createdAt, updatedAt: x.updatedAt
+  };
+}
+
+function cgSortGuests_(a, b) {
+  if (a.sunday !== b.sunday) return a.sunday < b.sunday ? 1 : -1;
+  return parseMs_(b.createdAt) - parseMs_(a.createdAt);
+}
+
+/** Everything the group screen needs: header, team, placed families (with contact details) and new guests. */
+function cgGroupDetail_(g, d) {
+  cgLoadPlacements_(d);
+  cgLoadGuests_(d);
+  cgLoadHouseholds_(d);
+  var placements = d.placements.filter(function (p) { return p.groupId === g.id && !!d.householdById[p.householdId]; })
+    .map(function (p) {
+      return {
+        id: p.id, householdId: p.householdId, status: cgPlacementStatus_(p.status),
+        addedByName: cgPersonName_(d, p.addedBy, unq_(p.addedByName)), addedAt: p.createdAt, updatedAt: p.updatedAt,
+        household: cgPublicHousehold_(d.householdById[p.householdId], d, true)
+      };
+    }).sort(function (a, b) { return cgByName_(a.household, b.household); });
+  var guests = d.guests.filter(function (x) { return x.groupId === g.id; })
+    .map(function (x) { return cgPublicGuest_(x, d); }).sort(cgSortGuests_);
+  return { group: cgGroupSummary_(g, d), placements: placements, guests: guests, isAdmin: d.elder };
+}
+
+/** Write helper: append a row, mirror it into the loaded table, re-derive. Returns the stored row. */
+function cgAppend_(d, tableKey, name, obj) {
+  var rowNum = appendRow_(name, obj);
+  var stored = asStored_(name, obj, rowNum);
+  d[tableKey].rows.push(stored);
+  cgDerive_(d);
+  return stored;
+}
+
+/* ---- read actions ---- */
+
+/**
+ * cgOverview {token} → {isAdmin, myGroups, groups, featured, guidePages}. myGroups = live groups the caller belongs to
+ * (explicit membership; empty for an elder who belongs to none). groups = every live group for elders, else myGroups.
+ */
+function cgOverview_(p) {
+  var g = requireCg_(p);
+  if (g.error) return g.error;
+  var d = cgLoad_(g.auth);
+  cgLoadPlacements_(d);
+  cgLoadGuests_(d);
+  var all = d.liveGroups.slice().sort(cgSortGroups_);
+  var mine = all.filter(function (gr) { return !!d.mine[gr.id]; }).map(function (gr) { return cgGroupSummary_(gr, d); });
+  var guide = readTable_('CgGuide').rows.filter(function (r) { return r.id && !r.deletedAt; });
+  var featured = guide.filter(function (r) {
+    return status_(r.kind) === 'link' && bool_(r.featured) && /^https:\/\//i.test(String(r.url));
+  }).sort(function (a, b) { return parseMs_(b.updatedAt) - parseMs_(a.updatedAt); })[0];
+  return {
+    ok: true,
+    isAdmin: d.elder,
+    myGroups: mine,
+    groups: d.elder ? all.map(function (gr) { return cgGroupSummary_(gr, d); }) : mine,
+    featured: featured ? cgPublicGuide_(featured) : null,
+    guidePages: guide.filter(function (r) { return status_(r.kind) === 'page'; }).length
+  };
+}
+
+/** cgGetGroup {token, groupId} → {group, placements, guests, isAdmin}. Members of the group and elders only. */
+function cgGetGroup_(p) {
+  var g = requireCg_(p);
+  if (g.error) return g.error;
+  if (!cgIdOk_(p.groupId)) return invalid_('Unknown group.');
+  var d = cgLoad_(g.auth);
+  var gr = d.groupById[p.groupId];
+  if (!gr) return fail_('not-found', CG_GROUP_GONE);
+  if (!cgCanSee_(d, gr.id)) return fail_('forbidden', CG_NOT_YOUR_GROUP);
+  var out = cgGroupDetail_(gr, d);
+  out.ok = true;
+  return out;
+}
+
+/**
+ * cgListHouseholds {token, groupId} → {households, available, total}. The "Add people" picker for one group: every
+ * family / person with whether they are already in a (live) group. Names only — no phone numbers or emails.
+ */
+function cgListHouseholds_(p) {
+  var g = requireCg_(p);
+  if (g.error) return g.error;
+  if (!cgIdOk_(p.groupId)) return invalid_('Unknown group.');
+  var d = cgLoad_(g.auth);
+  var gr = d.groupById[p.groupId];
+  if (!gr) return fail_('not-found', CG_GROUP_GONE);
+  if (!cgCanSee_(d, gr.id)) return fail_('forbidden', CG_NOT_YOUR_GROUP);
+  cgLoadPlacements_(d);
+  cgLoadHouseholds_(d);
+  var placed = {};
+  d.placements.forEach(function (pl) { placed[pl.householdId] = pl; });
+  var list = d.households.map(function (hh) {
+    var o = cgPublicHousehold_(hh, d, false);
+    var pl = placed[hh.id];
+    o.placement = pl ? { placementId: pl.groupId === gr.id ? pl.id : '', groupId: pl.groupId,
+      groupName: unq_(d.groupById[pl.groupId].name), here: pl.groupId === gr.id, status: cgPlacementStatus_(pl.status) } : null;
+    return o;
+  }).sort(function (a, b) { return (!!a.placement - !!b.placement) || cgByName_(a, b); });
+  var available = list.filter(function (x) { return !x.placement; }).length;
+  return { ok: true, groupId: gr.id, groupName: unq_(gr.name), households: list, total: list.length, available: available };
+}
+
+/* ---- people in a group ---- */
+
+/** cgPlace {token, groupId, householdId} → group detail (+ placementId). A family can be in one live group at a time. */
+function cgPlace_(p) {
+  var g = requireCg_(p);
+  if (g.error) return g.error;
+  if (!cgIdOk_(p.groupId)) return invalid_('Unknown group.');
+  if (!cgIdOk_(p.householdId)) return invalid_('Unknown person or family.', 'householdId');
+  return withLock_(function () {
+    var d = cgLoad_(g.auth);
+    var gr = d.groupById[p.groupId];
+    if (!gr) return fail_('not-found', CG_GROUP_GONE);
+    if (!cgCanSee_(d, gr.id)) return fail_('forbidden', CG_NOT_YOUR_GROUP);
+    cgLoadPlacements_(d);
+    cgLoadHouseholds_(d);
+    var hh = d.householdById[p.householdId];
+    if (!hh) return fail_('not-found', 'That person or family was not found.');
+    var cur = d.placements.filter(function (x) { return x.householdId === hh.id; })[0];
+    var placementId;
+    if (cur && cur.groupId === gr.id) {
+      placementId = cur.id;                                   // already here: nothing to write
+    } else if (cur) {
+      return invalid_('Already in ' + unq_(d.groupById[cur.groupId].name) + '.', 'householdId');
+    } else {
+      var now = isoNow_();
+      var row = cgAppend_(d, 'placementsT', 'CgPlacements', { id: Utilities.getUuid(), householdId: hh.id, groupId: gr.id,
+        status: 'reached', addedBy: d.me, addedByName: '', createdAt: now, updatedAt: now, removedAt: '', legacyId: '' });
+      placementId = row.id;
+      log_(d.me, 'cg.place', 'cg', row.id, '', 'group=' + unq_(gr.name) + '; status=reached');
+    }
+    var out = cgGroupDetail_(gr, d);
+    out.ok = true;
+    out.placementId = placementId;
+    return out;
+  });
+}
+
+/** cgUpdatePlacement {token, id, status} or {token, id, remove: true} → group detail. Field-whitelisted. */
+function cgUpdatePlacement_(p) {
+  var g = requireCg_(p);
+  if (g.error) return g.error;
+  if (!cgIdOk_(p.id)) return invalid_('Unknown placement.');
+  var remove = p.remove === true;
+  if (!remove && (typeof p.status !== 'string' || CG_PLACEMENT_STATUSES.indexOf(p.status) === -1)) {
+    return invalid_('Status must be committed, reached or notnow.', 'status');
+  }
+  return withLock_(function () {
+    var d = cgLoad_(g.auth);
+    cgLoadPlacements_(d);
+    var row = findById_(d.placements, p.id);
+    if (!row) return fail_('not-found', 'That person or family is no longer in this group.');
+    if (!cgCanSee_(d, row.groupId)) return fail_('forbidden', CG_NOT_YOUR_GROUP);
+    var gr = d.groupById[row.groupId];
+    var now = isoNow_();
+    if (remove) {
+      updateRow_(d.placementsT, row, { removedAt: now, updatedAt: now });
+      log_(d.me, 'cg.unplace', 'cg', row.id, '', 'group=' + unq_(gr.name));
+    } else if (cgPlacementStatus_(row.status) !== p.status) {
+      updateRow_(d.placementsT, row, { status: p.status, updatedAt: now });
+      log_(d.me, 'cg.status', 'cg', row.id, '', 'group=' + unq_(gr.name) + '; status=' + p.status);
+    }
+    cgDerive_(d);
+    var out = cgGroupDetail_(gr, d);
+    out.ok = true;
+    return out;
+  });
+}
+
+/* ---- new guests (handoff list) ---- */
+
+/**
+ * cgSaveGuest {token, id?, groupId, name, contact?, area?, sunday?, usher?, note?, status?} → group detail + guest.
+ * Members of the group (and elders) log and edit guests. Handing a guest to another group (groupId change) is elders only.
+ */
+function cgSaveGuest_(p) {
+  var g = requireCg_(p);
+  if (g.error) return g.error;
+  var isNew = p.id === undefined || p.id === null || p.id === '';
+  if (!isNew && !cgIdOk_(p.id)) return invalid_('Unknown guest.');
+  var groupIn = optStr_(p.groupId);
+  if (groupIn === null || (isNew && !groupIn)) return invalid_('Pick a group.', 'groupId');
+  var fields = {};
+  var spec = [['name', CG_FIELD_MAX], ['contact', CG_CONTACT_MAX], ['area', CG_FIELD_MAX], ['usher', CG_FIELD_MAX]];
+  for (var i = 0; i < spec.length; i++) {
+    var raw = optStr_(p[spec[i][0]]);
+    if (raw === null) return invalid_('That field must be text.', spec[i][0]);
+    fields[spec[i][0]] = cleanLine_(raw, spec[i][1]);
+  }
+  if (!fields.name) return invalid_('Add their name.', 'name');
+  var noteRaw = optStr_(p.note);
+  if (noteRaw === null) return invalid_('Note must be text.', 'note');
+  fields.note = cleanText_(noteRaw, CG_NOTE_MAX);
+  var sunday = optStr_(p.sunday);
+  if (sunday === null || (sunday.trim() && !validYmd_(sunday.trim()))) return invalid_('Pick the Sunday they visited, or leave it blank.', 'sunday');
+  fields.sunday = sunday.trim();
+  var status = optStr_(p.status);
+  if (status === null || (status && CG_GUEST_STATUSES.indexOf(status) === -1)) {
+    return invalid_('Status must be new, reached or came.', 'status');
+  }
+  return withLock_(function () {
+    var d = cgLoad_(g.auth);
+    cgLoadGuests_(d);
+    var now = isoNow_();
+    var row;
+    var target;
+    if (isNew) {
+      target = d.groupById[groupIn];
+      if (!target) return fail_('not-found', CG_GROUP_GONE);
+      if (!cgCanSee_(d, target.id)) return fail_('forbidden', CG_NOT_YOUR_GROUP);
+      var obj = { id: Utilities.getUuid(), groupId: target.id, status: status || 'new', loggedBy: d.me, loggedByName: '',
+        createdAt: now, updatedAt: now, deletedAt: '', legacyId: '' };
+      Object.keys(fields).forEach(function (k) { obj[k] = fields[k]; });
+      row = cgAppend_(d, 'guestsT', 'CgGuests', obj);
+      log_(d.me, 'cg.guest.add', 'cg', row.id, '', 'group=' + unq_(target.name));
+    } else {
+      row = findById_(d.guests, p.id);
+      if (!row) return fail_('not-found', 'That guest was not found. They may have been deleted.');
+      if (!cgCanSee_(d, row.groupId)) return fail_('forbidden', CG_NOT_YOUR_GROUP);
+      target = d.groupById[groupIn || row.groupId];
+      if (!target) return fail_('not-found', CG_GROUP_GONE);
+      if (target.id !== row.groupId && !d.elder) return fail_('forbidden', 'Only elders can hand a guest to another group.');
+      var patch = { groupId: target.id, updatedAt: now };
+      Object.keys(fields).forEach(function (k) { patch[k] = fields[k]; });
+      if (status) patch.status = status;
+      updateRow_(d.guestsT, row, patch);
+      cgDerive_(d);
+      log_(d.me, 'cg.guest.update', 'cg', row.id, '', 'group=' + unq_(target.name) + (status ? '; status=' + status : ''));
+    }
+    var out = cgGroupDetail_(target, d);
+    out.ok = true;
+    out.guest = cgPublicGuest_(row, d);
+    return out;
+  });
+}
+
+/** cgDeleteGuest {token, id} → group detail. Soft delete (deletedAt). Members of the guest's group and elders. */
+function cgDeleteGuest_(p) {
+  var g = requireCg_(p);
+  if (g.error) return g.error;
+  if (!cgIdOk_(p.id)) return invalid_('Unknown guest.');
+  return withLock_(function () {
+    var d = cgLoad_(g.auth);
+    cgLoadGuests_(d);
+    var row = findById_(d.guests, p.id);
+    if (!row) return fail_('not-found', 'That guest was not found. They may have been deleted.');
+    if (!cgCanSee_(d, row.groupId)) return fail_('forbidden', CG_NOT_YOUR_GROUP);
+    var gr = d.groupById[row.groupId];
+    var now = isoNow_();
+    updateRow_(d.guestsT, row, { deletedAt: now, updatedAt: now });
+    cgDerive_(d);
+    log_(d.me, 'cg.guest.delete', 'cg', row.id, '', 'group=' + unq_(gr.name));
+    var out = cgGroupDetail_(gr, d);
+    out.ok = true;
+    out.id = row.id;
+    return out;
+  });
+}
+
+/* ---- groups (elders add / remove anytime; no fixed list) ---- */
+
+/**
+ * cgSaveGroup {token, id?, name, meets?, area?} → {group}. Create: elders only; the new group starts EMPTY (the creator
+ * is not made a member; leaders and members are assigned afterwards with cgSaveMember). Edit: elders, or the group's
+ * own leader. Live group names are unique (case-insensitive).
+ */
+function cgSaveGroup_(p) {
+  var g = requireCg_(p);
+  if (g.error) return g.error;
+  var isNew = p.id === undefined || p.id === null || p.id === '';
+  if (!isNew && !cgIdOk_(p.id)) return invalid_('Unknown group.');
+  if (isNew && !hasAnyRole_(g.auth.roles, CG_ADMIN_ROLES)) return fail_('forbidden', 'Only elders can add groups.');
+  var nameRaw = optStr_(p.name);
+  var meetsRaw = optStr_(p.meets);
+  var areaRaw = optStr_(p.area);
+  if (nameRaw === null) return invalid_('Group name must be text.', 'name');
+  if (meetsRaw === null) return invalid_('Meeting time must be text.', 'meets');
+  if (areaRaw === null) return invalid_('Area must be text.', 'area');
+  var name = cleanLine_(nameRaw, CG_GROUP_NAME_MAX);
+  if (!name) return invalid_('Give the group a name.', 'name');
+  var meets = cleanLine_(meetsRaw, CG_FIELD_MAX);
+  var area = cleanLine_(areaRaw, CG_FIELD_MAX);
+  return withLock_(function () {
+    var d = cgLoad_(g.auth);
+    var selfId = isNew ? '' : p.id;
+    var clash = d.liveGroups.some(function (x) {
+      return x.id !== selfId && unq_(x.name).toLowerCase() === name.toLowerCase();
+    });
+    if (clash) return invalid_('Another group already has that name.', 'name');
+    var now = isoNow_();
+    var row;
+    if (isNew) {
+      var maxOrder = 0;
+      d.groups.forEach(function (x) { maxOrder = Math.max(maxOrder, toInt_(x.order)); });
+      row = cgAppend_(d, 'groupsT', 'CgGroups', { id: Utilities.getUuid(), name: name, meets: meets, area: area,
+        order: maxOrder + 1, createdBy: d.me, createdAt: now, updatedAt: now, archivedAt: '', legacyId: '' });
+      log_(d.me, 'cg.group.add', 'cg', row.id, '', 'name=' + name);
+      // Deliberately no CgMembers row here: creating a group never makes anyone a member of it.
+    } else {
+      row = d.groupById[p.id];
+      if (!row) return fail_('not-found', CG_GROUP_GONE);
+      if (!cgCanEditDetails_(d, row.id)) return fail_('forbidden', CG_GROUP_EDIT_FORBIDDEN);
+      updateRow_(d.groupsT, row, { name: name, meets: meets, area: area, updatedAt: now });
+      cgDerive_(d);
+      log_(d.me, 'cg.group.update', 'cg', row.id, '', 'name=' + name);
+    }
+    cgLoadPlacements_(d);
+    cgLoadGuests_(d);
+    return { ok: true, group: cgGroupSummary_(row, d) };
+  });
+}
+
+/**
+ * cgArchiveGroup {token, id, archived: boolean} → {group, released}. Elders only. Soft delete: archived = true sets
+ * archivedAt (the group leaves every list; its families become free to place elsewhere). Nothing is deleted: People,
+ * families, team assignments, placements and guests rows all stay. archived = false restores it; any of its families
+ * that were placed in another group meanwhile stay there (`released` counts them).
+ */
+function cgArchiveGroup_(p) {
+  var g = requireCgAdmin_(p);
+  if (g.error) return g.error;
+  if (!cgIdOk_(p.id)) return invalid_('Unknown group.');
+  if (typeof p.archived !== 'boolean') return invalid_('archived must be true or false.');
+  return withLock_(function () {
+    var d = cgLoad_(g.auth);
+    var row = findById_(d.groups, p.id);
+    if (!row) return fail_('not-found', CG_GROUP_GONE);
+    var now = isoNow_();
+    var released = 0;
+    if (p.archived && !row.archivedAt) {
+      updateRow_(d.groupsT, row, { archivedAt: now, updatedAt: now });
+      log_(d.me, 'cg.group.archive', 'cg', row.id, '', 'name=' + unq_(row.name));
+    } else if (!p.archived && row.archivedAt) {
+      if (d.liveGroups.some(function (x) { return unq_(x.name).toLowerCase() === unq_(row.name).toLowerCase(); })) {
+        return invalid_('A live group already has this name. Rename that group first.', 'name');
+      }
+      updateRow_(d.groupsT, row, { archivedAt: '', updatedAt: now });
+      cgDerive_(d);
+      cgLoadPlacements_(d);
+      // Families placed elsewhere while this group was archived stay where they are now.
+      var elsewhere = {};
+      d.placements.forEach(function (x) { if (x.groupId !== row.id) elsewhere[x.householdId] = true; });
+      d.placements.filter(function (x) { return x.groupId === row.id && elsewhere[x.householdId]; }).forEach(function (x) {
+        updateRow_(d.placementsT, x, { removedAt: now, updatedAt: now });
+        released++;
+      });
+      log_(d.me, 'cg.group.restore', 'cg', row.id, '', 'name=' + unq_(row.name) + (released ? '; released=' + released : ''));
+    }
+    cgDerive_(d);
+    cgLoadPlacements_(d);
+    cgLoadGuests_(d);
+    return { ok: true, group: cgGroupSummary_(row, d), released: released };
+  });
+}
+
+/* ---- team assignments (the ONLY way anyone becomes part of a group) ---- */
+
+/**
+ * cgSaveMember {token, groupId, personId, teamRole} → {member, hasAreaRole}. Elders only. Creates the assignment, or
+ * changes the team role of an existing one. The person must be active. Their hub roles are not changed: someone without
+ * the elder or group_leader role still won't see Community Groups (hasAreaRole: false lets the UI say so).
+ */
+function cgSaveMember_(p) {
+  var g = requireCgAdmin_(p);
+  if (g.error) return g.error;
+  if (!cgIdOk_(p.groupId)) return invalid_('Pick a group.', 'groupId');
+  if (!cgIdOk_(p.personId)) return invalid_('Pick a person.', 'personId');
+  if (typeof p.teamRole !== 'string' || CG_TEAM_ROLES.indexOf(p.teamRole) === -1) {
+    return invalid_('Team role must be leader, support, connector or member.', 'teamRole');
+  }
+  return withLock_(function () {
+    var d = cgLoad_(g.auth);
+    var gr = d.groupById[p.groupId];
+    if (!gr) return fail_('not-found', CG_GROUP_GONE);
+    var person = d.peopleById[p.personId];
+    if (!person || !bool_(person.active)) return invalid_('Pick someone who is active on the hub.', 'personId');
+    var now = isoNow_();
+    var row = d.members.filter(function (m) { return m.groupId === gr.id && m.personId === person.id; })[0];
+    if (row) {
+      if (cgTeamRole_(row.teamRole) !== p.teamRole) {
+        updateRow_(d.membersT, row, { teamRole: p.teamRole, updatedAt: now });
+        cgDerive_(d);
+        log_(d.me, 'cg.member.update', 'cg', row.id, person.id, 'group=' + unq_(gr.name) + '; teamRole=' + p.teamRole);
+      }
+    } else {
+      row = cgAppend_(d, 'membersT', 'CgMembers', { id: Utilities.getUuid(), groupId: gr.id, personId: person.id,
+        teamRole: p.teamRole, createdBy: d.me, createdAt: now, updatedAt: now, removedAt: '' });
+      log_(d.me, 'cg.member.add', 'cg', row.id, person.id, 'group=' + unq_(gr.name) + '; teamRole=' + p.teamRole);
+    }
+    return { ok: true, member: cgPublicMember_(row, d),
+      hasAreaRole: hasAnyRole_(parseRoles_(person.roles), CG_AREA_ROLES) };
+  });
+}
+
+/** cgRemoveMember {token, id} → {id}. Elders only. Soft (removedAt); the person and their roles are untouched. */
+function cgRemoveMember_(p) {
+  var g = requireCgAdmin_(p);
+  if (g.error) return g.error;
+  if (!cgIdOk_(p.id)) return invalid_('Unknown assignment.');
+  return withLock_(function () {
+    var d = cgLoad_(g.auth);
+    var row = d.membersT.rows.filter(function (m) { return m.id === p.id && !m.removedAt; })[0];
+    if (!row) return fail_('not-found', 'That assignment was not found. It may have been removed.');
+    var now = isoNow_();
+    updateRow_(d.membersT, row, { removedAt: now, updatedAt: now });
+    var gr = findById_(d.groups, row.groupId);
+    log_(d.me, 'cg.member.remove', 'cg', row.id, row.personId, 'group=' + (gr ? unq_(gr.name) : ''));
+    return { ok: true, id: row.id };
+  });
+}
+
+function cgPublicMember_(m, d) {
+  var r = d.peopleById[m.personId];
+  var g = d.groupById[m.groupId];
+  var roles = r ? parseRoles_(r.roles) : [];
+  return { id: m.id, groupId: m.groupId, groupName: g ? unq_(g.name) : '', personId: m.personId,
+    name: r ? r.name : 'Unknown', active: !!(r && bool_(r.active)), teamRole: cgTeamRole_(m.teamRole),
+    hasAreaRole: hasAnyRole_(roles, CG_AREA_ROLES) };
+}
+
+/* ---- guide library + materials (read-only reading; no lessons, no quizzes) ---- */
+
+function cgPublicGuide_(r) {
+  var kind = status_(r.kind) === 'page' ? 'page' : 'link';
+  var url = /^https:\/\/[^\s<>"'`]+$/i.test(String(r.url || '')) ? String(r.url) : '';
+  var o = { id: r.id, kind: kind, title: unq_(r.title), subtitle: unq_(r.subtitle), note: unq_(r.note),
+    featured: kind === 'link' && bool_(r.featured), order: toInt_(r.order), createdAt: r.createdAt, updatedAt: r.updatedAt };
+  if (kind === 'page') o.body = unq_(r.body);
+  else { o.url = url; o.needsLink = !url; }
+  return o;
+}
+
+/**
+ * cgListGuide {token} → {pages, links, canEdit}. Guide pages (order, then title) and materials (newest first). Materials
+ * that still need a link (old uploaded files) are shown to elders only, so they can add a Drive link.
+ */
+function cgListGuide_(p) {
+  var g = requireCg_(p);
+  if (g.error) return g.error;
+  var elder = hasAnyRole_(g.auth.roles, CG_ADMIN_ROLES);
+  var rows = readTable_('CgGuide').rows.filter(function (r) { return r.id && !r.deletedAt; }).map(cgPublicGuide_);
+  var pages = rows.filter(function (r) { return r.kind === 'page'; }).sort(function (a, b) {
+    return (a.order - b.order) || (a.title.toLowerCase() < b.title.toLowerCase() ? -1 : 1);
+  });
+  var links = rows.filter(function (r) { return r.kind === 'link' && (elder || !r.needsLink); }).sort(function (a, b) {
+    return parseMs_(b.createdAt) - parseMs_(a.createdAt);
+  });
+  return { ok: true, pages: pages, links: links, canEdit: elder };
+}
+
+/**
+ * cgSaveGuide {token, id?, kind (create), title, subtitle?, body?, order?, url?, note?, featured?} → {item}. Elders only.
+ * kind "page": title + body (≤ 20000) [+ subtitle, order]. kind "link": title + https url [+ note, featured].
+ * A file upload has no hub equivalent: share the file from Drive and paste its link.
+ */
+function cgSaveGuide_(p) {
+  var g = requireCgAdmin_(p);
+  if (g.error) return g.error;
+  var isNew = p.id === undefined || p.id === null || p.id === '';
+  if (!isNew && !cgIdOk_(p.id)) return invalid_('Unknown guide item.');
+  if (isNew && CG_GUIDE_KINDS.indexOf(p.kind) === -1) return invalid_('kind must be page or link.', 'kind');
+  if (!isNew && p.kind !== undefined && CG_GUIDE_KINDS.indexOf(p.kind) === -1) return invalid_('kind must be page or link.', 'kind');
+  var titleRaw = optStr_(p.title);
+  if (titleRaw === null) return invalid_('Title must be text.', 'title');
+  var title = cleanLine_(titleRaw, CG_GUIDE_TITLE_MAX);
+  if (!title) return invalid_('Add a title.', 'title');
+  var subRaw = optStr_(p.subtitle);
+  var noteRaw = optStr_(p.note);
+  var bodyRaw = optStr_(p.body);
+  var urlRaw = optStr_(p.url);
+  if (subRaw === null) return invalid_('Subtitle must be text.', 'subtitle');
+  if (noteRaw === null) return invalid_('Note must be text.', 'note');
+  if (bodyRaw === null) return invalid_('Text must be text.', 'body');
+  if (urlRaw === null) return invalid_('Link must be text.', 'url');
+  if (p.featured !== undefined && typeof p.featured !== 'boolean') return invalid_('featured must be true or false.', 'featured');
+  var order = null;
+  if (p.order !== undefined && p.order !== null && p.order !== '') {
+    order = Number(p.order);
+    if (!(order >= 1 && order <= 9999 && Math.floor(order) === order)) return invalid_('Order must be a whole number from 1 to 9999.', 'order');
+  }
+  var url = urlRaw.trim();
+  return withLock_(function () {
+    var table = readTable_('CgGuide');
+    var now = isoNow_();
+    var row = null;
+    if (!isNew) {
+      row = table.rows.filter(function (r) { return r.id === p.id && !r.deletedAt; })[0];
+      if (!row) return fail_('not-found', 'That guide item was not found. It may have been deleted.');
+      if (p.kind !== undefined && p.kind !== status_(row.kind)) return invalid_('A page can’t become a link (or the other way round).', 'kind');
+    }
+    var kind = isNew ? p.kind : (status_(row.kind) === 'page' ? 'page' : 'link');
+    var fields = { title: title };
+    if (kind === 'page') {
+      var body = cleanText_(bodyRaw, CG_BODY_MAX);
+      if (!body) return invalid_('Add the page text.', 'body');
+      fields.subtitle = cleanLine_(subRaw, CG_GUIDE_SUB_MAX);
+      fields.body = body;
+      fields.url = '';
+      fields.note = '';
+      fields.featured = false;
+      if (order !== null) fields.order = order;
+      else if (isNew) {
+        var max = 0;
+        table.rows.forEach(function (r) { if (r.id && !r.deletedAt && status_(r.kind) === 'page') max = Math.max(max, toInt_(r.order)); });
+        fields.order = max + 1;
+      }
+    } else {
+      if (!/^https:\/\/[^\s<>"'`]+$/i.test(url) || url.length > LINK_MAX) {
+        return invalid_('Paste a link that starts with https:// (for a file, share it from Google Drive and paste that link).', 'url');
+      }
+      fields.url = url;
+      fields.note = cleanLine_(noteRaw, CG_GUIDE_SUB_MAX);
+      fields.featured = p.featured === true;
+      fields.subtitle = '';
+      fields.body = '';
+    }
+    if (isNew) {
+      var obj = { id: Utilities.getUuid(), kind: kind, order: fields.order || 0, createdBy: g.auth.person.id,
+        createdAt: now, updatedAt: now, deletedAt: '', legacyId: '' };
+      Object.keys(fields).forEach(function (k) { obj[k] = fields[k]; });
+      var rowNum = appendRow_('CgGuide', obj);
+      row = asStored_('CgGuide', obj, rowNum);
+      log_(g.auth.person.id, 'cg.guide.add', 'cg', row.id, '', 'kind=' + kind + '; title=' + title);
+    } else {
+      fields.updatedAt = now;
+      updateRow_(table, row, fields);
+      log_(g.auth.person.id, 'cg.guide.update', 'cg', row.id, '', 'kind=' + kind + '; title=' + title);
+    }
+    return { ok: true, item: cgPublicGuide_(row) };
+  });
+}
+
+/** cgDeleteGuide {token, id} → {id}. Elders only. Soft delete. */
+function cgDeleteGuide_(p) {
+  var g = requireCgAdmin_(p);
+  if (g.error) return g.error;
+  if (!cgIdOk_(p.id)) return invalid_('Unknown guide item.');
+  return withLock_(function () {
+    var table = readTable_('CgGuide');
+    var row = table.rows.filter(function (r) { return r.id === p.id && !r.deletedAt; })[0];
+    if (!row) return fail_('not-found', 'That guide item was not found. It may have been deleted.');
+    var now = isoNow_();
+    updateRow_(table, row, { deletedAt: now, updatedAt: now });
+    log_(g.auth.person.id, 'cg.guide.delete', 'cg', row.id, '', 'title=' + unq_(row.title));
+    return { ok: true, id: row.id };
+  });
+}
+
+/* ---- elder admin ---- */
+
+/**
+ * cgAdmin {token} → {groups (live, then archived), members, people, guests, households, unassignedLeaders}. Elders only.
+ * people = active People {id, name, groupLeader, elder} for the assignment picker (no emails).
+ */
+function cgAdmin_(p) {
+  var g = requireCgAdmin_(p);
+  if (g.error) return g.error;
+  var d = cgLoad_(g.auth);
+  cgLoadPlacements_(d);
+  cgLoadGuests_(d);
+  cgLoadHouseholds_(d);
+  var live = d.liveGroups.slice().sort(cgSortGroups_).map(function (gr) { return cgGroupSummary_(gr, d); });
+  var archived = d.groups.filter(function (gr) { return !!gr.archivedAt; })
+    .sort(function (a, b) { return parseMs_(b.archivedAt) - parseMs_(a.archivedAt); })
+    .map(function (gr) { return cgGroupSummary_(gr, d); });
+  var assigned = {};
+  d.members.forEach(function (m) { assigned[m.personId] = true; });
+  var people = d.people.filter(function (r) { return r.id && bool_(r.active); }).map(function (r) {
+    var roles = parseRoles_(r.roles);
+    return { id: r.id, name: r.name, groupLeader: roles.indexOf('group_leader') !== -1, elder: roles.indexOf('elder') !== -1 };
+  }).sort(cgByName_);
+  var placedIds = {};
+  d.placements.forEach(function (x) { placedIds[x.householdId] = true; });
+  return {
+    ok: true,
+    groups: live.concat(archived),
+    members: d.members.map(function (m) { return cgPublicMember_(m, d); }).sort(function (a, b) {
+      return (a.groupName.toLowerCase() < b.groupName.toLowerCase() ? -1 : a.groupName.toLowerCase() > b.groupName.toLowerCase() ? 1 : 0) ||
+        (CG_TEAM_RANK[a.teamRole] - CG_TEAM_RANK[b.teamRole]) || cgByName_(a, b);
+    }),
+    people: people,
+    unassignedLeaders: people.filter(function (x) { return x.groupLeader && !assigned[x.id]; }),
+    guests: d.guests.map(function (x) { return cgPublicGuest_(x, d); }).sort(cgSortGuests_),
+    households: { total: d.households.length, unplaced: d.households.filter(function (h) { return !placedIds[h.id]; }).length }
+  };
+}
+
+/* ---- one-time setup + import (run from the Apps Script editor) ---- */
+
+/**
+ * Run ONCE from the editor (Run › setupCommunityGroups). Creates the 8 Community Groups tabs with their headers. Safe to
+ * run again: existing tabs and their rows are left exactly as they are (a tab with unexpected headers stops it with an
+ * error instead of being changed).
+ */
+function setupCommunityGroups() {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_WAIT_MS)) throw new Error('setupCommunityGroups: the hub is busy, try again in a minute.');
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    CG_TABS.forEach(function (name) {
+      var existed = !!ss.getSheetByName(name);
+      setupTab_(ss, name);
+      ensuredTabs_[name] = true;
+      console.log('setupCommunityGroups: ' + name + (existed ? ' was already there (rows left as they are).' : ' created.'));
+    });
+    var id = PropertiesService.getScriptProperties().getProperty(CG_IMPORT_PROP);
+    console.log(id ? 'setupCommunityGroups: done. ' + CG_IMPORT_PROP + ' is set; next run importCommunityGroups.'
+      : 'setupCommunityGroups: done. Next: Project Settings › Script properties › Add script property ' + CG_IMPORT_PROP +
+        ' = the old Community Groups Sheet ID, then run importCommunityGroups.');
+  } finally {
+    try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+  }
+  return 'ok';
+}
+
+/**
+ * Run from the editor (Run › importCommunityGroups) after setupCommunityGroups and after setting the Script Property
+ * CG_IMPORT_SHEET_ID to the OLD Community Groups Sheet's ID (from its URL: /spreadsheets/d/<ID>/edit). Copies groups,
+ * families/people, placements, new guests and materials into the Cg* tabs; old lessons become read-only guide pages
+ * (quizzes and progress are not migrated). Old leaders go to CgLegacyLeaders as a checklist only — the import never
+ * creates group memberships, People rows or roles, and never copies sign-in codes. Safe to re-run: rows are matched by
+ * the old ID (upsert), and a row you have changed in the hub since it was imported is left alone.
+ * Logs one summary line per tab.
+ */
+function importCommunityGroups() {
+  var src;
+  if (TEST_MODE) {
+    src = TEST_CG_SOURCE || [];
+  } else {
+    var id = String(PropertiesService.getScriptProperties().getProperty(CG_IMPORT_PROP) || '').trim();
+    if (!id) {
+      console.log('importCommunityGroups: NOT run. Add the Script Property ' + CG_IMPORT_PROP + ' (Project Settings › ' +
+        'Script properties) = the old Community Groups Sheet ID, then run importCommunityGroups again.');
+      return { ok: false, skipped: true };
+    }
+    var old = SpreadsheetApp.openById(id);   // throws a clear Google error if the ID is wrong or not shared with you
+    if (old.getId() === SpreadsheetApp.getActiveSpreadsheet().getId()) {
+      throw new Error('importCommunityGroups: ' + CG_IMPORT_PROP + ' is this hub Sheet. Use the OLD Community Groups Sheet ID.');
+    }
+    src = old.getSheets().map(function (sh) { return { name: sh.getName(), values: sh.getDataRange().getValues() }; });
+  }
+  if (!ensureCgTabs_()) throw new Error('importCommunityGroups: the hub is busy, try again in a minute.');
+  var r = withLock_(function () { return cgImport_(src); });
+  if (!r.ok) throw new Error('importCommunityGroups: the hub is busy, nothing imported; try again in a minute.');
+  r.lines.forEach(function (l) { console.log('importCommunityGroups: ' + l); });
+  return r;
+}
+
+/* Legacy tab names (normalized: lower-case letters and digits only) → old collection. */
+var CG_LEGACY_ALIASES = {
+  groups: ['groups', 'group', 'cggroups', 'communitygroups'],
+  leaders: ['leaders', 'leader', 'groupleaders'],
+  pool: ['pool', 'people', 'families', 'family', 'households', 'household', 'roster'],
+  placements: ['placements', 'placement'],
+  guests: ['guests', 'guest', 'newguests'],
+  materials: ['materials', 'material', 'files', 'resources'],
+  lessons: ['lessons', 'lesson', 'guide', 'guides'],
+  progress: ['progress', 'lessonprogress'],
+  config: ['config', 'settings', 'configuration']
+};
+/* Fields the import maps, per old collection (normalized). Anything else is reported as a skipped column. */
+var CG_LEGACY_FIELDS = {
+  groups: ['name', 'meets', 'area', 'order'],
+  leaders: ['name', 'groupid', 'teamrole', 'isadmin'],
+  pool: ['kind', 'last', 'lastname', 'people', 'own', 'adultchild', 'from', 'status', 'name', 'phone', 'email'],
+  placements: ['groupid', 'status', 'by', 'at', 'householdid', 'poolid', 'entryid'],
+  guests: ['groupid', 'name', 'contact', 'area', 'sunday', 'usher', 'note', 'status', 'by', 'at'],
+  materials: ['title', 'note', 'url', 'assetid', 'featured', 'by', 'at'],
+  lessons: ['title', 'sub', 'subtitle', 'body', 'order'],
+  progress: [],
+  config: []
+};
+/* Read on purpose but never copied (reported with the reason). */
+var CG_LEGACY_DROPPED = {
+  leaders: { code: 'old sign-in code', codehash: 'old sign-in code', hascode: 'old sign-in code', salt: 'old sign-in code',
+    pin: 'old sign-in code', owneronly: 'old sign-in setting', active: 'old sign-in setting' },
+  lessons: { quiz: 'quiz (no quizzes in the hub)', minutes: 'lesson length (no lessons in the hub)' }
+};
+var CG_LEGACY_ID_COLS = ['id', 'key', 'docid', 'documentid'];
+var CG_LEGACY_COLL_COLS = ['collection', 'coll', 'col', 'kind', 'type', 'path'];
+var CG_LEGACY_JSON_COLS = { data: 1, json: 1, doc: 1, value: 1, payload: 1, fields: 1 };
+
+function cgNorm_(s) {
+  return String(s == null ? '' : s).toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function cgLegacyCollection_(name) {
+  var n = cgNorm_(String(name == null ? '' : name).split('/')[0]);
+  var keys = Object.keys(CG_LEGACY_ALIASES);
+  for (var i = 0; i < keys.length; i++) if (CG_LEGACY_ALIASES[keys[i]].indexOf(n) !== -1) return keys[i];
+  return '';
+}
+
+/** Raw cell → trimmed text (Dates → ISO, objects → JSON). */
+function cgText_(v) {
+  if (v === null || v === undefined) return '';
+  if (v instanceof Date) return isNaN(v.getTime()) ? '' : v.toISOString();
+  if (typeof v === 'object') return JSON.stringify(v);
+  return String(v).trim();
+}
+
+function cgFlag_(v) {
+  return v === true || /^(true|yes|y|1)$/i.test(cgText_(v));
+}
+
+/** Old date → YYYY-MM-DD in the hub timezone ('' if none). */
+function cgOldYmd_(v, tz) {
+  if (v instanceof Date) return isNaN(v.getTime()) ? '' : Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+  var s = cgText_(v).slice(0, 10);
+  return validYmd_(s) ? s : '';
+}
+
+/** Old timestamp (Date, ISO text, or epoch ms) → UTC ISO ('' if none). */
+function cgOldIso_(v) {
+  if (v instanceof Date) return isNaN(v.getTime()) ? '' : v.toISOString();
+  if (typeof v === 'number' && v > 1e11) return new Date(v).toISOString();
+  var ms = parseMs_(cgText_(v));
+  return ms ? new Date(ms).toISOString() : '';
+}
+
+/** First non-blank field among names (normalized). */
+function cgField_(rec, names) {
+  for (var i = 0; i < names.length; i++) {
+    var v = rec.f[cgNorm_(names[i])];
+    if (v !== undefined && v !== null && v !== '') return v;
+  }
+  return '';
+}
+
+/** Stable hub id for an imported row: prefix + SHA-256 of (prefix + old id). Same old row → same hub row on every run. */
+function cgLegacyHubId_(prefix, legacyId) {
+  return prefix + '-' + bytesToHex_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,
+    prefix + ':' + legacyId, Utilities.Charset.UTF_8)).slice(0, 24);
+}
+
+/**
+ * Reads the old Sheet defensively. Accepts (a) one tab per collection with flat columns, (b) one tab per collection with
+ * an id column plus a JSON column (data/json/doc/value), or (c) one shared tab with a collection column (collection /
+ * kind / type / path "groups/abc"). Columns are matched by header name. Returns {coll: [{id, f}]} plus report lines.
+ */
+function cgReadLegacy_(src) {
+  var out = {};
+  var seen = {};
+  Object.keys(CG_LEGACY_ALIASES).forEach(function (k) { out[k] = []; seen[k] = {}; });
+  var lines = [];
+  var noId = {};
+  (src || []).forEach(function (tab) {
+    var values = tab.values || [];
+    var tabColl = cgLegacyCollection_(tab.name);
+    if (!values.length || values.length < 2) { lines.push('old tab "' + tab.name + '": empty, skipped.'); return; }
+    var hn = values[0].map(cgNorm_);
+    var idCol = -1;
+    CG_LEGACY_ID_COLS.forEach(function (c) { if (idCol === -1 && hn.indexOf(c) !== -1) idCol = hn.indexOf(c); });
+    var collCol = -1;
+    if (!tabColl) CG_LEGACY_COLL_COLS.forEach(function (c) { if (collCol === -1 && hn.indexOf(c) !== -1) collCol = hn.indexOf(c); });
+    if (!tabColl && collCol === -1) {
+      lines.push('old tab "' + tab.name + '": not a Community Groups collection, skipped (nothing read).');
+      return;
+    }
+    var unknownColl = 0;
+    for (var r = 1; r < values.length; r++) {
+      var row = values[r];
+      if (!row.some(function (v) { return cgText_(v) !== ''; })) continue;
+      var coll = tabColl || cgLegacyCollection_(row[collCol]);
+      if (!coll) { unknownColl++; continue; }
+      var f = {};
+      var jsonCols = [];
+      hn.forEach(function (h, i) {
+        if (!h || i === idCol || i === collCol) return;
+        if (CG_LEGACY_JSON_COLS[h]) { jsonCols.push(i); return; }
+        f[h] = row[i];
+        seen[coll][h] = true;
+      });
+      jsonCols.forEach(function (i) {
+        var v = row[i];
+        var obj = null;
+        if (typeof v === 'string' && /^\s*\{/.test(v)) { try { obj = JSON.parse(v); } catch (e) { obj = null; } }
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) { f[hn[i]] = v; seen[coll][hn[i]] = true; return; }
+        Object.keys(obj).forEach(function (k) {
+          var nk = cgNorm_(k);
+          if (!nk) return;
+          if (f[nk] === undefined || f[nk] === '') f[nk] = obj[k];
+          seen[coll][nk] = true;
+        });
+      });
+      var id = idCol === -1 ? '' : cgText_(row[idCol]);
+      if (!id && collCol !== -1 && /\//.test(cgText_(row[collCol]))) id = cgText_(row[collCol]).split('/').slice(1).join('/');
+      if (!id && f.id !== undefined) id = cgText_(f.id);
+      delete f.id;
+      if (coll === 'config' || coll === 'progress') { out[coll].push({ id: id, f: f }); continue; }
+      if (!id) { noId[coll] = (noId[coll] || 0) + 1; continue; }
+      out[coll].push({ id: id.slice(0, 200), f: f });
+    }
+    if (unknownColl) lines.push('old tab "' + tab.name + '": ' + unknownColl + ' rows of other collections skipped.');
+  });
+  Object.keys(out).forEach(function (coll) {
+    var known = CG_LEGACY_FIELDS[coll] || [];
+    var dropped = CG_LEGACY_DROPPED[coll] || {};
+    var skipped = [];
+    var reasons = [];
+    Object.keys(seen[coll]).forEach(function (h) {
+      if (h === 'id' || known.indexOf(h) !== -1) return;
+      if (dropped[h]) reasons.push(h + ' (' + dropped[h] + ')');
+      else skipped.push(h);
+    });
+    if (reasons.length) lines.push('old ' + coll + ': not migrated on purpose: ' + reasons.join(', ') + '.');
+    if (skipped.length) lines.push('old ' + coll + ': unknown columns skipped: ' + skipped.join(', ') + '.');
+    if (noId[coll]) lines.push('old ' + coll + ': ' + noId[coll] + ' rows without an id skipped.');
+  });
+  return { data: out, lines: lines };
+}
+
+/**
+ * Upsert helper. index = {legacyId: row}. desired = full row object (minus id/createdAt/updatedAt for existing rows).
+ * New → queued for one bulk append. Existing → updated only if never edited in the hub (createdAt === updatedAt) or
+ * `always` (reference data with no hub edit path). Hub-side state columns (archivedAt, deletedAt, removedAt) are never
+ * touched on an existing row, so a re-run never brings back something removed in the hub.
+ */
+function cgUpsert_(table, index, legacyId, desired, counts, inserts, always) {
+  var row = index[legacyId];
+  if (!row) {
+    inserts.push(desired);
+    index[legacyId] = desired;   // later records with the same old id update the queued object instead
+    counts.added++;
+    return desired;
+  }
+  if (!row._row) {                // queued in this run (duplicate old id): last one wins
+    Object.keys(desired).forEach(function (k) { if (k !== 'id' && k !== 'createdAt') row[k] = desired[k]; });
+    return row;
+  }
+  var state = { id: 1, createdAt: 1, updatedAt: 1, archivedAt: 1, deletedAt: 1, removedAt: 1, legacyId: 1, importedAt: 1 };
+  var patch = {};
+  Object.keys(desired).forEach(function (k) {
+    if (state[k]) return;
+    var s = safeCell_(desired[k], cellMax_(table.name, k));
+    var cur = String(row[k] == null ? '' : row[k]);
+    if (cur !== s && cur !== s.replace(/^'/, '')) patch[k] = desired[k];
+  });
+  if (!Object.keys(patch).length) { counts.unchanged++; return row; }
+  if (!always && row.createdAt && row.updatedAt && row.createdAt !== row.updatedAt) { counts.kept++; return row; }
+  updateRow_(table, row, patch);
+  counts.updated++;
+  return row;
+}
+
+/**
+ * The import itself (inside the lock). src = [{name, values}]. Returns {ok, counts, lines}. Never creates People rows,
+ * roles or CgMembers rows; never copies sign-in codes; lessons only ever become read-only guide pages.
+ */
+function cgImport_(src) {
+  var tz = hubTimezone_();
+  var now = isoNow_();
+  var read = cgReadLegacy_(src);
+  var L = read.data;
+  var lines = read.lines.slice();
+  var counts = {};
+  var mk = function (name) { counts[name] = { read: 0, added: 0, updated: 0, unchanged: 0, kept: 0, skipped: 0 }; return counts[name]; };
+  var byLegacy = function (t) {
+    var ix = {};
+    t.rows.forEach(function (r) { if (r.legacyId) ix[String(r.legacyId).replace(/^'/, '')] = r; });
+    return ix;
+  };
+
+  // Groups.
+  var groupsT = readTable_('CgGroups');
+  var gIx = byLegacy(groupsT);
+  var gC = mk('CgGroups');
+  var gIns = [];
+  var groupHub = {};       // old group id → hub group row
+  L.groups.forEach(function (rec, i) {
+    gC.read++;
+    var name = cleanLine_(cgText_(cgField_(rec, ['name'])), CG_GROUP_NAME_MAX) || 'Unnamed group';
+    var order = toInt_(cgField_(rec, ['order'])) || i + 1;
+    var row = cgUpsert_(groupsT, gIx, rec.id, { id: cgLegacyHubId_('cgg', rec.id), name: name,
+      meets: cleanLine_(cgText_(cgField_(rec, ['meets'])), CG_FIELD_MAX), area: cleanLine_(cgText_(cgField_(rec, ['area'])), CG_FIELD_MAX),
+      order: order, createdBy: '', createdAt: now, updatedAt: now, archivedAt: '', legacyId: rec.id }, gC, gIns, false);
+    groupHub[rec.id] = row;
+  });
+  appendRows_('CgGroups', gIns);
+
+  // Old leaders: names + flags for Cristian's checklist only. Never People rows, roles, memberships or codes.
+  var leaderName = {};
+  var llT = readTable_('CgLegacyLeaders');
+  var llIx = byLegacy(llT);
+  var llC = mk('CgLegacyLeaders');
+  var llIns = [];
+  var ambiguous = 0;
+  L.leaders.forEach(function (rec) {
+    llC.read++;
+    var name = cleanLine_(cgText_(cgField_(rec, ['name'])), NAME_MAX);
+    leaderName[rec.id] = name;
+    var oldGroup = cgText_(cgField_(rec, ['groupId']));
+    var hubGroup = oldGroup ? groupHub[oldGroup] : null;
+    var wasAdmin = cgFlag_(cgField_(rec, ['isAdmin']));
+    var role = status_(cgText_(cgField_(rec, ['teamRole'])));
+    role = ['leader', 'support', 'connector'].indexOf(role) === -1 ? (hubGroup ? 'leader' : '') : role;
+    var note;
+    if (wasAdmin && hubGroup) {
+      ambiguous++;
+      note = 'Ambiguous: admin AND in a group in the old app. Not assigned. Assign them in Groups admin only if they really belong to this group.';
+    } else if (hubGroup) {
+      note = 'Not assigned automatically. Add them in People and roles (Group leader role), then assign them in Groups admin.';
+    } else if (wasAdmin) {
+      note = 'Admin with no group. Give them the Elder role if they should be an admin; no group needed.';
+    } else {
+      note = oldGroup ? 'Their old group was not found in the old data.' : 'No group in the old app.';
+    }
+    var desired = { legacyId: rec.id, name: name, groupId: hubGroup ? hubGroup.id : '', groupName: hubGroup ? unq_(hubGroup.name) : '',
+      teamRole: role, wasAdmin: wasAdmin, note: note, importedAt: now };
+    if (llIx[rec.id] && llIx[rec.id]._row) {
+      var cur = llIx[rec.id];
+      var patch = {};
+      ['name', 'groupId', 'groupName', 'teamRole', 'wasAdmin', 'note'].forEach(function (k) {
+        if (!sameCell_(cur[k], desired[k])) patch[k] = desired[k];
+      });
+      if (Object.keys(patch).length) { patch.importedAt = now; updateRow_(llT, cur, patch); llC.updated++; } else llC.unchanged++;
+    } else if (!llIx[rec.id]) {
+      llIns.push(desired);
+      llIx[rec.id] = desired;
+      llC.added++;
+    }
+  });
+  appendRows_('CgLegacyLeaders', llIns);
+  if (ambiguous) {
+    lines.push('ATTENTION: ' + ambiguous + ' old leader(s) were admins AND in a group. No membership was created for them; ' +
+      'see CgLegacyLeaders and assign only the ones who really belong to a group.');
+  }
+
+  // Families / people (reference data from the old app's Planning Center pool: always refreshed).
+  var hhT = readTable_('CgHouseholds');
+  var hpT = readTable_('CgHouseholdPeople');
+  var hhIx = byLegacy(hhT);
+  var hpIx = byLegacy(hpT);
+  var hhC = mk('CgHouseholds');
+  var hpC = mk('CgHouseholdPeople');
+  var hhIns = [];
+  var hpIns = [];
+  var hhHub = {};
+  L.pool.forEach(function (rec) {
+    hhC.read++;
+    var people = cgField_(rec, ['people']);
+    if (typeof people === 'string' && /^\s*\[/.test(people)) { try { people = JSON.parse(people); } catch (e) { people = null; } }
+    if (!Array.isArray(people)) {
+      var single = cleanLine_(cgText_(cgField_(rec, ['name'])), NAME_MAX);
+      people = single ? [{ name: single, phone: cgText_(cgField_(rec, ['phone'])), email: cgText_(cgField_(rec, ['email'])) }] : [];
+    }
+    people = people.filter(function (x) { return x && typeof x === 'object' && cleanLine_(cgText_(x.name), NAME_MAX); });
+    var last = cleanLine_(cgText_(cgField_(rec, ['last', 'lastName'])), NAME_MAX);
+    if (!people.length && !last) { hhC.skipped++; return; }
+    var kind = status_(cgText_(cgField_(rec, ['kind']))) === 'family' ? 'family' : 'person';
+    var row = cgUpsert_(hhT, hhIx, rec.id, { id: cgLegacyHubId_('cgh', rec.id), kind: kind, lastName: last,
+      status: cleanLine_(cgText_(cgField_(rec, ['status'])), 20), ownHousehold: cgFlag_(cgField_(rec, ['own'])),
+      adultChild: cgFlag_(cgField_(rec, ['adultChild'])), fromHousehold: cleanLine_(cgText_(cgField_(rec, ['from'])), NAME_MAX),
+      createdAt: now, updatedAt: now, removedAt: '', legacyId: rec.id }, hhC, hhIns, true);
+    hhHub[rec.id] = row;
+    people.forEach(function (x, i) {
+      hpC.read++;
+      var key = rec.id + '#' + i;
+      cgUpsert_(hpT, hpIx, key, { id: cgLegacyHubId_('cghp', key), householdId: row.id,
+        name: cleanLine_(cgText_(x.name), NAME_MAX), isChild: cgFlag_(x.kid) || cgFlag_(x.child),
+        age: cleanLine_(cgText_(x.age), 10), phone: cleanLine_(cgText_(x.phone), 40), email: cleanLine_(cgText_(x.email), 254),
+        order: i + 1, createdAt: now, updatedAt: now, removedAt: '', legacyId: key }, hpC, hpIns, true);
+    });
+    // People who left this family in the old data since the last import: soft-remove their extra rows.
+    hpT.rows.forEach(function (x) {
+      var lid = String(x.legacyId || '').replace(/^'/, '');
+      var hash = lid.lastIndexOf('#');
+      if (hash === -1 || lid.slice(0, hash) !== rec.id || x.removedAt) return;
+      if (toInt_(lid.slice(hash + 1)) >= people.length) { updateRow_(hpT, x, { removedAt: now }); hpC.updated++; }
+    });
+  });
+  appendRows_('CgHouseholds', hhIns);
+  appendRows_('CgHouseholdPeople', hpIns);
+
+  // Placements (old ids are the family's pool id). Explicit placements only.
+  var plT = readTable_('CgPlacements');
+  var plIx = byLegacy(plT);
+  var plC = mk('CgPlacements');
+  var plIns = [];
+  var liveGroupIds = {};
+  groupsT.rows.concat(gIns).forEach(function (gr) { if (gr.id && !gr.archivedAt) liveGroupIds[gr.id] = true; });
+  var takenBy = {};        // hub household id → a live placement not from this old row
+  plT.rows.forEach(function (x) {
+    if (x.id && !x.removedAt && liveGroupIds[x.groupId]) takenBy[x.householdId] = String(x.legacyId || '').replace(/^'/, '') || '(hub)';
+  });
+  L.placements.forEach(function (rec) {
+    plC.read++;
+    var hhLegacy = cgText_(cgField_(rec, ['householdId', 'poolId', 'entryId'])) || rec.id;
+    var hh = hhHub[hhLegacy] || hhIx[hhLegacy];
+    var gr = groupHub[cgText_(cgField_(rec, ['groupId']))];
+    if (!hh || !gr) { plC.skipped++; return; }
+    if (takenBy[hh.id] && takenBy[hh.id] !== rec.id) { plC.skipped++; return; }
+    var st = status_(cgText_(cgField_(rec, ['status'])));
+    var at = cgOldIso_(cgField_(rec, ['at'])) || now;
+    cgUpsert_(plT, plIx, rec.id, { id: cgLegacyHubId_('cgp', rec.id), householdId: hh.id, groupId: gr.id,
+      status: CG_PLACEMENT_STATUSES.indexOf(st) === -1 ? 'reached' : st, addedBy: '',
+      addedByName: leaderName[cgText_(cgField_(rec, ['by']))] || '', createdAt: at, updatedAt: at, removedAt: '',
+      legacyId: rec.id }, plC, plIns, false);
+    takenBy[hh.id] = rec.id;
+  });
+  appendRows_('CgPlacements', plIns);
+
+  // New guests.
+  var guT = readTable_('CgGuests');
+  var guIx = byLegacy(guT);
+  var guC = mk('CgGuests');
+  var guIns = [];
+  L.guests.forEach(function (rec) {
+    guC.read++;
+    var gr = groupHub[cgText_(cgField_(rec, ['groupId']))];
+    var name = cleanLine_(cgText_(cgField_(rec, ['name'])), CG_FIELD_MAX);
+    if (!gr || !name) { guC.skipped++; return; }
+    var st = status_(cgText_(cgField_(rec, ['status'])));
+    var at = cgOldIso_(cgField_(rec, ['at'])) || now;
+    cgUpsert_(guT, guIx, rec.id, { id: cgLegacyHubId_('cgu', rec.id), groupId: gr.id, name: name,
+      contact: cleanLine_(cgText_(cgField_(rec, ['contact'])), CG_CONTACT_MAX), area: cleanLine_(cgText_(cgField_(rec, ['area'])), CG_FIELD_MAX),
+      sunday: cgOldYmd_(cgField_(rec, ['sunday']), tz), usher: cleanLine_(cgText_(cgField_(rec, ['usher'])), CG_FIELD_MAX),
+      note: cleanText_(cgText_(cgField_(rec, ['note'])), CG_NOTE_MAX), status: CG_GUEST_STATUSES.indexOf(st) === -1 ? 'new' : st,
+      loggedBy: '', loggedByName: leaderName[cgText_(cgField_(rec, ['by']))] || '', createdAt: at, updatedAt: at, deletedAt: '',
+      legacyId: rec.id }, guC, guIns, false);
+  });
+  appendRows_('CgGuests', guIns);
+
+  // Guide: materials → links; lessons → read-only pages (title, subtitle, body, order). No quiz, no progress.
+  var gdT = readTable_('CgGuide');
+  var gdIx = byLegacy(gdT);
+  var mC = mk('CgGuide (materials)');
+  var lC = mk('CgGuide (lesson text → guide pages)');
+  var gdIns = [];
+  var needLink = 0;
+  L.materials.forEach(function (rec) {
+    mC.read++;
+    var title = cleanLine_(cgText_(cgField_(rec, ['title'])), CG_GUIDE_TITLE_MAX);
+    if (!title) { mC.skipped++; return; }
+    var url = cgText_(cgField_(rec, ['url']));
+    if (!/^https:\/\/[^\s<>"'`]+$/i.test(url) || url.length > LINK_MAX) url = '';
+    if (!url) needLink++;
+    var at = cgOldIso_(cgField_(rec, ['at'])) || now;
+    var lid = 'material:' + rec.id;
+    cgUpsert_(gdT, gdIx, lid, { id: cgLegacyHubId_('cgm', rec.id), kind: 'link', title: title, subtitle: '', body: '',
+      url: url, note: cleanLine_(cgText_(cgField_(rec, ['note'])), CG_GUIDE_SUB_MAX), featured: cgFlag_(cgField_(rec, ['featured'])),
+      order: 0, createdBy: '', createdAt: at, updatedAt: at, deletedAt: '', legacyId: lid }, mC, gdIns, false);
+  });
+  var quizzes = 0;
+  var cut = 0;
+  L.lessons.forEach(function (rec, i) {
+    lC.read++;
+    var title = cleanLine_(cgText_(cgField_(rec, ['title'])), CG_GUIDE_TITLE_MAX);
+    var bodyRaw = cgText_(cgField_(rec, ['body']));
+    if (!title || !bodyRaw) { lC.skipped++; return; }
+    if (rec.f.quiz !== undefined && rec.f.quiz !== '' && rec.f.quiz !== null) quizzes++;
+    if (bodyRaw.length > CG_BODY_MAX) cut++;
+    var lid = 'lesson:' + rec.id;
+    cgUpsert_(gdT, gdIx, lid, { id: cgLegacyHubId_('cgl', rec.id), kind: 'page', title: title,
+      subtitle: cleanLine_(cgText_(cgField_(rec, ['sub', 'subtitle'])), CG_GUIDE_SUB_MAX), body: cleanText_(bodyRaw, CG_BODY_MAX),
+      url: '', note: '', featured: false, order: toInt_(cgField_(rec, ['order'])) || i + 1, createdBy: '', createdAt: now,
+      updatedAt: now, deletedAt: '', legacyId: lid }, lC, gdIns, false);
+  });
+  appendRows_('CgGuide', gdIns);
+  if (needLink) lines.push('ATTENTION: ' + needLink + ' material(s) were uploaded files (or had no https link) in the old app. ' +
+    'They are shown to elders only, marked "Needs a link": share each file from Google Drive and paste the link.');
+  if (L.lessons.length) lines.push('Old lessons: ' + lC.read + ' read; their text became read-only guide pages. ' +
+    quizzes + ' quiz set(s) were dropped; lesson progress was not imported' + (cut ? '; ' + cut + ' long text(s) were cut at ' + CG_BODY_MAX + ' characters' : '') + '.');
+  if (L.progress.length) lines.push('Old lesson progress: ' + L.progress.length + ' row(s) not imported (no lessons in the hub).');
+  if (L.config.length) lines.push('Old config: ' + L.config.length + ' row(s) not imported (the hub has its own settings).');
+
+  var summary = Object.keys(counts).map(function (k) {
+    var c = counts[k];
+    return k + ': ' + c.read + ' read → ' + c.added + ' added, ' + c.updated + ' updated, ' + c.unchanged + ' unchanged, ' +
+      c.kept + ' kept (changed in the hub), ' + c.skipped + ' skipped';
+  });
+  return { ok: true, counts: counts, lines: summary.concat(lines) };
+}
+
+/* ------------------------------------------------------------------ */
 /* Auth                                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -2627,8 +3996,13 @@ function appendRow_(name, obj) {
   if (r > sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(), 50);
   var range = sheet.getRange(r, 1, 1, headers.length);
   range.setNumberFormat('@');
-  range.setValues([headers.map(function (h) { return safeCell_(obj[h]); })]);
+  range.setValues([headers.map(function (h) { return safeCell_(obj[h], cellMax_(name, h)); })]);
   return r;
+}
+
+/** Cell cap for one column: CELL_MAX override, or undefined (= safeCell_'s default 2000). */
+function cellMax_(name, header) {
+  return CELL_MAX[name] && CELL_MAX[name][header] ? CELL_MAX[name][header] : undefined;
 }
 
 /** Appends many rows in one write (every cell through safeCell_). Call inside the lock. */
@@ -2641,7 +4015,7 @@ function appendRows_(name, objs) {
   if (short > 0) sheet.insertRowsAfter(sheet.getMaxRows(), short + 50);
   var range = sheet.getRange(first, 1, objs.length, headers.length);
   range.setNumberFormat('@');
-  range.setValues(objs.map(function (o) { return headers.map(function (h) { return safeCell_(o[h]); }); }));
+  range.setValues(objs.map(function (o) { return headers.map(function (h) { return safeCell_(o[h], cellMax_(name, h)); }); }));
 }
 
 /** Writes patch fields onto an existing row (and mirrors them on the in-memory row object). */
@@ -2649,7 +4023,7 @@ function updateRow_(table, row, patch) {
   Object.keys(patch).forEach(function (k) {
     var col = table.headers.indexOf(k);
     if (col === -1) throw new Error('updateRow_: unknown column ' + k);
-    var val = safeCell_(patch[k]);
+    var val = safeCell_(patch[k], cellMax_(table.name, k));
     table.sheet.getRange(row._row, col + 1).setNumberFormat('@').setValue(val);
     row[k] = val;
   });
@@ -3748,6 +5122,371 @@ function runTests() {
       getProject_({ token: tok3E, id: p1 }).ok && getProject_({ token: tok3A, id: p1 }).error === 'forbidden' &&
       saveTask_({ token: tok3E, projectId: p1, title: TEST_PREFIX + 'x' }).error === 'validation-error');
 
+    /* ---------------- Part 2: Community Groups ---------------- */
+    // Live Cg* rows may exist (after the real import): every check below is relative to __test__ rows only.
+    var cE1 = TEST_PREFIX + 'cgE1', cE2 = TEST_PREFIX + 'cgE2', cE3 = TEST_PREFIX + 'cgE3', cL1 = TEST_PREFIX + 'cgL1';
+    var cL2 = TEST_PREFIX + 'cgL2', cGL0 = TEST_PREFIX + 'cgGL0', cNo = TEST_PREFIX + 'cgNo', cOff = TEST_PREFIX + 'cgOff';
+    var cgEmail = function (n) { return TEST_PREFIX + 'cg.' + n + '@example.test'; };
+    var nowCg = isoNow_();
+    [
+      { id: cE1, name: TEST_PREFIX + 'CG Elder One', email: cgEmail('e1'), roles: 'elder' },          // no group
+      { id: cE2, name: TEST_PREFIX + 'CG Elder Two', email: cgEmail('e2'), roles: 'elder' },          // leads G2
+      { id: cE3, name: TEST_PREFIX + 'CG Elder Three', email: cgEmail('e3'), roles: 'elder' },        // plain member of G3
+      { id: cL1, name: TEST_PREFIX + 'CG Leader One', email: cgEmail('l1'), roles: 'group_leader' },  // leads G1
+      { id: cL2, name: TEST_PREFIX + 'CG Support Two', email: cgEmail('l2'), roles: 'group_leader' }, // support in G2
+      { id: cGL0, name: TEST_PREFIX + 'CG Leader Zero', email: cgEmail('gl0'), roles: 'design' },     // gets group_leader below
+      { id: cNo, name: TEST_PREFIX + 'CG No Role', email: cgEmail('none'), roles: '' },
+      { id: cOff, name: TEST_PREFIX + 'CG Inactive', email: cgEmail('off'), roles: 'group_leader', active: false }
+    ].forEach(function (p) {
+      if (p.active === undefined) p.active = true;
+      p.assignmentEmails = true; p.createdAt = nowCg; p.updatedAt = nowCg;
+      appendRow_('People', p);
+    });
+    var tkE1 = signIn(cgEmail('e1')).verify.token;
+    var tkE2 = signIn(cgEmail('e2')).verify.token;
+    var tkE3 = signIn(cgEmail('e3')).verify.token;
+    var tkL1 = signIn(cgEmail('l1')).verify.token;
+    var tkL2 = signIn(cgEmail('l2')).verify.token;
+    var tkGL0 = signIn(cgEmail('gl0')).verify.token;
+    var tkNo = signIn(cgEmail('none')).verify.token;
+    check('cg: test people signed in', !!(tkE1 && tkE2 && tkE3 && tkL1 && tkL2 && tkGL0 && tkNo));
+    var cgMemberRowsFor = function (pid) {
+      return readTable_('CgMembers').rows.filter(function (m) { return m.personId === pid; }).length;
+    };
+
+    // Area access.
+    check('cg: signed out → signed-out', cgOverview_({ token: 'nope' }).error === 'signed-out');
+    check('cg: no area role → forbidden on every action',
+      cgOverview_({ token: tkNo }).error === 'forbidden' && cgListGuide_({ token: tkNo }).error === 'forbidden' &&
+      cgGetGroup_({ token: tkNo, groupId: 'x' }).error === 'forbidden' && cgAdmin_({ token: tkNo }).error === 'forbidden' &&
+      cgSaveGroup_({ token: tkNo, name: TEST_PREFIX + 'G' }).error === 'forbidden' &&
+      cgOverview_({ token: tkGL0 }).error === 'forbidden');
+    check('cg: area shows in getHome only with elder or group_leader',
+      keysOf(me_({ token: tkL1 }).areas).indexOf('community_groups') !== -1 &&
+      keysOf(me_({ token: tkNo }).areas).indexOf('community_groups') === -1);
+    check('cg: no lesson or quiz actions/tabs exist',
+      !Object.keys(ACTIONS).some(function (k) { return /lesson|quiz/i.test(k); }) &&
+      !Object.keys(TABS).some(function (k) { return /lesson|quiz|progress/i.test(k); }));
+
+    // Granting elder / group_leader never creates a membership.
+    var grant1 = savePerson_({ token: tkE1, id: cGL0, name: TEST_PREFIX + 'CG Leader Zero', email: cgEmail('gl0'),
+      roles: ['design', 'group_leader'] });
+    var grant2 = savePerson_({ token: tkE1, id: cNo, name: TEST_PREFIX + 'CG No Role', email: cgEmail('none'), roles: ['elder'] });
+    check('cg: granting group_leader / elder creates no group membership',
+      grant1.ok && grant2.ok && cgMemberRowsFor(cGL0) === 0 && cgMemberRowsFor(cNo) === 0, [grant1, grant2]);
+    var ovNo = cgOverview_({ token: tkNo });
+    check('cg: newly granted elder sees no My Group', ovNo.ok && ovNo.isAdmin && ovNo.myGroups.length === 0, ovNo);
+    savePerson_({ token: tkE1, id: cNo, name: TEST_PREFIX + 'CG No Role', email: cgEmail('none'), roles: [] });
+    check('cg: removing the role closes the area again', cgOverview_({ token: tkNo }).error === 'forbidden');
+
+    // Groups: create (elder only), validation, no fixed count, creator is not a member.
+    var before = cgAdmin_({ token: tkE1 });
+    var liveBefore = before.ok ? before.groups.filter(function (x) { return !x.archived; }).length : -1;
+    check('cg: group create is elder-only',
+      cgSaveGroup_({ token: tkL1, name: TEST_PREFIX + 'Nope' }).error === 'forbidden');
+    check('cg: group name required', cgSaveGroup_({ token: tkE1, name: '  ' }).error === 'validation-error' &&
+      cgSaveGroup_({ token: tkE1, name: 5 }).error === 'validation-error');
+    var G1 = cgSaveGroup_({ token: tkE1, name: TEST_PREFIX + 'North', meets: 'Tue 7pm', area: 'North side' });
+    var G2 = cgSaveGroup_({ token: tkE1, name: TEST_PREFIX + 'South', meets: 'Wed 7pm', area: 'South side' });
+    var G3 = cgSaveGroup_({ token: tkE1, name: TEST_PREFIX + 'East', meets: '', area: '' });
+    var G4 = cgSaveGroup_({ token: tkE1, name: TEST_PREFIX + 'West' });
+    var g1 = G1.ok ? G1.group.id : '', g2 = G2.ok ? G2.group.id : '', g3 = G3.ok ? G3.group.id : '', g4 = G4.ok ? G4.group.id : '';
+    check('cg: elder creates groups with name / meets / area',
+      G1.ok && G1.group.name === TEST_PREFIX + 'North' && G1.group.meets === 'Tue 7pm' && G1.group.area === 'North side' &&
+      G2.ok && G3.ok && G4.ok, [G1, G2, G3, G4]);
+    check('cg: a new group starts empty and the creator is not a member',
+      G1.ok && G1.group.team.length === 0 && !G1.group.mine && G1.group.label === G1.group.name &&
+      cgMemberRowsFor(cE1) === 0 && G1.group.counts.committed === 0);
+    var after = cgAdmin_({ token: tkE1 });
+    check('cg: group count grows with what elders add (no fixed list)',
+      after.ok && after.groups.filter(function (x) { return !x.archived; }).length === liveBefore + 4);
+    check('cg: duplicate live name rejected (case-insensitive)',
+      cgSaveGroup_({ token: tkE1, name: TEST_PREFIX + 'NORTH' }).error === 'validation-error');
+    var edG4 = cgSaveGroup_({ token: tkE1, id: g4, name: TEST_PREFIX + 'West Side', meets: 'Thu 6:30pm', area: 'West' });
+    check('cg: elder edits group details', edG4.ok && edG4.group.name === TEST_PREFIX + 'West Side' &&
+      edG4.group.meets === 'Thu 6:30pm' && edG4.group.area === 'West', edG4);
+    var injG = cgSaveGroup_({ token: tkE1, id: g4, name: '=HYPERLINK("x")', meets: '', area: '' });
+    // Same check as the Step 1 injection test: no formula in the cell, the text kept (Sheets may drop the leading ').
+    var cgNoFormula = function (tab, row, header) {
+      return !!row && readTable_(tab).sheet.getRange(row._row, TABS[tab].indexOf(header) + 1).getFormula() === '';
+    };
+    var g4row = findById_(readTable_('CgGroups').rows, g4);
+    check('cg: formula-like group name stored as text, shown as typed',
+      injG.ok && cgNoFormula('CgGroups', g4row, 'name') && String(g4row.name).replace(/^'/, '') === '=HYPERLINK("x")' &&
+      injG.group.name === '=HYPERLINK("x")', g4row);
+    cgSaveGroup_({ token: tkE1, id: g4, name: TEST_PREFIX + 'West Side', meets: '', area: '' });
+
+    // Team assignments: elder only, explicit, any team role.
+    check('cg: assigning is elder-only',
+      cgSaveMember_({ token: tkL1, groupId: g1, personId: cL1, teamRole: 'leader' }).error === 'forbidden');
+    check('cg: assignment validation (role, inactive person, unknown group)',
+      cgSaveMember_({ token: tkE1, groupId: g1, personId: cL1, teamRole: 'boss' }).error === 'validation-error' &&
+      cgSaveMember_({ token: tkE1, groupId: g1, personId: cOff, teamRole: 'leader' }).error === 'validation-error' &&
+      cgSaveMember_({ token: tkE1, groupId: TEST_PREFIX + 'nogroup', personId: cL1, teamRole: 'leader' }).error === 'not-found');
+    var mL1 = cgSaveMember_({ token: tkE1, groupId: g1, personId: cL1, teamRole: 'leader' });
+    var mE2 = cgSaveMember_({ token: tkE1, groupId: g2, personId: cE2, teamRole: 'leader' });
+    var mL2 = cgSaveMember_({ token: tkE1, groupId: g2, personId: cL2, teamRole: 'support' });
+    var mE3 = cgSaveMember_({ token: tkE1, groupId: g3, personId: cE3, teamRole: 'member' });
+    var mNo = cgSaveMember_({ token: tkE1, groupId: g3, personId: cNo, teamRole: 'connector' });
+    check('cg: elder assigns leaders / support / plain members',
+      mL1.ok && mE2.ok && mL2.ok && mE3.ok && mNo.ok && mL1.member.teamRole === 'leader' && mL2.member.teamRole === 'support' &&
+      mE3.member.teamRole === 'member', [mL1, mE2, mL2, mE3]);
+    check('cg: assigning someone without an area role says so (and changes no roles)',
+      mNo.ok && mNo.hasAreaRole === false && mL1.hasAreaRole === true &&
+      parseRoles_(findById_(readTable_('People').rows, cNo).roles).length === 0);
+    var mL1again = cgSaveMember_({ token: tkE1, groupId: g1, personId: cL1, teamRole: 'leader' });
+    check('cg: re-assigning upserts (one row per person per group)',
+      mL1again.ok && mL1again.member.id === mL1.member.id &&
+      readTable_('CgMembers').rows.filter(function (m) { return m.personId === cL1 && !m.removedAt; }).length === 1);
+
+    // My Group vs admin view.
+    var ovE1 = cgOverview_({ token: tkE1 });
+    check('cg: elder with no group → no My Group, but every group listed',
+      ovE1.ok && ovE1.isAdmin && ovE1.myGroups.length === 0 &&
+      [g1, g2, g3, g4].every(function (id) { return !!findById_(ovE1.groups, id); }) &&
+      ovE1.groups.every(function (x) { return !x.mine && x.label === x.name; }), ovE1.ok ? ovE1.myGroups : ovE1);
+    var vE1 = cgGetGroup_({ token: tkE1, groupId: g1 });
+    check('cg: elder viewing a group they are not in gets the group\'s name, not "My group"',
+      vE1.ok && vE1.group.label === TEST_PREFIX + 'North' && vE1.group.mine === false && vE1.group.myTeamRole === '', vE1);
+    var ovE2 = cgOverview_({ token: tkE2 });
+    var vE2own = cgGetGroup_({ token: tkE2, groupId: g2 });
+    var vE2other = cgGetGroup_({ token: tkE2, groupId: g1 });
+    check('cg: elder who leads a group → that group is My group; other groups keep their names',
+      ovE2.ok && ovE2.myGroups.length === 1 && ovE2.myGroups[0].id === g2 && ovE2.myGroups[0].label === CG_MY_GROUP_LABEL &&
+      vE2own.ok && vE2own.group.mine && vE2own.group.myTeamRole === 'leader' &&
+      vE2other.ok && !vE2other.group.mine && vE2other.group.label === TEST_PREFIX + 'North');
+    var ovE3 = cgOverview_({ token: tkE3 });
+    check('cg: elder who is a plain participant → My group with role member',
+      ovE3.ok && ovE3.myGroups.length === 1 && ovE3.myGroups[0].id === g3 && ovE3.myGroups[0].myTeamRole === 'member');
+    var ovL1 = cgOverview_({ token: tkL1 });
+    check('cg: group leader sees only their own group',
+      ovL1.ok && !ovL1.isAdmin && ovL1.myGroups.length === 1 && ovL1.myGroups[0].id === g1 &&
+      ovL1.groups.length === 1 && ovL1.groups[0].label === CG_MY_GROUP_LABEL, ovL1);
+    check('cg: group leader cannot open another group or the admin',
+      cgGetGroup_({ token: tkL1, groupId: g2 }).error === 'forbidden' && cgAdmin_({ token: tkL1 }).error === 'forbidden' &&
+      cgListHouseholds_({ token: tkL1, groupId: g2 }).error === 'forbidden');
+    var ovGL0 = cgOverview_({ token: tkGL0 });
+    check('cg: group_leader with no assignment → area opens, no groups at all',
+      ovGL0.ok && ovGL0.myGroups.length === 0 && ovGL0.groups.length === 0 &&
+      cgGetGroup_({ token: tkGL0, groupId: g1 }).error === 'forbidden', ovGL0);
+    var adm = cgAdmin_({ token: tkE1 });
+    check('cg: admin lists group leaders who have no group',
+      adm.ok && adm.unassignedLeaders.some(function (x) { return x.id === cGL0; }) &&
+      !adm.unassignedLeaders.some(function (x) { return x.id === cL1; }) &&
+      JSON.stringify(adm.people).indexOf('@') === -1, adm.ok ? adm.unassignedLeaders : adm);
+
+    // Group details: elders and the group's own leader; not support.
+    var edL1 = cgSaveGroup_({ token: tkL1, id: g1, name: TEST_PREFIX + 'North', meets: 'Tue 7:30pm', area: 'North side' });
+    check('cg: group leader edits their own group\'s details', edL1.ok && edL1.group.meets === 'Tue 7:30pm', edL1);
+    check('cg: support cannot edit group details; leaders cannot edit other groups',
+      cgSaveGroup_({ token: tkL2, id: g2, name: TEST_PREFIX + 'South', meets: 'x', area: '' }).error === 'forbidden' &&
+      cgSaveGroup_({ token: tkL1, id: g2, name: TEST_PREFIX + 'South', meets: 'x', area: '' }).error === 'forbidden');
+
+    // Families: picker (no contact details), place, status, remove, one group at a time. Fixture via the import.
+    TEST_CG_SOURCE = [
+      { name: 'groups', values: [['id', 'name', 'meets', 'area', 'order', 'color'],
+        [TEST_PREFIX + 'og1', TEST_PREFIX + 'Old North', 'Fri 7pm', 'Old area', 1, 'blue'],
+        [TEST_PREFIX + 'og2', TEST_PREFIX + 'Old South', 'Sat 9am', '', 2, 'red']] },
+      { name: 'Leaders', values: [['id', 'name', 'groupId', 'teamRole', 'isAdmin', 'code'],
+        [TEST_PREFIX + 'ol1', TEST_PREFIX + 'Old Leader', TEST_PREFIX + 'og1', 'leader', false, '123456'],
+        [TEST_PREFIX + 'ol2', TEST_PREFIX + 'Old Admin', TEST_PREFIX + 'og2', 'leader', true, '654321'],
+        [TEST_PREFIX + 'ol3', TEST_PREFIX + 'Old Owner', '', '', true, '111111']] },
+      { name: 'pool', values: [['id', 'data'],
+        [TEST_PREFIX + 'oh1', JSON.stringify({ kind: 'family', last: TEST_PREFIX + 'Rivera', people: [
+          { name: TEST_PREFIX + 'Ana Rivera', phone: '555-0100', email: 'ana@example.test' },
+          { name: TEST_PREFIX + 'Leo Rivera', kid: true, age: '7' }] })],
+        [TEST_PREFIX + 'oh2', JSON.stringify({ kind: 'person', status: 'visitor', people: [{ name: TEST_PREFIX + 'Sam Park' }] })],
+        [TEST_PREFIX + 'oh3', JSON.stringify({ kind: 'person', people: [{ name: TEST_PREFIX + 'Jo Kim' }] })]] },
+      { name: 'placements', values: [['id', 'groupId', 'status', 'by', 'at'],
+        [TEST_PREFIX + 'oh1', TEST_PREFIX + 'og1', 'committed', TEST_PREFIX + 'ol1', '2026-11-01T12:00:00.000Z']] },
+      { name: 'guests', values: [['id', 'groupId', 'name', 'contact', 'sunday', 'usher', 'status', 'by'],
+        [TEST_PREFIX + 'ou1', TEST_PREFIX + 'og1', TEST_PREFIX + 'Old Guest', 'text only', '2026-11-29', 'Pat', 'new', TEST_PREFIX + 'ol1']] },
+      { name: 'materials', values: [['id', 'title', 'note', 'url', 'assetId', 'featured'],
+        [TEST_PREFIX + 'om1', TEST_PREFIX + 'Leader guide', 'PDF', 'https://example.test/guide', '', true],
+        [TEST_PREFIX + 'om2', TEST_PREFIX + 'Uploaded slides', '', '', 'asset123', false]] },
+      { name: 'lessons', values: [['id', 'title', 'sub', 'body', 'order', 'minutes', 'quiz'],
+        [TEST_PREFIX + 'olsn1', TEST_PREFIX + 'Why groups', 'Start here', '## Why\nBecause.', 1, 10, '[{"q":"?"}]']] },
+      { name: 'progress', values: [['id', 'leaderId', 'lessonId'], [TEST_PREFIX + 'opr1', TEST_PREFIX + 'ol1', TEST_PREFIX + 'olsn1']] },
+      { name: 'Unrelated', values: [['a', 'b'], ['1', '2']] }
+    ];
+    var membersBeforeImport = readTable_('CgMembers').rows.length;
+    var peopleBeforeImport = readTable_('People').rows.length;
+    var imp1 = importCommunityGroups();
+    var tGroups = readTable_('CgGroups').rows.filter(function (r) { return String(r.legacyId).indexOf(TEST_PREFIX) === 0; });
+    var oldNorth = tGroups.filter(function (r) { return r.legacyId === TEST_PREFIX + 'og1'; })[0];
+    var tHh = readTable_('CgHouseholds').rows.filter(function (r) { return String(r.legacyId).indexOf(TEST_PREFIX) === 0; });
+    var tHp = readTable_('CgHouseholdPeople').rows.filter(function (r) { return String(r.legacyId).indexOf(TEST_PREFIX) === 0; });
+    var tPl = readTable_('CgPlacements').rows.filter(function (r) { return String(r.legacyId).indexOf(TEST_PREFIX) === 0; });
+    var tGu = readTable_('CgGuests').rows.filter(function (r) { return String(r.legacyId).indexOf(TEST_PREFIX) === 0; });
+    var tGd = readTable_('CgGuide').rows.filter(function (r) { return String(r.legacyId).indexOf('material:' + TEST_PREFIX) === 0 ||
+      String(r.legacyId).indexOf('lesson:' + TEST_PREFIX) === 0; });
+    var tLL = readTable_('CgLegacyLeaders').rows.filter(function (r) { return String(r.legacyId).indexOf(TEST_PREFIX) === 0; });
+    check('cg import: groups, families, people, placements, guests, materials mapped',
+      imp1.ok && tGroups.length === 2 && oldNorth && oldNorth.meets === 'Fri 7pm' && tHh.length === 3 && tHp.length === 4 &&
+      tPl.length === 1 && tPl[0].status === 'committed' && tPl[0].groupId === oldNorth.id && tPl[0].addedByName === TEST_PREFIX + 'Old Leader' &&
+      tGu.length === 1 && tGu[0].sunday === '2026-11-29' && tGu[0].groupId === oldNorth.id, imp1.lines);
+    check('cg import: never creates memberships or People from old leaders / admin flags; no codes copied',
+      readTable_('CgMembers').rows.length === membersBeforeImport && readTable_('People').rows.length === peopleBeforeImport &&
+      tLL.length === 3 && JSON.stringify(tLL).indexOf('123456') === -1 && JSON.stringify(tLL).indexOf('654321') === -1 &&
+      tLL.filter(function (r) { return r.legacyId === TEST_PREFIX + 'ol2'; })[0].note.indexOf('Ambiguous') === 0 &&
+      imp1.lines.some(function (l) { return /ATTENTION: 1 old leader/.test(l); }), tLL);
+    var tPage = tGd.filter(function (r) { return r.kind === 'page'; })[0];
+    var tUpl = tGd.filter(function (r) { return r.legacyId === 'material:' + TEST_PREFIX + 'om2'; })[0];
+    check('cg import: lesson text → read-only guide page (no quiz); uploaded file → link flagged for a Drive link',
+      tPage && tPage.title === TEST_PREFIX + 'Why groups' && tPage.subtitle === 'Start here' && tPage.body === '## Why\nBecause.' &&
+      JSON.stringify(tPage).indexOf('"q"') === -1 && tUpl && tUpl.url === '' &&
+      imp1.lines.some(function (l) { return /quiz set\(s\) were dropped/.test(l); }) &&
+      imp1.lines.some(function (l) { return /material\(s\) were uploaded files/.test(l); }), imp1.lines);
+    check('cg import: logs skipped columns and tabs',
+      imp1.lines.some(function (l) { return /old groups: unknown columns skipped: color/.test(l); }) &&
+      imp1.lines.some(function (l) { return /code \(old sign-in code\)/.test(l); }) &&
+      imp1.lines.some(function (l) { return /"Unrelated": not a Community Groups collection/.test(l); }), imp1.lines);
+    var imp2 = importCommunityGroups();
+    var c2 = imp2.counts || {};
+    check('cg import: re-run is idempotent (upsert by old id, nothing added twice)',
+      imp2.ok && c2.CgGroups.added === 0 && c2.CgHouseholds.added === 0 && c2.CgPlacements.added === 0 &&
+      c2.CgGuests.added === 0 && readTable_('CgGroups').rows.filter(function (r) {
+        return String(r.legacyId).indexOf(TEST_PREFIX) === 0; }).length === 2, imp2.lines);
+    // A group renamed in the hub is kept on re-import.
+    cgSaveGroup_({ token: tkE1, id: oldNorth.id, name: TEST_PREFIX + 'Old North Renamed', meets: 'Fri 7pm', area: 'Old area' });
+    TEST_CG_SOURCE[0].values[1][3] = 'Changed area';
+    var imp3 = importCommunityGroups();
+    check('cg import: rows edited in the hub are kept on re-run',
+      imp3.ok && imp3.counts.CgGroups.kept === 1 &&
+      findById_(readTable_('CgGroups').rows, oldNorth.id).name === TEST_PREFIX + 'Old North Renamed', imp3.lines);
+
+    var hhRivera = tHh.filter(function (r) { return r.legacyId === TEST_PREFIX + 'oh1'; })[0].id;
+    var hhPark = tHh.filter(function (r) { return r.legacyId === TEST_PREFIX + 'oh2'; })[0].id;
+    var pick = cgListHouseholds_({ token: tkL1, groupId: g1 });
+    var pickPark = pick.ok ? findById_(pick.households, hhPark) : null;
+    var pickRivera = pick.ok ? findById_(pick.households, hhRivera) : null;
+    check('cg: picker lists families with who is taken, and no phone numbers or emails',
+      pick.ok && pickPark && !pickPark.placement && pickRivera && pickRivera.placement && !pickRivera.placement.here &&
+      pickRivera.name === TEST_PREFIX + 'Rivera family' && JSON.stringify(pick).indexOf('555-0100') === -1 &&
+      JSON.stringify(pick).indexOf('ana@example.test') === -1, pickRivera);
+    var pl1 = cgPlace_({ token: tkL1, groupId: g1, householdId: hhPark });
+    check('cg: leader adds a family to their group (status reached)',
+      pl1.ok && pl1.placements.some(function (x) { return x.householdId === hhPark && x.status === 'reached'; }) &&
+      pl1.group.counts.reached === 1, pl1);
+    check('cg: a family is in one group at a time; leaders cannot place into other groups',
+      cgPlace_({ token: tkE1, groupId: g2, householdId: hhPark }).error === 'validation-error' &&
+      cgPlace_({ token: tkL1, groupId: g2, householdId: hhRivera }).error === 'forbidden' &&
+      cgPlace_({ token: tkL1, groupId: g1, householdId: hhRivera }).error === 'validation-error');
+    var plId = pl1.ok ? pl1.placementId : '';
+    var st1 = cgUpdatePlacement_({ token: tkL1, id: plId, status: 'committed' });
+    check('cg: leader updates a member status', st1.ok && st1.group.counts.committed === 1 &&
+      cgUpdatePlacement_({ token: tkL1, id: plId, status: 'gone' }).error === 'validation-error' &&
+      cgUpdatePlacement_({ token: tkL2, id: plId, status: 'notnow' }).error === 'forbidden');
+    var vDet = cgGetGroup_({ token: tkE1, groupId: oldNorth.id });
+    check('cg: group screen shows contact details to the group (family members, kids)',
+      vDet.ok && vDet.placements.length === 1 && vDet.placements[0].household.people.length === 2 &&
+      vDet.placements[0].household.people[0].phone === '555-0100' && vDet.placements[0].household.people[1].child === true, vDet);
+
+    // Guests (new-guest handoff).
+    check('cg: guest validation', cgSaveGuest_({ token: tkL1, groupId: g1, name: '' }).error === 'validation-error' &&
+      cgSaveGuest_({ token: tkL1, groupId: g1, name: TEST_PREFIX + 'G', sunday: '2026-13-40' }).error === 'validation-error' &&
+      cgSaveGuest_({ token: tkL1, groupId: g1, name: TEST_PREFIX + 'G', status: 'vip' }).error === 'validation-error' &&
+      cgSaveGuest_({ token: tkL1, groupId: g2, name: TEST_PREFIX + 'G' }).error === 'forbidden');
+    var gu1 = cgSaveGuest_({ token: tkL1, groupId: g1, name: TEST_PREFIX + 'Guest One', contact: 'call', sunday: '2026-12-06',
+      usher: 'Kim', note: 'Has kids' });
+    var guId = gu1.ok ? gu1.guest.id : '';
+    check('cg: leader logs a new guest for their group', gu1.ok && gu1.guest.status === 'new' && gu1.group.counts.newGuests === 1 &&
+      gu1.guests.some(function (x) { return x.id === guId; }), gu1);
+    var gu2 = cgSaveGuest_({ token: tkL1, id: guId, groupId: g1, name: TEST_PREFIX + 'Guest One', contact: 'call', sunday: '2026-12-06',
+      usher: 'Kim', note: 'Has kids', status: 'reached' });
+    check('cg: leader updates the guest; moving a guest to another group is elders only',
+      gu2.ok && gu2.guest.status === 'reached' &&
+      cgSaveGuest_({ token: tkL1, id: guId, groupId: g2, name: TEST_PREFIX + 'Guest One' }).error === 'forbidden');
+    var gu3 = cgSaveGuest_({ token: tkE1, id: guId, groupId: g2, name: TEST_PREFIX + 'Guest One', status: 'new' });
+    check('cg: elder hands a guest to another group', gu3.ok && gu3.guest.groupId === g2 &&
+      cgOverview_({ token: tkE2 }).myGroups[0].counts.newGuests === 1, gu3);
+    check('cg: guests listed in the elder admin with their group',
+      cgAdmin_({ token: tkE1 }).guests.some(function (x) { return x.id === guId && x.groupName === TEST_PREFIX + 'South'; }));
+    var guDel = cgDeleteGuest_({ token: tkE2, id: guId });
+    var guRow = findById_(readTable_('CgGuests').rows, guId);
+    check('cg: deleting a guest is soft', guDel.ok && guRow && !!guRow.deletedAt &&
+      !guDel.guests.some(function (x) { return x.id === guId; }) && cgDeleteGuest_({ token: tkE2, id: guId }).error === 'not-found');
+
+    // Guide library + materials.
+    check('cg: guide writes are elder-only',
+      cgSaveGuide_({ token: tkL1, kind: 'page', title: TEST_PREFIX + 'x', body: 'x' }).error === 'forbidden' &&
+      cgDeleteGuide_({ token: tkL1, id: 'x' }).error === 'forbidden');
+    check('cg: guide validation (kind, body, https only)',
+      cgSaveGuide_({ token: tkE1, kind: 'lesson', title: TEST_PREFIX + 'x', body: 'x' }).error === 'validation-error' &&
+      cgSaveGuide_({ token: tkE1, kind: 'page', title: TEST_PREFIX + 'x', body: ' ' }).error === 'validation-error' &&
+      cgSaveGuide_({ token: tkE1, kind: 'link', title: TEST_PREFIX + 'x', url: 'http://example.test' }).error === 'validation-error' &&
+      cgSaveGuide_({ token: tkE1, kind: 'link', title: TEST_PREFIX + 'x', url: 'javascript:alert(1)' }).error === 'validation-error');
+    var gp = cgSaveGuide_({ token: tkE1, kind: 'page', title: TEST_PREFIX + 'Hosting well', subtitle: '=1+1',
+      body: '## Welcome\n- Name tags\n' + new Array(3000).join('x') });
+    var gl = cgSaveGuide_({ token: tkE1, kind: 'link', title: TEST_PREFIX + 'Sign-up sheet', url: 'https://example.test/s', featured: true });
+    var gpRow = gp.ok ? findById_(readTable_('CgGuide').rows, gp.item.id) : null;
+    check('cg: elder adds a guide page (long text kept, formulas stored as text) and a link',
+      gp.ok && gl.ok && gpRow && gpRow.body.length > 2500 && cgNoFormula('CgGuide', gpRow, 'subtitle') &&
+      gpRow.subtitle.replace(/^'/, '') === '=1+1' && gp.item.subtitle === '=1+1' &&
+      gl.item.url === 'https://example.test/s' && gl.item.featured === true, gp);
+    var lgL1 = cgListGuide_({ token: tkL1 });
+    var lgE1 = cgListGuide_({ token: tkE1 });
+    check('cg: leaders read the guide (no edit); links needing a Drive link shown to elders only',
+      lgL1.ok && !lgL1.canEdit && lgL1.pages.some(function (x) { return x.id === gp.item.id && x.body.indexOf('Welcome') !== -1; }) &&
+      !lgL1.links.some(function (x) { return x.needsLink; }) && lgE1.canEdit &&
+      lgE1.links.some(function (x) { return x.needsLink && x.title === TEST_PREFIX + 'Uploaded slides'; }), lgL1);
+    var gpEd = cgSaveGuide_({ token: tkE1, id: gp.item.id, title: TEST_PREFIX + 'Hosting well', body: 'Short now.', order: 3 });
+    check('cg: elder edits a guide page; kind cannot change', gpEd.ok && gpEd.item.body === 'Short now.' && gpEd.item.order === 3 &&
+      cgSaveGuide_({ token: tkE1, id: gp.item.id, kind: 'link', title: 'x', url: 'https://x.test' }).error === 'validation-error');
+    var gdDel = cgDeleteGuide_({ token: tkE1, id: gl.item.id });
+    check('cg: guide delete is soft', gdDel.ok && !!findById_(readTable_('CgGuide').rows, gl.item.id).deletedAt &&
+      !cgListGuide_({ token: tkE1 }).links.some(function (x) { return x.id === gl.item.id; }));
+
+    // Remove a team member (soft; person and roles untouched).
+    var rmL2 = cgRemoveMember_({ token: tkE1, id: mL2.member.id });
+    check('cg: removing an assignment is elder-only and soft; the person keeps their roles',
+      cgRemoveMember_({ token: tkL1, id: mL1.member.id }).error === 'forbidden' && rmL2.ok &&
+      cgOverview_({ token: tkL2 }).myGroups.length === 0 &&
+      parseRoles_(findById_(readTable_('People').rows, cL2).roles).indexOf('group_leader') !== -1 &&
+      !!readTable_('CgMembers').rows.filter(function (m) { return m.id === mL2.member.id; })[0].removedAt);
+
+    // Archive (soft remove) and restore.
+    check('cg: archiving is elder-only (leaders cannot remove their group)',
+      cgArchiveGroup_({ token: tkL1, id: g1, archived: true }).error === 'forbidden' &&
+      cgArchiveGroup_({ token: tkE1, id: g1, archived: 'yes' }).error === 'validation-error');
+    var peopleBeforeArch = readTable_('People').rows.length;
+    var hhBeforeArch = readTable_('CgHouseholds').rows.filter(function (r) { return !r.removedAt; }).length;
+    var arG1 = cgArchiveGroup_({ token: tkE1, id: g1, archived: true });
+    var ovL1b = cgOverview_({ token: tkL1 });
+    check('cg: archived group leaves every list; its leader has no My Group and cannot open it',
+      arG1.ok && arG1.group.archived && ovL1b.ok && ovL1b.myGroups.length === 0 &&
+      cgGetGroup_({ token: tkL1, groupId: g1 }).error === 'not-found' &&
+      !cgOverview_({ token: tkE1 }).groups.some(function (x) { return x.id === g1; }) &&
+      cgAdmin_({ token: tkE1 }).groups.some(function (x) { return x.id === g1 && x.archived; }), arG1);
+    check('cg: archiving deletes no people, families or rows',
+      readTable_('People').rows.length === peopleBeforeArch &&
+      readTable_('CgHouseholds').rows.filter(function (r) { return !r.removedAt; }).length === hhBeforeArch &&
+      bool_(findById_(readTable_('People').rows, cL1).active) &&
+      !readTable_('CgMembers').rows.filter(function (m) { return m.id === mL1.member.id; })[0].removedAt &&
+      !findById_(readTable_('CgPlacements').rows, plId).removedAt);
+    var freePick = cgListHouseholds_({ token: tkE1, groupId: g2 });
+    check('cg: families of an archived group are free to place elsewhere',
+      freePick.ok && !findById_(freePick.households, hhPark).placement);
+    var plElsewhere = cgPlace_({ token: tkE1, groupId: g2, householdId: hhPark });
+    var reG1 = cgArchiveGroup_({ token: tkE1, id: g1, archived: false });
+    check('cg: restoring a group brings back its team; families placed elsewhere meanwhile stay there',
+      plElsewhere.ok && reG1.ok && !reG1.group.archived && reG1.released === 1 &&
+      cgOverview_({ token: tkL1 }).myGroups.length === 1 &&
+      !!findById_(readTable_('CgPlacements').rows, plId).removedAt, reG1);
+
+    // Logging: CG rows never carry congregant names or contact details; getUpdates ignores them.
+    var cgActors = [cE1, cE2, cE3, cL1, cL2];
+    var cgLogs = readTable_('Log').rows.filter(function (r) { return r.targetType === 'cg' && cgActors.indexOf(r.actorId) !== -1; });
+    check('cg: changes logged (targetType cg) without family / guest names or contact details',
+      cgLogs.length >= 10 && cgLogs.every(function (r) {
+        return r.detail.indexOf('Guest One') === -1 && r.detail.indexOf('Rivera') === -1 && r.detail.indexOf('Park') === -1 &&
+          r.detail.indexOf('555') === -1 && r.detail.indexOf('@') === -1;
+      }), cgLogs.length);
+    var uCg = getUpdates_({ token: tkE1 });
+    check('cg: Updates feed never shows Community Groups rows',
+      uCg.ok && uCg.updates.every(function (u) { return u.kind === 'project' || u.kind === 'task'; }), uCg);
+    TEST_CG_SOURCE = null;
+
     // Safety: no real mail was sent.
     check('all emails captured in TEST_MODE', sentEmails.every(function (m) { return m.to.indexOf(TEST_PREFIX) === 0; }));
   } catch (err) {
@@ -3761,6 +5500,7 @@ function runTests() {
       TEST_PC_CREDS = null;
       TEST_PC_FETCHES = [];
       TEST_MAIL_QUOTA = 1500;
+      TEST_CG_SOURCE = null;
       try { SpreadsheetApp.flush(); } finally { runLock.releaseLock(); }
     }
   }
@@ -3793,7 +5533,8 @@ function cleanupTestData_() {
     ['member.a', 'member.b', 'elder.c', 'pastor.c', 'member.d', 'nobody', 'inj',
      'elder.p1', 'elder.p1b', 'elder.p2', 'pastor.p1', 'pastor.p1b', 'pastor.p2', 'member.m1', 'member.m2', 'member.m2b', 'new.n1', 'dup.x',
      'leader.g', 'design.ds', 'design.ds2', 'calendar.cal', 'elder.e',
-     'step3.elder', 'step3.owner', 'step3.assignee', 'step3.design', 'step3.optout'].forEach(function (n) {
+     'step3.elder', 'step3.owner', 'step3.assignee', 'step3.design', 'step3.optout',
+     'cg.e1', 'cg.e2', 'cg.e3', 'cg.l1', 'cg.l2', 'cg.gl0', 'cg.none', 'cg.off'].forEach(function (n) {
       testEmailHashes[hmac_('email:' + TEST_PREFIX + n + '@example.test')] = true;
     });
     var isTest = function (v) { return String(v).indexOf(TEST_PREFIX) === 0 || !!testIds[v]; };
@@ -3825,6 +5566,29 @@ function cleanupTestData_() {
         return isTest(r.createdBy) || String(r.title).indexOf(TEST_PREFIX) === 0 ||
           String(r.externalId || '').indexOf(TEST_PREFIX) === 0;
       });
+    }
+    // Part 2 (Community Groups): rows made by test people, __test__ names/titles, or the import fixture (__test__ old ids).
+    if (CG_TABS.every(function (n) { return !!ss.getSheetByName(n); })) {
+      var pre = function (v) { return String(v || '').replace(/^'/, '').indexOf(TEST_PREFIX) === 0; };
+      var legacyTest = function (v) { return /^(material:|lesson:)?__test__/.test(String(v || '')); };
+      var cgGroups = {};
+      readTable_('CgGroups').rows.forEach(function (r) {
+        if (pre(r.name) || isTest(r.createdBy) || legacyTest(r.legacyId)) cgGroups[r.id] = true;
+      });
+      var cgHh = {};
+      readTable_('CgHouseholds').rows.forEach(function (r) { if (legacyTest(r.legacyId)) cgHh[r.id] = true; });
+      deleteWhere_('CgMembers', function (r) { return !!cgGroups[r.groupId] || isTest(r.personId) || isTest(r.createdBy); });
+      deleteWhere_('CgPlacements', function (r) {
+        return !!cgGroups[r.groupId] || !!cgHh[r.householdId] || isTest(r.addedBy) || legacyTest(r.legacyId);
+      });
+      deleteWhere_('CgGuests', function (r) {
+        return !!cgGroups[r.groupId] || isTest(r.loggedBy) || pre(r.name) || legacyTest(r.legacyId);
+      });
+      deleteWhere_('CgHouseholdPeople', function (r) { return !!cgHh[r.householdId] || legacyTest(r.legacyId); });
+      deleteWhere_('CgHouseholds', function (r) { return !!cgHh[r.id]; });
+      deleteWhere_('CgGuide', function (r) { return pre(r.title) || isTest(r.createdBy) || legacyTest(r.legacyId); });
+      deleteWhere_('CgLegacyLeaders', function (r) { return legacyTest(r.legacyId); });
+      deleteWhere_('CgGroups', function (r) { return !!cgGroups[r.id]; });
     }
   } finally {
     try { flush_(); } finally { lock.releaseLock(); }
