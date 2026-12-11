@@ -5,7 +5,9 @@ https://github.com/Xianmos007/trinity-hub).
 
 ---
 
-Do a security audit of this app. Read `CLAUDE.md`, `docs/spec.md`, and `docs/api.md` first for
+Do a security audit of the Trinity Team Hub app in this GitHub repo:
+https://github.com/Xianmos007/trinity-hub
+Clone or open that repo and audit the code in it (main branch). Read `CLAUDE.md`, `docs/spec.md`, and `docs/api.md` first for
 the intended design, then audit the code against it: `gas/Code.gs` (Google Apps Script back end,
 bound to a private Google Sheet, deployed as a web app: execute as owner, access Anyone),
 `app.js`, `index.html`, `styles.css`, `config.js`, `sw.js` (static front end on GitHub Pages).
