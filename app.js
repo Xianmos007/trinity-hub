@@ -90,9 +90,10 @@
 
   /* ---------------- ?mock=1 fixtures (no backend) ---------------- */
 
-  // Placeholder people only (example.org). Extra switches: &as=elder|elder2|leader|design|calendar|member picks who you
+  // Placeholder people only (example.org). Extra switches: &as=elder|elder2|leader|cgmember|design|calendar|member picks who you
   // are (&as=pastor is an old alias for elder; see MOCK_AS for the Community Groups personas),
-  // &screen=groups|group|guide|guidepage|groups-admin opens a Community Groups screen (&group=<id>, &page=<id>),
+  // &screen=groups|mygroup|all-groups|group|guide|guidepage|groups-admin opens a Community Groups screen (&group=<id>,
+  // &page=<id>; groups = Community Groups Home, mygroup = the My group tab, all-groups = the elders' Groups tab),
   // &empty=1 shows the empty This week / design / calendar states, &quota=ok hides the low-quota banner, &fail=prefs makes the
   // Assignment emails toggle fail (to see the revert + toast), &view=week opens the Calendar in Week view,
   // &fail=network makes every call after Home "can't reach the hub" until the offline banner's Retry is tapped (Step 4).
@@ -107,7 +108,7 @@
     { key: "community_groups", title: "Community Groups", roles: ["elder", "group_leader"], state: "built" },
     { key: "design_requests", title: "Design requests", roles: ["elder", "design"], state: "built" },
     { key: "calendar", title: "Calendar", roles: ["elder", "calendar"], state: "built" },
-    { key: "journey_class", title: "Journey Class", roles: ["elder"], state: "soon" }
+    { key: "journey_class", title: "Journey Class", roles: ["elder"], state: "built" }
   ];
   // Invitation (Projects/Updates for non-elders) is computed from the project fixtures like the server does: owning a
   // non-archived project or having a live task in one. "Team Member" starts invited; the design and calendar people don't.
@@ -132,14 +133,18 @@
       devices: [mockDevice("mock-dev-7", "iPhone · Home Screen app", 90, 70, true)] },
     // Part 2: leads the "Northside" placeholder group (Community Groups membership is separate from roles).
     { id: "mock-person-7", name: "Group Leader", email: "leader@example.org", roles: ["group_leader"],
-      devices: [mockDevice("mock-dev-8", "iPhone · Home Screen app", 15, 1)] }
+      devices: [mockDevice("mock-dev-8", "iPhone · Home Screen app", 15, 1)] },
+    // Security batch 1: plain team "member" of Northside (views the group; no contact details, no managing).
+    { id: "mock-person-8", name: "Group Member", email: "group.member@example.org", roles: ["group_leader"],
+      devices: [mockDevice("mock-dev-9", "Android · browser", 6, 0, false, true)] }
   ].map(function (p) {
     return Object.assign({ active: true, assignmentEmails: true, createdAt: mockIso(100), updatedAt: mockIso(5) }, p);
   });
   // Community Groups personas: elder = elder in NO group (admin view only); elder2 = elder who leads a group;
-  // leader = group leader of one group; calendar = has the group_leader role but no group yet.
+  // leader = group leader of one group; calendar = has the group_leader role but no group yet;
+  // cgmember = plain team "member" of one group (read-only group view, no phones / emails / guest notes).
   const MOCK_AS = { elder: "mock-person-1", pastor: "mock-person-1", design: "mock-person-3", calendar: "mock-person-4",
-    member: "mock-person-5", leader: "mock-person-7", elder2: "mock-person-2" };
+    member: "mock-person-5", leader: "mock-person-7", elder2: "mock-person-2", cgmember: "mock-person-8" };
   const mockMeId = MOCK_AS[params.get("as")] || MOCK_AS.elder;
   let mockNetDown = MOCK && params.get("fail") === "network"; // Step 4: see apiCall()
   let mockSeq = 100;
@@ -391,7 +396,7 @@
   }
   function mockLinks(v) {
     const lines = String(v || "").split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
-    return lines.every(function (s) { return /^https?:\/\/[^\s<>"'`]+$/i.test(s); }) && lines.length <= 20 ? lines : null;
+    return lines.every(function (s) { return /^https:\/\/[^\s<>"'`]+$/i.test(s); }) && lines.length <= 20 ? lines : null;
   }
   const MOCK_YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
   const MOCK_HM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -533,12 +538,29 @@
       case "revokeDevice": {
         const me = mockAuth(body);
         if (!me) return SIGNED_OUT;
-        if (me.roles.indexOf("elder") === -1) return FORBIDDEN;
+        const elder = me.roles.indexOf("elder") !== -1;
         let found = null;
-        mockPeople.forEach(function (p) { p.devices.forEach(function (d) { if (d.id === body.deviceId) found = d; }); });
+        let owner = null;
+        mockPeople.forEach(function (p) {
+          p.devices.forEach(function (d) { if (d.id === body.deviceId) { found = d; owner = p; } });
+        });
+        // Anyone signs out their own devices; elders anyone's. Not-yours and unknown look the same to non-elders.
+        if (!elder && (!found || owner.id !== me.id)) {
+          return { ok: false, error: "forbidden", message: "You can only sign out your own devices." };
+        }
         if (!found) return { ok: false, error: "not-found", message: "That device was not found." };
         found.revoked = true;
-        return { ok: true, device: mockClone(found), signedOutSelf: !!found.current };
+        return { ok: true, device: mockClone(found), signedOutSelf: !!found.current && owner.id === me.id };
+      }
+      case "listMyDevices": {
+        const me = mockAuth(body);
+        if (!me) return SIGNED_OUT;
+        const mine = (me.devices || []).filter(function (d) { return !d.revoked && !d.expired; }).map(mockClone);
+        mine.sort(function (a, b) {
+          if (!!a.current !== !!b.current) return a.current ? -1 : 1;
+          return a.lastSeenAt < b.lastSeenAt ? 1 : -1;
+        });
+        return { ok: true, devices: mine };
       }
       /* ---- Part 4: Design requests ---- */
       case "listDesignRequests":
@@ -565,6 +587,14 @@
         if (body.action === "updateDesignStatus") {
           const r = live(body.id);
           if (!r) return NOT_FOUND;
+          // Same rule as the server (security batch 1): people not involved may only take an open, unassigned request.
+          const involved = mockHas(me.roles, ["elder"]) || r.requesterId === me.id || (!!r.assigneeId && r.assigneeId === me.id);
+          if (!involved) {
+            const selfTake = body.take === true ||
+              (body.assigneeId === me.id && (body.status === undefined || body.status === "taken"));
+            if (!selfTake) return { ok: false, error: "forbidden", message: "Only the person who asked, the person it is assigned to, and elders can change this request. You can take an open request that nobody has yet." };
+            if (r.assigneeId || r.status !== "open") return { ok: false, error: "forbidden", message: "Someone already has this request, or it is not open. Only the person who asked, the person it is assigned to, and elders can reassign it." };
+          }
           if (body.take === true) { r.assigneeId = me.id; r.status = "taken"; }
           else {
             if (body.status !== undefined) {
@@ -685,6 +715,7 @@
         return mockProjects_(body);
       default:
         if (/^cg[A-Z]/.test(String(body.action || ""))) return mockCg(body);
+        if (body.action === "journeyGet" || /^jc[A-Z]/.test(String(body.action || ""))) return mockJc(body);
         return { ok: false, error: "validation-error", message: "Unknown action." };
     }
   }
@@ -853,7 +884,8 @@
   const mockCgMembers = (MOCK_EMPTY ? [] : [
     ["mock-cgm-1", "mock-group-1", "mock-person-7", "leader"],
     ["mock-cgm-2", "mock-group-1", "mock-person-5", "connector"],
-    ["mock-cgm-3", "mock-group-2", "mock-person-2", "leader"]
+    ["mock-cgm-3", "mock-group-2", "mock-person-2", "leader"],
+    ["mock-cgm-4", "mock-group-1", "mock-person-8", "member"]
   ]).map(function (m) { return { id: m[0], groupId: m[1], personId: m[2], teamRole: m[3], removedAt: "" }; });
   const mockCgHouseholds = [
     { id: "mock-hh-1", kind: "family", lastName: "Sample", people: [
@@ -899,6 +931,524 @@
   ].map(function (r, i) { return Object.assign({ createdAt: mockIso(30 - i), updatedAt: mockIso(10 - i), deletedAt: "" }, r); });
   const MOCK_CG_RANK = { leader: 0, support: 1, connector: 2, member: 3 };
 
+  /* ---- Journey Class mock: the same made-up demo people as seedJourneyDemo in Code.gs, and a port of jcBundle_ ---- */
+
+  const MOCK_JC_CURRICULUM = [["1", "Chosen by God"], ["2", "The Gospel"], ["3 & 4", "The Church & Membership"],
+    ["5", "Spiritual Gifts"], ["6", "Community"], ["7", "Giving & Serving"], ["8", "Church Leadership"], ["9", ""]];
+  const MOCK_JC_MILESTONES = [[1, "Welcome night: hand out the membership questionnaire", true, "Elders"],
+    [2, "Childcare volunteers confirmed for the term", false, "Childcare"], [4, "Mid-term attendance check", false, "Elders"],
+    [5, "Start booking pastoral interviews", true, "Elders"], ["Q", "Membership questionnaires due", true, "Students"],
+    ["last", "Last class: interviews wrap up", true, "Elders"]];
+  const MOCK_JC_BG_OK = ["cleared", "not_required"];
+  let mockJcDb = null;
+
+  function mockJcId(kind) { return "mock-jc-" + kind + "-" + (++mockSeq); }
+  function mockJcWeekStart(ymd) { return addDaysYmd(ymd, -new Date(ymd + "T00:00:00Z").getUTCDay()); }
+  function mockJcNewWeek(term, n) {
+    const cur = MOCK_JC_CURRICULUM[n - 1] || ["", ""];
+    let ms = null;
+    MOCK_JC_MILESTONES.forEach(function (m) {
+      const w = m[0] === "Q" ? term.questionnaireDueWeek : m[0] === "last" ? term.weeks : m[0];
+      if (!ms && w === n) ms = m;
+    });
+    return { id: mockJcId("week"), termId: term.id, week: n, date: addDaysYmd(term.startDate, 7 * (n - 1)),
+      milestone: ms ? ms[1] : "", milestoneCore: ms ? ms[2] : false, milestoneOwner: ms ? ms[3] : "", teacherId: "",
+      chapter: cur[0], chapterTitle: cur[1], announcements: "", demo: !!term.demo };
+  }
+  function mockJcEnsureWeeks(term) {
+    for (let n = 1; n <= term.weeks; n++) {
+      if (!mockJcDb.weeks.some(function (w) { return w.termId === term.id && w.week === n; })) mockJcDb.weeks.push(mockJcNewWeek(term, n));
+    }
+  }
+
+  function mockJcSeed() {
+    const db = { terms: [], weeks: [], prospects: [], students: [], children: [], att: [], childcare: [], volunteers: [] };
+    mockJcDb = db;
+    if (MOCK_EMPTY) return;
+    const today = mockYmd(0);
+    const term = { id: "mock-jc-term-1", name: "Demo term (made-up people)", startDate: addDaysYmd(mockJcWeekStart(today), -38),
+      weeks: 8, sessionsRequired: 5, questionnaireDueWeek: 7, classRoom: "Room 3", childcareRoom: "Room 2", status: "active", demo: true };
+    db.terms.push(term);
+    mockJcEnsureWeeks(term);
+    db.weeks[0].announcements = "Pick up a membership questionnaire at the welcome table.";
+    db.weeks[5].announcements = "Interview sign-up sheet is at the back.";
+    db.weeks[6].announcements = "Questionnaires are due tonight.";
+    db.weeks[2].teacherId = "mock-person-1";
+    db.weeks[5].teacherId = "mock-person-2";
+    const ph = function (i) { return "555-01" + ("0" + i).slice(-2); };
+    const em = function (s) { return "demo." + s + "@example.org"; };
+    [["Demo Student One", "Demo Household A", "111111", true, -3, "yes"],
+      ["Demo Student Two", "Demo Household A", "110111", true, -2, "yes"],
+      ["Demo Student Three", "Demo Household B", "101101", true, 4, "undecided"],
+      ["Demo Student Four", "Demo Household C", "100100", false, null, ""],
+      ["Demo Student Five", "Demo Household D", "111011", true, null, "yes"],
+      ["Demo Student Six", "", "111110", true, -1, "no"]].forEach(function (s, i) {
+      const st = { id: "mock-jc-student-" + (i + 1), termId: term.id, prospectId: "", name: s[0], phone: i === 3 ? "" : ph(i + 1),
+        email: i === 5 ? "" : em("student." + (i + 1)), household: s[1], pcProfile: i % 2 === 0, source: "manual",
+        questionnaireReceived: s[3], questionnaireDate: s[3] ? addDaysYmd(today, -7 + i) : "",
+        bgStatus: i === 2 ? "pending" : "not_required", bgDate: "", interviewElderId: i === 0 ? "mock-person-2" : "",
+        interviewLocation: s[4] === null ? "" : (i % 2 ? "Coffee shop" : "Church office"),
+        interviewDate: s[4] === null ? "" : addDaysYmd(today, s[4]), interviewTime: s[4] === null ? "" : "18:30",
+        joining: s[5], notes: "", demo: true, pattern: s[2] };
+      db.students.push(st);
+    });
+    [["Demo Prospect One", "Demo Household E", 14, "going_to_reach_out", "Demo Elder One"],
+      ["Demo Prospect Two", "Demo Household F", 9, "reached_out", "Demo Elder Two"],
+      ["Demo Prospect Three", "", 7, "", ""],
+      ["Demo Prospect Four", "Demo Household G", 22, "", ""],
+      ["Demo Prospect Five", "", 11, "not_now", "Demo Elder One"],
+      ["Demo Prospect Six", "Demo Household H", 8, "committed", "Demo Elder Two"],
+      ["Demo Prospect Seven", "Demo Household I", 6, "going_to_reach_out", ""],
+      ["Demo Prospect Eight", "", 30, "reached_out", "Demo Elder One"]].forEach(function (s, i) {
+      db.prospects.push({ id: "mock-jc-prospect-" + (i + 1), name: s[0], phone: ph(20 + i), email: i === 2 ? "" : em("prospect." + (i + 1)),
+        household: s[1], notes: i === 1 ? "Said to check back after the holidays." : "", firstSeen: addDaysYmd(today, -Math.round(s[2] * 30.5)),
+        source: "manual", status: s[3], statusBy: "", statusAt: s[3] ? mockIso(3) : "", claimedBy: "", claimedByName: s[4],
+        claimedAt: s[4] ? mockIso(3) : "", studentId: "", demo: true, createdAt: mockIso(20) });
+    });
+    const p6 = db.prospects[5];
+    const s7 = { id: "mock-jc-student-7", termId: term.id, prospectId: p6.id, name: p6.name, phone: p6.phone, email: p6.email,
+      household: p6.household, pcProfile: false, source: "prospect", questionnaireReceived: false, questionnaireDate: "",
+      bgStatus: "", bgDate: "", interviewElderId: "", interviewLocation: "", interviewDate: "", interviewTime: "", joining: "",
+      notes: "", demo: true, pattern: "001111" };
+    p6.studentId = s7.id;
+    db.students.push(s7);
+    db.children.push({ id: "mock-jc-child-1", studentId: "mock-jc-student-1", name: "Demo Child One", age: "4", demo: true },
+      { id: "mock-jc-child-2", studentId: "mock-jc-student-1", name: "Demo Child Two", age: "7", demo: true },
+      { id: "mock-jc-child-3", studentId: "mock-jc-student-3", name: "Demo Child Three", age: "2", demo: true });
+    db.students.forEach(function (st) {
+      for (let k = 0; k < 6; k++) if (st.pattern.charAt(k) === "1") db.att.push({ termId: term.id, week: k + 1, type: "student", personId: st.id, present: true });
+      delete st.pattern;
+    });
+    ["110111", "111101", "011110"].forEach(function (pat, i) {
+      for (let k = 0; k < 6; k++) if (pat.charAt(k) === "1") db.att.push({ termId: term.id, week: k + 1, type: "child", personId: db.children[i].id, present: true });
+    });
+    [["Demo Volunteer One", "cleared", -200], ["Demo Volunteer Two", "pending", -10], ["Demo Volunteer Three", "cleared", -400]].forEach(function (v, i) {
+      db.volunteers.push({ id: "mock-jc-volunteer-" + (i + 1), name: v[0], phone: ph(40 + i), email: em("volunteer." + (i + 1)),
+        bgStatus: v[1], bgDate: addDaysYmd(today, v[2]), demo: true });
+    });
+    for (let wk = 1; wk <= 7; wk++) {
+      const names = wk < 7 ? ["Demo Volunteer One", "Demo Volunteer Three"] : ["Demo Volunteer One", "Demo Volunteer Two", "Demo Helper Nine"];
+      db.childcare.push({ id: mockJcId("cc"), termId: term.id, week: wk, room: "", volunteers: names, confirmed: wk < 7,
+        notes: wk === 7 ? "Snack: crackers, no nuts." : "", demo: true });
+    }
+  }
+
+  function mockJcKey(v) { return String(v || "").replace(/\s+/g, " ").trim().toLowerCase(); }
+  function mockJcByName(a, b) { const x = mockJcKey(a.name), y = mockJcKey(b.name); return x < y ? -1 : x > y ? 1 : 0; }
+  function mockJcLive(list) { return list.filter(function (r) { return !r.deletedAt; }); }
+  function mockJcPub(t) {
+    return { id: t.id, name: t.name, startDate: t.startDate, endDate: addDaysYmd(t.startDate, 7 * (t.weeks - 1)), weeks: t.weeks,
+      sessionsRequired: t.sessionsRequired, questionnaireDueWeek: t.questionnaireDueWeek, classRoom: t.classRoom,
+      childcareRoom: t.childcareRoom, status: t.status, demo: !!t.demo };
+  }
+  function mockJcCurrent(today) {
+    const live = mockJcDb.terms.filter(function (t) { return t.status === "active"; }).map(mockJcPub);
+    const running = live.filter(function (t) { return t.startDate <= today && today <= addDaysYmd(t.endDate, 6); })
+      .sort(function (a, b) { return a.startDate < b.startDate ? 1 : -1; });
+    if (running.length) return running[0];
+    const next = live.filter(function (t) { return t.startDate > today; }).sort(function (a, b) { return a.startDate < b.startDate ? -1 : 1; });
+    if (next.length) return next[0];
+    return live.sort(function (a, b) { return a.startDate < b.startDate ? 1 : -1; })[0] || null;
+  }
+  function mockJcMonths(ymd, today) {
+    if (!ymd || ymd > today) return 0;
+    const a = ymd.split("-").map(Number), b = today.split("-").map(Number);
+    let m = (b[0] - a[0]) * 12 + (b[1] - a[1]);
+    if (b[2] < a[2]) m--;
+    return Math.max(0, m);
+  }
+  function mockJcInterview(s, eligible, today) {
+    if (s.joining === "no") return ["not_joining", "Not joining"];
+    if (!s.questionnaireReceived) return ["needs_questionnaire", "Needs questionnaire"];
+    if (!s.interviewDate) return ["needs_interview_date", "Needs interview date"];
+    if (s.interviewDate > today) return ["scheduled", "Interview scheduled"];
+    if (s.joining !== "yes") return ["undecided", "Undecided"];
+    if (!eligible) return ["needs_sessions", "Needs sessions"];
+    return ["ready", "Ready"];
+  }
+
+  /** The journeyGet bundle (same shape as jcBundle_; the mock persona is an elder, so every capability is on). */
+  function mockJcBundle(me, termId) {
+    const db = mockJcDb;
+    const today = mockYmd(0);
+    const name = function (id) { const p = id ? mockPerson(id) : null; return p ? p.name : ""; };
+    const current = mockJcCurrent(today);
+    const termRow = termId ? db.terms.filter(function (t) { return t.id === termId; })[0] : (current && db.terms.filter(function (t) { return t.id === current.id; })[0]);
+    const can = {};
+    ["terms", "schedule", "attendance", "invite", "claimsAdmin", "students", "contact", "interviews", "childcare"].forEach(function (k) { can[k] = true; });
+    const anyDemo = ["terms", "weeks", "prospects", "students", "children", "childcare", "volunteers"].some(function (k) {
+      return db[k].some(function (r) { return !!r.demo; });
+    });
+    const out = { ok: true, today: today, can: can, demo: anyDemo, pcSync: false,
+      terms: db.terms.map(function (t) { const x = mockJcPub(t); x.current = !!current && current.id === t.id; return x; })
+        .sort(function (a, b) { return a.startDate < b.startDate ? 1 : a.startDate > b.startDate ? -1 : 0; }),
+      elders: mockPeople.filter(function (p) { return p.active && p.roles.indexOf("elder") !== -1; })
+        .map(function (p) { return { id: p.id, name: p.name }; }).sort(mockJcByName),
+      term: null, weeks: [], currentWeek: 0, students: [], children: [], attendance: { student: {}, child: {} },
+      childcare: [], volunteers: [], prospects: [], dashboard: null };
+    out.prospects = mockJcLive(db.prospects).map(function (r) {
+      return { id: r.id, name: r.name, phone: r.phone, email: r.email, household: r.household, notes: r.notes, firstSeen: r.firstSeen,
+        monthsAt: r.firstSeen ? mockJcMonths(r.firstSeen, today) : null, source: r.source, status: r.status,
+        statusByName: name(r.statusBy), statusAt: r.statusAt, claimedBy: r.claimedBy, claimedByName: name(r.claimedBy) || r.claimedByName,
+        claimedAt: r.claimedAt, mine: !!r.claimedBy && r.claimedBy === me.id, studentId: r.studentId, demo: !!r.demo, createdAt: r.createdAt };
+    }).sort(mockJcByName);
+    if (!termRow) return out;
+    const T = mockJcPub(termRow);
+    out.term = T;
+    const nW = T.weeks;
+    const students = mockJcLive(db.students).filter(function (s) { return s.termId === termRow.id; }).sort(mockJcByName);
+    const sIds = {};
+    students.forEach(function (s) { sIds[s.id] = s; });
+    const children = mockJcLive(db.children).filter(function (c) { return !!sIds[c.studentId]; }).sort(mockJcByName);
+    const cIds = {};
+    children.forEach(function (c) { cIds[c.id] = c; });
+    const att = { student: {}, child: {} };
+    db.att.forEach(function (a) {
+      if (a.termId !== termRow.id || !a.present || a.week < 1 || a.week > nW) return;
+      if (!(a.type === "child" ? cIds : sIds)[a.personId]) return;
+      (att[a.type][a.week] = att[a.type][a.week] || {})[a.personId] = true;
+    });
+    const countIn = function (m) { return m ? Object.keys(m).length : 0; };
+    const enrolled = students.length;
+    const ws = mockJcWeekStart(today);
+    let held = 0, heldPresent = 0, thisWeek = 0, lastHeld = 0;
+    for (let n = 1; n <= nW; n++) {
+      const w = db.weeks.filter(function (x) { return x.termId === termRow.id && x.week === n; })[0] || {};
+      const date = w.date || addDaysYmd(T.startDate, 7 * (n - 1));
+      const status = date < ws ? "done" : date <= addDaysYmd(ws, 6) ? "this_week" : "upcoming";
+      const isHeld = date <= today;
+      const present = countIn(att.student[n]);
+      if (isHeld) { held++; heldPresent += present; lastHeld = n; }
+      if (status === "this_week" && !thisWeek) thisWeek = n;
+      out.weeks.push({ id: w.id || "", week: n, date: date, status: status, held: isHeld, milestone: w.milestone || "",
+        milestoneCore: !!w.milestoneCore, milestoneOwner: w.milestoneOwner || "", teacherId: w.teacherId || "",
+        teacherName: name(w.teacherId), chapter: w.chapter || "", chapterTitle: w.chapterTitle || "",
+        announcements: w.announcements || "", presentCount: present,
+        attendancePct: enrolled && (isHeld || present) ? Math.round(100 * present / enrolled) : null,
+        questionnaireDue: n === T.questionnaireDueWeek });
+    }
+    out.currentWeek = thisWeek || lastHeld || 1;
+    Object.keys(att.student).forEach(function (k) { out.attendance.student[k] = Object.keys(att.student[k]); });
+    Object.keys(att.child).forEach(function (k) { out.attendance.child[k] = Object.keys(att.child[k]); });
+    const remaining = nW - held;
+    const dash = { enrolled: enrolled, weeksDone: held, weeksTotal: nW,
+      avgAttendance: enrolled && held ? Math.round(100 * heldPresent / (enrolled * held)) : null,
+      metRequirement: 0, belowPace: 0, questionnairesIn: 0, questionnairesOut: 0, interviewsScheduled: 0, ready: 0,
+      joining: { yes: 0, undecided: 0, no: 0 }, incompleteContact: 0,
+      childcare: { unstaffed: [], notCleared: [], unconfirmed: [] }, eligibility: [] };
+    out.students = students.map(function (s) {
+      let attended = 0;
+      for (let k = 1; k <= nW; k++) if (att.student[k] && att.student[k][s.id]) attended++;
+      const eligible = attended >= T.sessionsRequired;
+      const pace = eligible ? "met" : attended + remaining < T.sessionsRequired ? "below"
+        : attended + remaining === T.sessionsRequired ? "at_risk" : "on_track";
+      const st = mockJcInterview(s, eligible, today);
+      const o = { id: s.id, name: s.name, source: s.source, prospectId: s.prospectId, pcProfile: !!s.pcProfile, demo: !!s.demo,
+        complete: !!(s.phone && s.email), attended: attended, rate: held ? Math.round(100 * attended / held) : null,
+        eligible: eligible, pace: pace, phone: s.phone, email: s.email, household: s.household,
+        missing: [s.phone ? "" : "phone", s.email ? "" : "email"].filter(Boolean),
+        children: children.filter(function (c) { return c.studentId === s.id; }).map(function (c) { return { id: c.id, name: c.name, age: c.age }; }),
+        questionnaireReceived: !!s.questionnaireReceived, questionnaireDate: s.questionnaireDate, bgStatus: s.bgStatus, bgDate: s.bgDate,
+        interviewElderId: s.interviewElderId, interviewElderName: name(s.interviewElderId), interviewLocation: s.interviewLocation,
+        interviewDate: s.interviewDate, interviewTime: s.interviewTime, joining: s.joining, notes: s.notes,
+        interviewStatus: st[0], interviewStatusLabel: st[1],
+        daysOut: s.interviewDate ? Math.round((new Date(s.interviewDate + "T00:00:00Z") - new Date(today + "T00:00:00Z")) / MOCK_DAY) : null };
+      if (eligible) dash.metRequirement++;
+      if (pace === "below") dash.belowPace++;
+      if (!o.complete) dash.incompleteContact++;
+      dash.eligibility.push({ studentId: s.id, name: s.name, attended: attended, required: T.sessionsRequired, eligible: eligible, pace: pace });
+      if (o.questionnaireReceived) dash.questionnairesIn++; else dash.questionnairesOut++;
+      if (o.interviewDate) dash.interviewsScheduled++;
+      if (st[0] === "ready") dash.ready++;
+      dash.joining[o.joining === "yes" ? "yes" : o.joining === "no" ? "no" : "undecided"]++;
+      return o;
+    });
+    const vols = mockJcLive(db.volunteers).sort(mockJcByName);
+    const volByKey = {};
+    vols.forEach(function (v) { volByKey[mockJcKey(v.name)] = v; });
+    out.volunteers = vols.map(function (v) {
+      return { id: v.id, name: v.name, bgStatus: v.bgStatus, bgDate: v.bgDate, cleared: MOCK_JC_BG_OK.indexOf(v.bgStatus) !== -1,
+        demo: !!v.demo, phone: v.phone, email: v.email };
+    });
+    out.children = children.map(function (c) {
+      const s = sIds[c.studentId];
+      return { id: c.id, studentId: c.studentId, name: c.name, age: c.age, household: s.household, parentName: s.name, demo: !!c.demo };
+    });
+    out.childcare = out.weeks.map(function (wk) {
+      const r = db.childcare.filter(function (x) { return x.termId === termRow.id && x.week === wk.week; })[0] || { volunteers: [] };
+      const volunteers = r.volunteers.filter(Boolean).map(function (nm) {
+        const v = volByKey[mockJcKey(nm)];
+        return { name: nm, volunteerId: v ? v.id : "", bgStatus: v ? v.bgStatus : "",
+          match: !v ? "unmatched" : MOCK_JC_BG_OK.indexOf(v.bgStatus) !== -1 ? "cleared" : "not_cleared" };
+      });
+      const c = { week: wk.week, date: wk.date, status: wk.status, room: r.room || T.childcareRoom, volunteers: volunteers,
+        confirmed: !!r.confirmed, notes: r.notes || "", kidsIn: countIn(att.child[wk.week]), warnings: [] };
+      if (wk.status !== "done") {
+        if (!volunteers.length) { c.warnings.push("unstaffed"); dash.childcare.unstaffed.push(wk.week); }
+        volunteers.forEach(function (v) {
+          if (v.match !== "cleared") { c.warnings.push(v.match); dash.childcare.notCleared.push({ week: wk.week, name: v.name, match: v.match }); }
+        });
+        if (volunteers.length && !c.confirmed) dash.childcare.unconfirmed.push(wk.week);
+      }
+      return c;
+    });
+    out.dashboard = dash;
+    return out;
+  }
+
+  /** Journey Class actions (elder personas only, like the server). Validation mirrors the server's main rules. */
+  function mockJc(body) {
+    const me = mockAuth(body);
+    if (!me) return { ok: false, error: "signed-out", message: "Please sign in again." };
+    if (!mockHas(me.roles, ["elder"])) return { ok: false, error: "forbidden", message: "Journey Class is for elders." };
+    if (!mockJcDb) mockJcSeed();
+    const db = mockJcDb;
+    const today = mockYmd(0);
+    const now = new Date().toISOString();
+    const bad = function (message, field) { return { ok: false, error: "validation-error", message: message, field: field }; };
+    const gone = function (message) { return { ok: false, error: "not-found", message: message }; };
+    const str = function (v) { return typeof v === "string" ? v.replace(/\s+/g, " ").trim() : ""; };
+    const find = function (list, id) { return mockJcLive(list).filter(function (r) { return r.id === id; })[0] || null; };
+    const termOf = function (id) { return db.terms.filter(function (t) { return t.id === id; })[0] || null; };
+    const viewTerm = typeof body.termId === "string" && termOf(body.termId) ? body.termId : "";
+    const ARCHIVED = "This term is archived. Restore it (Edit term › Active) to make changes.";
+    const reply = function (termId, extra) { return Object.assign(mockJcBundle(me, termId), extra || {}); };
+    const a = body.action;
+    if (a === "journeyGet") {
+      if (body.termId && !termOf(body.termId)) return gone("That term was not found.");
+      return mockJcBundle(me, body.termId || "");
+    }
+    if (a === "jcSaveTerm") {
+      const isNew = !body.id;
+      const t = isNew ? { id: mockJcId("term"), status: "active", demo: false, classRoom: "", childcareRoom: "" } : termOf(body.id);
+      if (!t) return gone("That term was not found.");
+      if (isNew || body.name !== undefined) { if (!str(body.name)) return bad("Give the term a name, like “Spring 2027”.", "name"); }
+      if ((isNew || body.startDate !== undefined) && !YMD_RE.test(String(body.startDate || ""))) return bad("Pick the date of the first class.", "startDate");
+      const weeks = body.weeks || t.weeks || 8;
+      if (weeks < 1 || weeks > 16) return bad("Weeks must be a whole number from 1 to 16.", "weeks");
+      const req = body.sessionsRequired || Math.min(t.sessionsRequired || 5, weeks);
+      const q = body.questionnaireDueWeek || Math.min(t.questionnaireDueWeek || 7, weeks);
+      if (req > weeks) return bad("Sessions required can’t be more than the weeks in the term.", "sessionsRequired");
+      if (q > weeks) return bad("The questionnaire due week must be one of the term’s weeks.", "questionnaireDueWeek");
+      const oldStart = t.startDate;
+      if (body.name !== undefined) t.name = str(body.name);
+      if (body.startDate !== undefined) t.startDate = body.startDate;
+      t.weeks = weeks; t.sessionsRequired = req; t.questionnaireDueWeek = q;
+      if (body.classRoom !== undefined) t.classRoom = str(body.classRoom);
+      if (body.childcareRoom !== undefined) t.childcareRoom = str(body.childcareRoom);
+      if (body.status === "active" || body.status === "archived") t.status = body.status;
+      if (isNew) db.terms.push(t);
+      else if (oldStart && oldStart !== t.startDate) {
+        db.weeks.forEach(function (w) {
+          if (w.termId === t.id && w.date === addDaysYmd(oldStart, 7 * (w.week - 1))) w.date = addDaysYmd(t.startDate, 7 * (w.week - 1));
+        });
+      }
+      mockJcEnsureWeeks(t);
+      return reply(t.id);
+    }
+    if (a === "jcSaveWeek") {
+      const w = db.weeks.filter(function (x) { return x.id === body.id; })[0];
+      const t = w ? termOf(w.termId) : null;
+      if (!w || !t) return gone("That week was not found.");
+      if (t.status === "archived") return bad(ARCHIVED);
+      if (body.date !== undefined && !YMD_RE.test(String(body.date || ""))) return bad("Pick the class date.", "date");
+      ["date", "milestone", "milestoneOwner", "chapter", "chapterTitle", "teacherId"].forEach(function (k) { if (body[k] !== undefined) w[k] = str(body[k]); });
+      if (body.announcements !== undefined) w.announcements = String(body.announcements || "").trim().slice(0, 1000);
+      if (typeof body.milestoneCore === "boolean") w.milestoneCore = body.milestoneCore;
+      return reply(t.id);
+    }
+    if (a === "jcSaveProspect") {
+      const isNew = !body.id;
+      const r = isNew ? { id: mockJcId("prospect"), source: "manual", status: "", statusBy: "", statusAt: "", claimedBy: "",
+        claimedByName: "", claimedAt: "", studentId: "", demo: false, createdAt: now, phone: "", email: "", household: "", notes: "", firstSeen: "" }
+        : find(db.prospects, body.id);
+      if (!r) return gone("That person was not found. They may have been removed.");
+      if (isNew || body.name !== undefined) {
+        const nm = str(body.name);
+        if (!nm) return bad("Add their name.", "name");
+        if (mockJcLive(db.prospects).some(function (x) { return x !== r && mockJcKey(x.name) === mockJcKey(nm); })) return bad("Someone with that name is already on the list.", "name");
+        r.name = nm;
+      }
+      if (body.email && !EMAIL_RE.test(str(body.email))) return bad("That email doesn’t look right.", "email");
+      if (body.firstSeen && body.firstSeen > today) return bad("That date is in the future.", "firstSeen");
+      ["phone", "email", "household", "firstSeen"].forEach(function (k) { if (body[k] !== undefined) r[k] = str(body[k]); });
+      if (body.notes !== undefined) r.notes = String(body.notes || "").trim().slice(0, 300);
+      if (isNew) db.prospects.push(r);
+      return reply(viewTerm, { prospectId: r.id });
+    }
+    if (a === "jcClaimProspect") {
+      const r = find(db.prospects, body.id);
+      if (!r) return gone("That person was not found. They may have been removed.");
+      const held = !!r.claimedBy || !!r.claimedByName;
+      const holder = (r.claimedBy && mockRef(r.claimedBy).name) || r.claimedByName || "someone";
+      if (body.op === "claim") {
+        if (r.claimedBy === me.id) return reply(viewTerm);
+        if (held) return bad("Already claimed by " + holder + ".", "id");
+        r.claimedBy = me.id; r.claimedByName = ""; r.claimedAt = now;
+      } else if (body.op === "unclaim") {
+        r.claimedBy = ""; r.claimedByName = ""; r.claimedAt = "";
+      } else if (body.op === "assign") {
+        const p = mockPerson(body.personId);
+        if (!p || !p.active || p.roles.indexOf("elder") === -1) return bad("Pick an active elder.", "personId");
+        r.claimedBy = p.id; r.claimedByName = ""; r.claimedAt = now;
+      } else return bad("op must be claim, unclaim or assign.", "op");
+      return reply(viewTerm);
+    }
+    if (a === "jcSetProspectStatus") {
+      const r = find(db.prospects, body.id);
+      if (!r) return gone("That person was not found. They may have been removed.");
+      if (["", "going_to_reach_out", "reached_out", "committed", "not_now"].indexOf(body.status) === -1) return bad("Unknown status.", "status");
+      if (r.status === body.status) return reply(viewTerm, { prospectId: r.id });
+      const extra = { prospectId: r.id };
+      let linked = r.studentId ? find(db.students, r.studentId) : null;
+      let termId = "";
+      if (body.status === "committed") {
+        const cur = mockJcCurrent(today);
+        const t = viewTerm ? termOf(viewTerm) : cur ? termOf(cur.id) : null;
+        if (!t) return bad("Add a Journey Class term first (Schedule › New term).", "termId");
+        if (t.status === "archived") return bad(ARCHIVED, "termId");
+        termId = t.id;
+        if (!linked || linked.termId !== t.id) {
+          linked = { id: mockJcId("student"), termId: t.id, prospectId: r.id, name: r.name, phone: r.phone, email: r.email,
+            household: r.household, pcProfile: false, source: "prospect", questionnaireReceived: false, questionnaireDate: "",
+            bgStatus: "", bgDate: "", interviewElderId: "", interviewLocation: "", interviewDate: "", interviewTime: "",
+            joining: "", notes: "", demo: !!r.demo };
+          db.students.push(linked);
+        }
+        r.studentId = linked.id;
+        extra.studentId = linked.id;
+      } else if (r.status === "committed" && linked) {
+        termId = linked.termId;
+        const marked = db.att.some(function (x) { return x.type === "student" && x.personId === linked.id && x.present; });
+        if (!marked && !linked.questionnaireReceived && !linked.interviewDate) {
+          linked.deletedAt = now;
+          r.studentId = "";
+          extra.studentRemoved = true;
+        } else extra.studentKept = true;
+      }
+      r.status = body.status; r.statusBy = me.id; r.statusAt = now;
+      return reply(viewTerm || termId, extra);
+    }
+    if (a === "jcSaveStudent") {
+      const isNew = !body.id;
+      const r = isNew ? { id: mockJcId("student"), termId: body.termId, prospectId: "", source: "manual", phone: "", email: "", household: "",
+        pcProfile: false, questionnaireReceived: false, questionnaireDate: "", bgStatus: "", bgDate: "", interviewElderId: "",
+        interviewLocation: "", interviewDate: "", interviewTime: "", joining: "", notes: "", demo: false } : find(db.students, body.id);
+      if (!r) return gone("That student was not found. They may have been removed.");
+      const t = termOf(r.termId);
+      if (!t) return gone("That term was not found.");
+      if (t.status === "archived") return bad(ARCHIVED);
+      if (isNew || body.name !== undefined) {
+        const nm = str(body.name);
+        if (!nm) return bad("Add the student’s name.", "name");
+        if (mockJcLive(db.students).some(function (x) { return x !== r && x.termId === t.id && mockJcKey(x.name) === mockJcKey(nm); })) return bad("That name is already on this term’s list.", "name");
+        r.name = nm;
+      }
+      if (body.email && !EMAIL_RE.test(str(body.email))) return bad("That email doesn’t look right.", "email");
+      ["phone", "email", "household"].forEach(function (k) { if (body[k] !== undefined) r[k] = str(body[k]); });
+      if (typeof body.pcProfile === "boolean") r.pcProfile = body.pcProfile;
+      if (isNew) db.students.push(r);
+      return reply(t.id, { studentId: r.id });
+    }
+    if (a === "jcSaveInterview") {
+      const r = find(db.students, body.id);
+      const t = r ? termOf(r.termId) : null;
+      if (!r || !t) return gone("That student was not found. They may have been removed.");
+      if (t.status === "archived") return bad(ARCHIVED);
+      if (body.interviewTime && !/^\d{2}:\d{2}$/.test(body.interviewTime)) return bad("Pick the interview time, or leave it blank.", "interviewTime");
+      ["questionnaireDate", "bgStatus", "bgDate", "interviewElderId", "interviewLocation", "interviewDate", "interviewTime", "joining"].forEach(function (k) {
+        if (body[k] !== undefined) r[k] = str(body[k]);
+      });
+      if (body.notes !== undefined) r.notes = String(body.notes || "").trim().slice(0, 300);
+      if (typeof body.questionnaireReceived === "boolean") {
+        r.questionnaireReceived = body.questionnaireReceived;
+        if (r.questionnaireReceived && !r.questionnaireDate) r.questionnaireDate = today;
+        if (!r.questionnaireReceived) r.questionnaireDate = "";
+      }
+      return reply(t.id, { studentId: r.id });
+    }
+    if (a === "jcSaveChild") {
+      const isNew = !body.id;
+      const r = isNew ? { id: mockJcId("child"), studentId: body.studentId, demo: false, age: "" } : find(db.children, body.id);
+      if (!r) return gone("That child was not found.");
+      const s = find(db.students, r.studentId);
+      const t = s ? termOf(s.termId) : null;
+      if (!s || !t) return gone("That student was not found. They may have been removed.");
+      if (t.status === "archived") return bad(ARCHIVED);
+      if (isNew || body.name !== undefined) { if (!str(body.name)) return bad("Add the child’s name.", "name"); r.name = str(body.name); }
+      if (body.age !== undefined) r.age = str(body.age).slice(0, 12);
+      if (isNew) db.children.push(r);
+      return reply(t.id, { childId: r.id });
+    }
+    if (a === "jcSaveVolunteer") {
+      const isNew = !body.id;
+      const r = isNew ? { id: mockJcId("volunteer"), phone: "", email: "", bgStatus: "not_started", bgDate: "", demo: false } : find(db.volunteers, body.id);
+      if (!r) return gone("That volunteer was not found.");
+      if (isNew || body.name !== undefined) {
+        const nm = str(body.name);
+        if (!nm) return bad("Add the volunteer’s name.", "name");
+        if (mockJcLive(db.volunteers).some(function (x) { return x !== r && mockJcKey(x.name) === mockJcKey(nm); })) return bad("A volunteer with that name is already on the list.", "name");
+        r.name = nm;
+      }
+      if (body.email && !EMAIL_RE.test(str(body.email))) return bad("That email doesn’t look right.", "email");
+      ["phone", "email", "bgStatus", "bgDate"].forEach(function (k) { if (body[k] !== undefined) r[k] = str(body[k]); });
+      if (isNew) db.volunteers.push(r);
+      return reply(viewTerm, { volunteerId: r.id });
+    }
+    if (a === "jcSaveChildcare") {
+      const t = termOf(body.termId);
+      if (!t) return gone("That term was not found.");
+      if (t.status === "archived") return bad(ARCHIVED);
+      if (!(body.week >= 1 && body.week <= t.weeks)) return bad("Unknown week.", "week");
+      if (body.volunteers !== undefined && (!Array.isArray(body.volunteers) || body.volunteers.length > 3)) return bad("Up to 3 volunteer names.", "volunteers");
+      let r = db.childcare.filter(function (x) { return x.termId === t.id && x.week === body.week; })[0];
+      if (!r) { r = { id: mockJcId("cc"), termId: t.id, week: body.week, room: "", volunteers: [], confirmed: false, notes: "", demo: false }; db.childcare.push(r); }
+      if (body.room !== undefined) r.room = str(body.room);
+      if (body.volunteers !== undefined) r.volunteers = body.volunteers.map(str).filter(Boolean);
+      if (typeof body.confirmed === "boolean") r.confirmed = body.confirmed;
+      if (body.notes !== undefined) r.notes = String(body.notes || "").trim().slice(0, 300);
+      return reply(t.id);
+    }
+    if (a === "jcSetAttendance") {
+      const type = body.personType === "child" ? "child" : body.personType === "student" ? "student" : "";
+      if (!type) return bad("personType must be student or child.", "personType");
+      const t = termOf(body.termId);
+      if (!t) return gone("That term was not found.");
+      if (t.status === "archived") return bad(ARCHIVED);
+      if (!(body.week >= 1 && body.week <= t.weeks)) return bad("Unknown week.", "week");
+      if (typeof body.present !== "boolean") return bad("present must be true or false.", "present");
+      const students = mockJcLive(db.students).filter(function (s) { return s.termId === t.id; });
+      const members = type === "student" ? students : mockJcLive(db.children).filter(function (c) {
+        return students.some(function (s) { return s.id === c.studentId; });
+      });
+      if (!members.some(function (m) { return m.id === body.personId; })) return gone(type === "child" ? "That child isn’t in this term." : "That student isn’t in this term.");
+      let r = db.att.filter(function (x) { return x.termId === t.id && x.week === body.week && x.type === type && x.personId === body.personId; })[0];
+      if (!r) { r = { termId: t.id, week: body.week, type: type, personId: body.personId }; db.att.push(r); }
+      r.present = body.present;
+      const ids = {};
+      members.forEach(function (m) { ids[m.id] = true; });
+      const count = db.att.filter(function (x) { return x.termId === t.id && x.week === body.week && x.type === type && x.present && ids[x.personId]; }).length;
+      return { ok: true, termId: t.id, week: body.week, personType: type, personId: body.personId, present: body.present,
+        presentCount: count, total: members.length };
+    }
+    if (a === "jcDelete") {
+      const list = { prospect: db.prospects, student: db.students, child: db.children, volunteer: db.volunteers }[body.kind];
+      if (!list) return bad("kind must be prospect, student, child or volunteer.", "kind");
+      const r = find(list, body.id);
+      if (!r) return gone("That was not found. It may already have been removed.");
+      let termId = viewTerm;
+      if (body.kind === "student" || body.kind === "child") {
+        const s = body.kind === "student" ? r : find(db.students, r.studentId);
+        const t = s ? termOf(s.termId) : null;
+        if (t && t.status === "archived") return bad(ARCHIVED);
+        if (t) termId = t.id;
+      }
+      r.deletedAt = now;
+      return reply(termId, { id: r.id });
+    }
+    return { ok: false, error: "validation-error", message: "Unknown action." };
+  }
+
   function mockCg(body) {
     const me = mockAuth(body);
     if (!me) return { ok: false, error: "signed-out", message: "Please sign in again." };
@@ -919,6 +1469,11 @@
       if (m.personId === me.id && (!mine[m.groupId] || MOCK_CG_RANK[m.teamRole] < MOCK_CG_RANK[mine[m.groupId]])) mine[m.groupId] = m.teamRole;
     });
     const canSee = function (gid) { return elder || !!mine[gid]; };
+    // Same rule as the server (security batch 1): a plain team "member" views the group but cannot manage it.
+    const canManage = function (gid) { return elder || ["leader", "support", "connector"].indexOf(mine[gid] || "") !== -1; };
+    const MANAGE_ONLY = { ok: false, error: "forbidden",
+      message: "Only the group’s leaders, support leaders and connectors (and elders) can change who is in the group or its guests." };
+    const manageErr = function (gid) { return !canSee(gid) ? NOT_YOURS : !canManage(gid) ? MANAGE_ONLY : null; };
     const placements = function () { return mockCgPlacements.filter(function (p) { return !p.removedAt && !!live(p.groupId); }); };
     const guests = function () { return mockCgGuests.filter(function (x) { return !x.deletedAt && !!live(x.groupId); }); };
     const areaRole = function (p) { return !!p && mockHas(p.roles, ["elder", "group_leader"]); };
@@ -933,7 +1488,8 @@
       }).sort(function (a, b) { return (MOCK_CG_RANK[a.teamRole] - MOCK_CG_RANK[b.teamRole]) || a.name.localeCompare(b.name); });
       return { id: g.id, name: g.name, meets: g.meets, area: g.area, order: g.order, archived: !!g.archivedAt, archivedAt: g.archivedAt,
         team: team, counts: counts, mine: isMine, myTeamRole: isMine ? mine[g.id] : "",
-        canEditDetails: !g.archivedAt && (elder || mine[g.id] === "leader"), label: isMine ? "My group" : g.name };
+        canEditDetails: !g.archivedAt && (elder || mine[g.id] === "leader"), canManage: !g.archivedAt && canManage(g.id),
+        label: isMine ? "My group" : g.name };
     }
     function household(h, withContact) {
       const people = h.people.map(function (x) {
@@ -954,14 +1510,18 @@
       return Object.assign(mockClone(x), { groupName: g ? g.name : "", loggedByName: mockRef(x.loggedBy).name });
     }
     function detail(g, extra) {
+      const manage = canManage(g.id);
       const pls = placements().filter(function (p) { return p.groupId === g.id; }).map(function (p) {
         const h = mockCgHouseholds.filter(function (x) { return x.id === p.householdId; })[0];
         return { id: p.id, householdId: p.householdId, status: p.status, addedByName: mockRef(p.addedBy).name, addedAt: p.createdAt,
-          household: household(h, true) };
+          household: household(h, manage) };
       }).sort(function (a, b) { return a.household.name.localeCompare(b.household.name); });
-      const gs = guests().filter(function (x) { return x.groupId === g.id; }).map(guest)
-        .sort(function (a, b) { return a.sunday < b.sunday ? 1 : a.sunday > b.sunday ? -1 : 0; });
-      return Object.assign({ ok: true, group: summary(g), placements: pls, guests: gs, isAdmin: elder }, extra || {});
+      const gs = guests().filter(function (x) { return x.groupId === g.id; }).map(function (x) {
+        const o = guest(x);
+        if (!manage) { o.contact = ""; o.note = ""; }
+        return o;
+      }).sort(function (a, b) { return a.sunday < b.sunday ? 1 : a.sunday > b.sunday ? -1 : 0; });
+      return Object.assign({ ok: true, group: summary(g), placements: pls, guests: gs, isAdmin: elder, canManage: manage }, extra || {});
     }
     function publicGuide(r) {
       const o = { id: r.id, kind: r.kind, title: r.title, subtitle: r.subtitle || "", note: r.note || "", order: r.order || 0,
@@ -990,14 +1550,17 @@
       case "cgListHouseholds": {
         const g = live(body.groupId);
         if (!g) return GROUP_GONE;
-        if (!canSee(g.id)) return NOT_YOURS;
+        const deniedL = manageErr(g.id);
+        if (deniedL) return deniedL;
         const placed = {};
         placements().forEach(function (p) { placed[p.householdId] = p; });
         const list = mockCgHouseholds.map(function (h) {
           const o = household(h, false);
           const p = placed[h.id];
-          o.placement = p ? { placementId: p.groupId === g.id ? p.id : "", groupId: p.groupId, groupName: live(p.groupId).name,
-            here: p.groupId === g.id, status: p.status } : null;
+          // Another group's placement: only that group's name (no status, no placement id).
+          o.placement = !p ? null : p.groupId === g.id
+            ? { placementId: p.id, groupId: p.groupId, groupName: g.name, here: true, status: p.status }
+            : { placementId: "", groupId: p.groupId, groupName: live(p.groupId).name, here: false };
           return o;
         }).sort(function (a, b) { return (!!a.placement - !!b.placement) || a.name.localeCompare(b.name); });
         return { ok: true, groupId: g.id, groupName: g.name, households: list, total: list.length,
@@ -1006,7 +1569,8 @@
       case "cgPlace": {
         const g = live(body.groupId);
         if (!g) return GROUP_GONE;
-        if (!canSee(g.id)) return NOT_YOURS;
+        const deniedP = manageErr(g.id);
+        if (deniedP) return deniedP;
         const cur = placements().filter(function (p) { return p.householdId === body.householdId; })[0];
         if (cur && cur.groupId !== g.id) return bad("Already in " + live(cur.groupId).name + ".", "householdId");
         let id = cur ? cur.id : "";
@@ -1019,7 +1583,8 @@
       case "cgUpdatePlacement": {
         const p = placements().filter(function (x) { return x.id === body.id; })[0];
         if (!p) return { ok: false, error: "not-found", message: "That person or family is no longer in this group." };
-        if (!canSee(p.groupId)) return NOT_YOURS;
+        const deniedU = manageErr(p.groupId);
+        if (deniedU) return deniedU;
         if (body.remove === true) p.removedAt = now;
         else if (["committed", "reached", "notnow"].indexOf(body.status) === -1) return bad("Status must be committed, reached or notnow.", "status");
         else p.status = body.status;
@@ -1036,13 +1601,15 @@
         if (!body.id) {
           const g = live(body.groupId);
           if (!g) return GROUP_GONE;
-          if (!canSee(g.id)) return NOT_YOURS;
+          const deniedN = manageErr(g.id);
+          if (deniedN) return deniedN;
           x = Object.assign({ id: "mock-gu-" + (++mockSeq), groupId: g.id, status: "new", loggedBy: me.id, createdAt: now, deletedAt: "" }, fields);
           mockCgGuests.push(x);
         } else {
           x = guests().filter(function (y) { return y.id === body.id; })[0];
           if (!x) return { ok: false, error: "not-found", message: "That guest was not found. They may have been deleted." };
-          if (!canSee(x.groupId)) return NOT_YOURS;
+          const deniedE = manageErr(x.groupId);
+          if (deniedE) return deniedE;
           const target = body.groupId || x.groupId;
           if (!live(target)) return GROUP_GONE;
           if (target !== x.groupId && !elder) return { ok: false, error: "forbidden", message: "Only elders can hand a guest to another group." };
@@ -1053,7 +1620,8 @@
       case "cgDeleteGuest": {
         const x = guests().filter(function (y) { return y.id === body.id; })[0];
         if (!x) return { ok: false, error: "not-found", message: "That guest was not found. They may have been deleted." };
-        if (!canSee(x.groupId)) return NOT_YOURS;
+        const deniedD = manageErr(x.groupId);
+        if (deniedD) return deniedD;
         x.deletedAt = now;
         return detail(live(x.groupId), { id: x.id });
       }
@@ -1061,18 +1629,21 @@
         if (!body.id && !elder) return { ok: false, error: "forbidden", message: "Only elders can add groups." };
         const name = txt(body.name, 60);
         if (!name) return bad("Give the group a name.", "name");
-        if (liveGroups().some(function (g) { return g.id !== body.id && g.name.toLowerCase() === name.toLowerCase(); })) {
+        // Existence and permission before the name check (security batch 1), like the server.
+        let g = null;
+        if (body.id) {
+          g = live(body.id);
+          if (!g) return GROUP_GONE;
+          if (!(elder || mine[g.id] === "leader")) return { ok: false, error: "forbidden", message: "Only elders and the group’s leader can change the group’s name and meeting details." };
+        }
+        if (liveGroups().some(function (x) { return x.id !== body.id && x.name.toLowerCase() === name.toLowerCase(); })) {
           return bad("Another group already has that name.", "name");
         }
-        let g;
-        if (!body.id) {
+        if (!g) {
           g = { id: "mock-group-" + (++mockSeq), name: name, meets: txt(body.meets, 80), area: txt(body.area, 80),
             order: mockCgGroups.reduce(function (m, x) { return Math.max(m, x.order); }, 0) + 1, archivedAt: "" };
           mockCgGroups.push(g);   // starts empty: no membership for the creator
         } else {
-          g = live(body.id);
-          if (!g) return GROUP_GONE;
-          if (!(elder || mine[g.id] === "leader")) return { ok: false, error: "forbidden", message: "Only elders and the group’s leader can change the group’s name and meeting details." };
           Object.assign(g, { name: name, meets: txt(body.meets, 80), area: txt(body.area, 80) });
         }
         return { ok: true, group: summary(g) };
@@ -1184,7 +1755,8 @@
   }
 
   function mockApi(body) {
-    const delay = /^(getHome|listPeopleAdmin|listDesignRequests|listEvents|listProjects|getProject|getUpdates|cgOverview|cgGetGroup|cgListGuide|cgAdmin|cgListHouseholds)$/.test(body.action) ? 700 : 450;
+    const delay = /^(getHome|listPeopleAdmin|listDesignRequests|listEvents|listProjects|getProject|getUpdates|cgOverview|cgGetGroup|cgListGuide|cgAdmin|cgListHouseholds|journeyGet)$/.test(body.action) ? 700
+      : body.action === "jcSetAttendance" ? 300 : 450;
     return new Promise(function (resolve) {
       setTimeout(function () { resolve(mockHandle(body)); }, delay);
     });
@@ -1194,16 +1766,24 @@
 
   const $ = function (id) { return document.getElementById(id); };
   const views = ["viewLoading", "viewError", "viewSignIn", "viewHome", "viewProjects", "viewProject", "viewUpdates", "viewMe",
-    "viewPeople", "viewDesign", "viewCalendar", "viewGroups", "viewGroup", "viewGuide", "viewGuidePage", "viewGroupsAdmin"];
+    "viewPeople", "viewDesign", "viewCalendar", "viewGroups", "viewCgAll", "viewGroup", "viewGuide", "viewGuidePage",
+    "viewGroupsAdmin", "viewJourney"];
   // Views that belong to the signed-in app: they get the bottom tab bar. Only Home keeps the brand top bar.
   const TAB_VIEWS = { viewHome: true, viewProjects: true, viewProject: true, viewUpdates: true, viewMe: true, viewPeople: true,
-    viewDesign: true, viewCalendar: true, viewGroups: true, viewGroup: true, viewGuide: true, viewGuidePage: true,
+    viewDesign: true, viewCalendar: true, viewGroups: true, viewCgAll: true, viewGroup: true, viewGuide: true,
+    viewGuidePage: true, viewGroupsAdmin: true, viewJourney: true };
+  // Community Groups screens show the area's own tab bar (#cgTabbar) instead of the hub's, like the old leaders app:
+  // one bottom bar at a time, never two stacked.
+  const CG_VIEWS = { viewGroups: true, viewCgAll: true, viewGroup: true, viewGuide: true, viewGuidePage: true,
     viewGroupsAdmin: true };
 
   function show(viewId) {
     views.forEach(function (v) { $(v).hidden = v !== viewId; });
     const inApp = !!TAB_VIEWS[viewId];
-    $("tabbar").hidden = !inApp;
+    const inCg = inApp && !!CG_VIEWS[viewId];
+    if (inCg && $("cgTabbar").hidden) cgGlowFresh = true; // entering the area: place the glow without sliding
+    $("tabbar").hidden = !inApp || inCg;
+    $("cgTabbar").hidden = !inCg;
     document.body.classList.toggle("tabs", inApp);
     $("topBar").hidden = inApp && viewId !== "viewHome";
     updateNetBanner(); // the full-screen error view has its own Try again, so the banner steps aside there
@@ -1570,16 +2150,28 @@
     projects: null, projFilter: "mine", project: null, expanded: {}, directory: null, updates: null,
     // Part 2: Community Groups — cgOverview, the open group (cgGetGroup), its People/New guests filter, the guide
     // (cgListGuide), the elder admin (cgAdmin) and its Groups/Leaders/Guests filter, and the "Add people" picker list.
-    cg: null, cgGroup: null, cgFilter: "people", cgGuide: null, cgAdmin: null, cgAdmFilter: "groups", cgPick: null };
+    cg: null, cgGroup: null, cgFilter: "people", cgGuide: null, cgAdmin: null, cgAdmFilter: "groups", cgPick: null,
+    // Dec 11: the Guide's Guide/Materials segment, and which family cards are expanded on the group screen.
+    cgGuideSeg: "pages", cgOpen: {},
+    // Journey Class: the journeyGet bundle, which term is shown (null = the current one), the Attendance and Childcare
+    // week, and the Invite filter (open | mine | committed | parked).
+    jc: null, jcTermId: null, jcWeek: 0, jcCcWeek: 0, jcInvite: "open" };
   const HOME_STALE_MS = 60 * 1000;
   let projSeq = 0;
   let projDetailSeq = 0;
   let updSeq = 0;
   let homeSeq = 0;
   let peopleSeq = 0;
+  let myDevicesSeq = 0;
+  let myDevices = null; // Me › Your devices: last listMyDevices result (null = not loaded yet)
   let designSeq = 0;
   let calSeq = 0;
+  let jcSeq = 0;      // every Journey Class bundle load (screen load or quiet refresh)
   let cgSeq = 0;      // every Community Groups load (overview, group, guide, admin, picker) shares one counter
+  let cgQuietSeq = 0;      // background cgOverview refresh for the tab bar (never cancels a screen load)
+  let cgGuideQuietSeq = 0; // background cgListGuide for the Home "From the Guide" card
+  let cgGlowFresh = true;  // next glow placement jumps instead of sliding (first show of the bar)
+  let cgAnimateNext = false; // the next Community Groups render lifts its cards in (set when a screen is entered)
   let calPending = {}; // "from|to" windows being fetched by ensureCalRange()
 
   function token() { return store.get(TOKEN_KEY) || ""; }
@@ -1627,13 +2219,25 @@
     state.cgAdmin = null;
     state.cgAdmFilter = "groups";
     state.cgPick = null;
+    state.cgGuideSeg = "pages";
+    state.cgOpen = {};
+    state.jc = null;
+    state.jcTermId = null;
+    state.jcWeek = 0;
+    state.jcCcWeek = 0;
+    state.jcInvite = "open";
+    jcSeq++;
     cgSeq++;
+    cgQuietSeq++;
+    cgGuideQuietSeq++;
     calPending = {};
     projSeq++;
     projDetailSeq++;
     updSeq++;
     homeSeq++;
     peopleSeq++;
+    myDevicesSeq++;
+    myDevices = null;
     designSeq++;
     calSeq++;
   }
@@ -1662,23 +2266,27 @@
     state.cgGuide = null;
     state.cgAdmin = null;
     state.cgPick = null;
+    state.jc = null;
     applySession(res);
     route();
   }
 
   /* ---------------- router (#home, #projects, #project/{id}, #updates, #me, #people, #design, #calendar) ---------------- */
 
-  // Part 2 adds #groups, #group/{id}, #guide, #guide/{id} (route "guidepage") and #groups-admin.
+  // Part 2 adds #groups (Community Groups Home), #group/{id}, #guide, #guide/{id} (route "guidepage") and #groups-admin;
+  // Dec 11 adds #mygroup (the My group tab: resolves to the caller's own group) and #all-groups (elders: every group).
   const ROUTES = { home: "viewHome", projects: "viewProjects", project: "viewProject", updates: "viewUpdates", me: "viewMe",
     people: "viewPeople", design: "viewDesign", calendar: "viewCalendar", groups: "viewGroups", group: "viewGroup",
-    guide: "viewGuide", guidepage: "viewGuidePage", "groups-admin": "viewGroupsAdmin" };
+    mygroup: "viewGroup", "all-groups": "viewCgAll", guide: "viewGuide", guidepage: "viewGuidePage",
+    "groups-admin": "viewGroupsAdmin", journey: "viewJourney" };
   // Routes that need an area from the server's list (the server refuses the data anyway).
   const ROUTE_AREAS = { projects: "projects", project: "projects", updates: "updates", design: "design_requests", calendar: "calendar",
-    groups: "community_groups", group: "community_groups", guide: "community_groups", guidepage: "community_groups",
-    "groups-admin": "community_groups" };
-  // Which tab is highlighted for each route (area screens are reached from Home).
+    groups: "community_groups", group: "community_groups", mygroup: "community_groups", "all-groups": "community_groups",
+    guide: "community_groups", guidepage: "community_groups", "groups-admin": "community_groups", journey: "journey_class" };
+  // Which hub tab is highlighted for each route (area screens are reached from Home). Community Groups routes use their
+  // own tab bar instead (cgTabs()).
   const ROUTE_TABS = { people: "me", design: "home", calendar: "home", project: "projects", groups: "home", group: "home",
-    guide: "home", guidepage: "home", "groups-admin": "home" };
+    mygroup: "home", "all-groups": "home", guide: "home", guidepage: "home", "groups-admin": "home", journey: "home" };
 
   function currentRoute() {
     const h = location.hash.replace(/^#\/?/, "").split("/")[0];
@@ -1705,7 +2313,7 @@
     let name = currentRoute();
     if (name === "people" && !isElder()) { setHash("me"); name = "me"; } // route guard (server refuses too)
     if (ROUTE_AREAS[name] && !hasArea(ROUTE_AREAS[name])) { setHash("home"); name = "home"; }
-    if (name === "groups-admin" && !isElder()) { setHash("groups"); name = "groups"; } // elders only (server too)
+    if ((name === "groups-admin" || name === "all-groups") && !isElder()) { setHash("groups"); name = "groups"; } // elders only (server too)
     closeAllSheets();
     show(ROUTES[name]);
     const tab = ROUTE_TABS[name] || name;
@@ -1713,6 +2321,12 @@
       if (a.dataset.tab === tab) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
     });
+    if (CG_VIEWS[ROUTES[name]]) {
+      cgAnimateNext = true;
+      cgTabs();
+      // The tab bar needs the caller's groups (My group target, badge). Screens that don't load cgOverview fetch it quietly.
+      if (!state.cg && name !== "groups" && name !== "all-groups" && name !== "mygroup") cgRefreshOverview();
+    }
     if (name === "home") enterHome();
     else if (name === "me") enterMe();
     else if (name === "people") loadPeople();
@@ -1723,9 +2337,12 @@
     else if (name === "updates") loadUpdates();
     else if (name === "groups") loadGroups();
     else if (name === "group") loadGroup(routeParam("group"));
+    else if (name === "mygroup") enterMyGroup();
+    else if (name === "all-groups") loadAllGroups();
     else if (name === "guide") loadGuide();
     else if (name === "guidepage") loadGuidePage(routeParam("guide"));
     else if (name === "groups-admin") loadCgAdmin();
+    else if (name === "journey") enterJourney();
   }
 
   window.addEventListener("hashchange", route);
@@ -1735,6 +2352,16 @@
     if (a && a.getAttribute("aria-current") === "page") window.scrollTo({ top: 0, behavior: "smooth" });
   });
 
+  $("cgTabbar").addEventListener("click", function (ev) {
+    const a = ev.target.closest("a[data-cgtab]");
+    if (a && a.getAttribute("aria-current") === "page" && location.hash === a.getAttribute("href")) {
+      ev.preventDefault();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  });
+
+  window.addEventListener("resize", function () { if (!$("cgTabbar").hidden) cgTabs(); });
+
   $("avatar").addEventListener("click", function () {
     if (state.me) location.hash = "#me";
   });
@@ -1742,8 +2369,10 @@
   /* ---------------- Home ---------------- */
 
   const AREA_ICONS = { projects: 1, shepherding: 1, community_groups: 1, design_requests: 1, calendar: 1, journey_class: 1 };
-  const AREA_ROUTES = { projects: "#projects", design_requests: "#design", calendar: "#calendar", community_groups: "#groups" };
-  const AREA_SUBS = { design_requests: "Requests and files", calendar: "What’s coming up", community_groups: "Groups, guests and guide" };
+  const AREA_ROUTES = { projects: "#projects", design_requests: "#design", calendar: "#calendar", community_groups: "#groups",
+    journey_class: "#journey" };
+  const AREA_SUBS = { design_requests: "Requests and files", calendar: "What’s coming up", community_groups: "Groups, guests and guide",
+    journey_class: "Invite, class and interviews" };
   // Area keys that are tabs, not Home tiles.
   const NON_TILE_AREAS = { updates: true };
 
@@ -1885,6 +2514,7 @@
 
   function enterMe() {
     renderMe();
+    loadMyDevices();
     if (!state.home || Date.now() - state.homeAt > HOME_STALE_MS) loadHome(); // refreshes me in the background
   }
 
@@ -1899,6 +2529,85 @@
     $("meDevice").textContent = (d && d.label ? d.label : deviceLabel()) +
       (d && d.createdAt ? " · signed in " + fmtDate(d.createdAt) : "");
     $("peopleLink").hidden = !isElder();
+  }
+
+  /* ---- Me › Your devices (security batch 1: anyone can sign out their own devices) ---- */
+
+  async function loadMyDevices() {
+    const seq = ++myDevicesSeq;
+    renderMyDevices();
+    const res = await api("listMyDevices", { token: token() });
+    if (seq !== myDevicesSeq) return;
+    if (res.ok) {
+      myDevices = Array.isArray(res.devices) ? res.devices : [];
+      renderMyDevices();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (!myDevices) {
+      const ul = $("meDevices");
+      ul.textContent = "";
+      ul.appendChild(el("li", "list-empty", messageFor(res)));
+    }
+  }
+
+  function renderMyDevices() {
+    const ul = $("meDevices");
+    ul.textContent = "";
+    if (!myDevices) { ul.appendChild(el("li", "list-empty", "Loading…")); return; }
+    if (!myDevices.length) { ul.appendChild(el("li", "list-empty", "No devices signed in.")); return; }
+    myDevices.forEach(function (d) {
+      const li = el("li");
+      const mid = el("span", "grow");
+      const nm = el("span", "name", d.label || "Unknown device");
+      if (d.current) nm.appendChild(el("span", "pill sm ok", "This device"));
+      mid.appendChild(nm);
+      mid.appendChild(el("span", "sub", "Signed in " + fmtDate(d.createdAt) + " · Last seen " + fmtDate(d.lastSeenAt)));
+      li.appendChild(mid);
+      const b = el("button", "btn danger sm");
+      b.type = "button";
+      b.appendChild(el("span", "btn-label", "Sign out"));
+      b.setAttribute("aria-label", "Sign out " + (d.label || "device"));
+      b.addEventListener("click", function () { myRevokeClick(d, b); });
+      li.appendChild(b);
+      ul.appendChild(li);
+    });
+  }
+
+  function myRevokeClick(d, btn) {
+    if (d.current) {
+      openConfirm({
+        title: "Sign out this phone?",
+        text: "This is the device you’re using now. You’ll need a new email code to sign in again.",
+        okLabel: "Sign out this phone",
+        run: function () { return doMyRevoke(d); }
+      });
+      return;
+    }
+    doMyRevoke(d, btn).then(function (err) { if (err) toast(err); });
+  }
+
+  /** Own device from Me. Resolves to null when done (or handled), or an error message. Never leaves an admin screen. */
+  async function doMyRevoke(d, btn) {
+    if (btn) setBusy(btn, true);
+    const res = await api("revokeDevice", { token: token(), deviceId: d.id });
+    if (btn) setBusy(btn, false);
+    if (res.ok) {
+      if (res.signedOutSelf) {
+        store.del(TOKEN_KEY);
+        resetSession();
+        showSignIn();
+        toast("This phone is signed out.");
+        return null;
+      }
+      if (myDevices) myDevices = myDevices.filter(function (x) { return x.id !== d.id; });
+      renderMyDevices();
+      toast("Device signed out.");
+      return null;
+    }
+    if (handleSignedOut(res)) return null;
+    if (res.error === "forbidden" || res.error === "not-found") loadMyDevices();
+    return messageFor(res);
   }
 
   // Optimistic toggle: flip now, revert + toast if the server says no.
@@ -2287,7 +2996,7 @@
     taken: { label: "Taken", cls: "pill amber" },  // amber
     done: { label: "Done", cls: "pill ok" }        // sage
   };
-  const LINK_RE = /^https?:\/\/[^\s<>"'`]+$/i;
+  const LINK_RE = /^https:\/\/[^\s<>"'`]+$/i;   // https only (security batch 1; the server refuses http too)
   let designEditing = null; // request being edited in the sheet (null = new)
 
   async function loadDesign() {
@@ -2389,7 +3098,8 @@
       card.appendChild(box);
     }
     const acts = el("div", "req-actions");
-    if (d.canChangeStatus && r.status === "open") {
+    // Taking an open request is for anyone only while it's unassigned; reassigning is for the people involved (and elders).
+    if (d.canChangeStatus && r.status === "open" && (!r.assigneeId || r.canEdit)) {
       acts.appendChild(actionBtn("btn primary sm", "Take it", function (b) {
         quickDesign(r, { take: true }, b, "It’s yours. Find it under Taken.");
       }));
@@ -3831,7 +4541,154 @@
     return src.filter(function (g) { return !g.archived; });
   }
 
-  /* ---- overview (#groups) ---- */
+  /* ---- Community Groups tab bar (Dec 11: the old leaders app's bar — Home / My group / Guide / Admin, no Lessons) ---- */
+  // The second tab goes to the caller's OWN group (explicit membership from cgOverview.myGroups), to an empty state for a
+  // group leader with no group (#mygroup), or — for an elder in no group — becomes "Groups" (#all-groups, admin view).
+
+  function cgMyGroups() { return state.cg && Array.isArray(state.cg.myGroups) ? state.cg.myGroups : []; }
+  function cgIsAdmin() { return state.cg ? !!state.cg.isAdmin : isElder(); }
+  /** Elder in no group: the second tab is "Groups" (every group, admin view), never a "My group" that isn't theirs. */
+  function cgAllMode() { return !!state.cg && cgIsAdmin() && !cgMyGroups().length; }
+
+  /** Which Community Groups tab is current for the route on screen. */
+  function cgActiveTab() {
+    const name = currentRoute();
+    if (name === "guide" || name === "guidepage") return "guide";
+    if (name === "groups-admin") return "admin";
+    if (name === "groups") return "home";
+    if (name === "mygroup") return "group";
+    if (!cgIsAdmin()) return "group";
+    if (cgAllMode()) return "group"; // "Groups" tab: all groups and any group opened from there
+    if (name === "group") {
+      const id = routeParam("group");
+      const mineIds = cgMyGroups().map(function (g) { return g.id; });
+      if (mineIds.indexOf(id) !== -1 || !state.cg) return "group";
+    }
+    return "admin"; // an elder in a group, browsing another group or the all-groups list
+  }
+
+  /** Draws the tab bar state: second tab's label/target, Admin (elders), new-guests badge, current tab and glow. */
+  function cgTabs() {
+    const nav = $("cgTabbar");
+    const all = cgAllMode();
+    const mine = cgMyGroups();
+    const slot = $("cgTabGroup");
+    slot.setAttribute("href", all ? "#all-groups" : mine.length ? "#group/" + encodeURIComponent(mine[0].id) : "#mygroup");
+    $("cgTabGroupLabel").textContent = all ? "Groups" : "My group";
+    $("cgTabGroupIcon").setAttribute("href", all ? "#i-community_groups" : "#i-group");
+    $("cgTabAdmin").hidden = !cgIsAdmin();
+    const n = all ? 0 : mine.reduce(function (s, g) { return s + (Number(g.counts && g.counts.newGuests) || 0); }, 0);
+    const badge = $("cgTabBadge");
+    badge.hidden = !n;
+    badge.textContent = n ? (n > 99 ? "99+" : String(n)) : "";
+    if (n) slot.setAttribute("aria-label", "My group, " + plural(n, "new guest", "new guests"));
+    else slot.removeAttribute("aria-label");
+    const active = cgActiveTab();
+    let cur = null;
+    Array.prototype.forEach.call(nav.querySelectorAll("a[data-cgtab]"), function (a) {
+      if (a.dataset.cgtab === active && !a.hidden) { a.setAttribute("aria-current", "page"); cur = a; }
+      else a.removeAttribute("aria-current");
+    });
+    const glow = $("cgGlow");
+    if (!cur || nav.hidden) { glow.style.opacity = "0"; return; }
+    const still = cgGlowFresh;
+    cgGlowFresh = false;
+    if (still) glow.classList.add("still");
+    glow.style.opacity = "1";
+    glow.style.width = cur.offsetWidth + "px";
+    glow.style.transform = "translateX(" + cur.offsetLeft + "px)";
+    if (still) { void glow.offsetWidth; requestAnimationFrame(function () { glow.classList.remove("still"); }); }
+  }
+
+  /** Background cgOverview (tab bar target + badge, Home counts). Never cancels a screen's own load. */
+  async function cgRefreshOverview() {
+    const seq = ++cgQuietSeq;
+    const res = await api("cgOverview", { token: token() });
+    if (seq !== cgQuietSeq || !state.me) return;
+    if (res.ok) {
+      state.cg = res;
+      cgTabs();
+      if (!$("viewGroups").hidden && !$("cgOvBody").hidden) renderGroups();
+      if (!$("viewCgAll").hidden && !$("cgAllBody").hidden) renderAllGroups();
+      return;
+    }
+    handleSignedOut(res);
+  }
+
+  /** A fresh group summary (from cgGetGroup etc.) also updates the overview copy, so Home and the badge stay current. */
+  function cgSyncOverview(g) {
+    if (!state.cg || !g || !g.id) return;
+    ["myGroups", "groups"].forEach(function (k) {
+      const list = state.cg[k];
+      if (!Array.isArray(list)) return;
+      for (let i = 0; i < list.length; i++) if (list[i].id === g.id) list[i] = g;
+    });
+    cgTabs();
+  }
+
+  /** The old app's lift-in: cards rise and fade in as they scroll into view, only when a screen is entered. */
+  function cgLift(root) {
+    const els = Array.prototype.slice.call(root.querySelectorAll(".cg-lift:not(.in)"));
+    const animate = cgAnimateNext && "IntersectionObserver" in window &&
+      !(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    cgAnimateNext = false;
+    if (!animate) { els.forEach(function (e) { e.classList.add("in"); }); return; }
+    const io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) {
+        if (en.isIntersecting) { en.target.classList.add("in"); io.unobserve(en.target); }
+      });
+    }, { rootMargin: "0px 0px -8% 0px" });
+    els.forEach(function (e, i) { e.style.transitionDelay = Math.min(i, 5) * 60 + "ms"; io.observe(e); });
+  }
+
+  /* ---- shared card parts (old app look: eyebrow + serif title, tiles, stat blocks) ---- */
+
+  function cgStats(c) {
+    c = c || {};
+    const box = el("div", "cg-stats");
+    [["committed", "Committed"], ["reached", "Reached out"], ["newGuests", "New guests"]].forEach(function (s) {
+      const st = el("div", "cg-stat");
+      st.appendChild(el("b", "", String(Number(c[s[0]]) || 0)));
+      st.appendChild(el("span", "", s[1]));
+      box.appendChild(st);
+    });
+    return box;
+  }
+
+  function cgTile(iconName) {
+    const t = el("span", "tile cg-tile");
+    t.appendChild(icon(iconName));
+    return t;
+  }
+
+  /** "Open →" style label: text plus a decorative arrow. */
+  function cgArrowLabel(node, text) {
+    node.appendChild(document.createTextNode(text + " "));
+    const arrow = el("span", "", "→");
+    arrow.setAttribute("aria-hidden", "true");
+    node.appendChild(arrow);
+    return node;
+  }
+
+  /** White card: eyebrow, group name, Open, meeting line and the three stat blocks (Home "Your group", All groups). */
+  function cgGroupStatCard(o) {
+    const card = el("section", "card cg-card cg-lift");
+    const top = el("div", "row between cg-card-top");
+    const t = el("div", "grow");
+    t.appendChild(el("p", "eyebrow", o.eyebrow));
+    t.appendChild(el("h2", "cg-card-title", o.title));
+    top.appendChild(t);
+    const open = el("a", "btn sage sm", "Open");
+    open.href = o.href;
+    open.setAttribute("aria-label", "Open " + o.title);
+    top.appendChild(open);
+    card.appendChild(top);
+    if (o.sub) card.appendChild(el("p", "small muted cg-card-sub", o.sub));
+    card.appendChild(cgStats(o.counts));
+    return card;
+  }
+
+  /* ---- Community Groups Home (#groups): the old app's Home, minus lesson progress ---- */
 
   async function loadGroups() {
     const seq = ++cgSeq;
@@ -3839,12 +4696,13 @@
     else {
       $("cgOvSkel").hidden = false;
       $("cgOvBody").hidden = true;
-      $("cgAdminLink").hidden = !isElder();
     }
+    if (!state.cgGuide) cgLoadGuideQuiet();
     const res = await api("cgOverview", { token: token() });
     if (seq !== cgSeq) return;
     if (res.ok) {
       state.cg = res;
+      cgTabs();
       if (!$("viewGroups").hidden) renderGroups();
       return;
     }
@@ -3854,87 +4712,208 @@
     else toast(messageFor(res));
   }
 
+  /** The guide for Home's "From the Guide" card (replaces the old lesson card). Quiet: errors just leave the plain card. */
+  async function cgLoadGuideQuiet() {
+    const seq = ++cgGuideQuietSeq;
+    const res = await api("cgListGuide", { token: token() });
+    if (seq !== cgGuideQuietSeq || !state.me || !res.ok) return;
+    state.cgGuide = res;
+    const old = document.getElementById("cgHomeGuide");
+    if (old && !$("viewGroups").hidden) {
+      const card = cgHomeGuideCard();
+      card.classList.add("in");
+      old.replaceWith(card);
+    }
+  }
+
   function renderGroups() {
     const d = state.cg || {};
+    const me = state.me || {};
     const body = $("cgOvBody");
     body.textContent = "";
-    $("cgAdminLink").hidden = !d.isAdmin;
-    const mine = Array.isArray(d.myGroups) ? d.myGroups : [];
-    mine.forEach(function (g) { body.appendChild(cgMyCard(g)); });
-    if (!mine.length) {
-      body.appendChild(cgHint(d.isAdmin
-        ? "You’re not in a group, so there’s no My group. As an elder you can open every group below (admin view)."
-        : "You haven’t been assigned to a group yet. An elder can assign you in Groups admin.", false));
+    const mine = cgMyGroups();
+    const admin = !!d.isAdmin;
+
+    // Welcome: name, then "role · group", or "Admin · all groups" for an elder in no group
+    const hello = el("section", "card cg-welcome cg-lift");
+    hello.appendChild(el("p", "eyebrow", "Community Groups"));
+    const h1 = el("h1", "", "Welcome, ");
+    h1.appendChild(el("em", "", firstName(me.name)));
+    hello.appendChild(h1);
+    let line;
+    if (mine.length) {
+      line = (CG_ROLE_LABELS[mine[0].myTeamRole] || "Member") + " · " + mine[0].name;
+      if (mine.length > 1) line += " +" + (mine.length - 1) + " more";
+    } else line = admin ? "Admin · all groups" : "Group leader · no group yet";
+    hello.appendChild(el("p", "muted", line));
+    body.appendChild(hello);
+
+    // From the Guide: the dark card where the old app had lesson progress
+    body.appendChild(cgHomeGuideCard());
+
+    // Your group(s): explicit membership only
+    mine.forEach(function (g) {
+      body.appendChild(cgGroupStatCard({ eyebrow: "Your group" + cgRoleLine(g.myTeamRole), title: g.name,
+        href: "#group/" + encodeURIComponent(g.id), sub: cgWhere(g), counts: g.counts }));
+    });
+    if (!mine.length && admin) {
+      const groups = (Array.isArray(d.groups) ? d.groups : []).filter(function (g) { return !g.archived; });
+      const sum = { committed: 0, reached: 0, newGuests: 0 };
+      groups.forEach(function (g) {
+        const c = g.counts || {};
+        sum.committed += Number(c.committed) || 0;
+        sum.reached += Number(c.reached) || 0;
+        sum.newGuests += Number(c.newGuests) || 0;
+      });
+      body.appendChild(cgGroupStatCard({ eyebrow: "Admin view", title: "All groups", href: "#all-groups",
+        sub: groups.length ? plural(groups.length, "group", "groups") + ". You’re not in a group, so there’s no My group."
+          : "No groups yet. Add the first one in Admin.", counts: sum }));
+    } else if (!mine.length) {
+      const none = el("section", "card cg-card cg-lift");
+      none.appendChild(el("p", "eyebrow", "Your group"));
+      none.appendChild(el("h2", "cg-card-title", "No group yet"));
+      none.appendChild(el("p", "small muted cg-card-sub", "You haven’t been assigned to a group yet. An elder assigns leaders in Groups admin. The Guide is open to you meanwhile."));
+      body.appendChild(none);
     }
 
-    const guide = el("a", "card linkrow");
-    guide.href = "#guide";
-    const tile = el("span", "tile sm");
-    tile.appendChild(icon("info"));
-    guide.appendChild(tile);
-    const gt = el("span", "grow");
-    gt.appendChild(el("span", "name", "Guide"));
-    gt.appendChild(el("span", "sub", d.guidePages ? plural(d.guidePages, "page", "pages") + " and materials" : "Materials and how-tos"));
-    guide.appendChild(gt);
-    guide.appendChild(icon("chev", "chev"));
-    body.appendChild(guide);
-
+    // New this week: a featured guide link
     const f = d.featured;
     if (f && HTTPS_RE.test(String(f.url || ""))) {
-      const card = el("div", "card cg-featured");
-      card.appendChild(el("p", "eyebrow accent", "Featured"));
-      const a = el("a", "linkchip");
+      const a = el("a", "card brand cg-feature cg-lift");
       a.href = f.url;
       a.target = "_blank";
       a.rel = "noopener noreferrer";
-      a.appendChild(icon("link"));
-      a.appendChild(el("span", "ellip", f.title));
-      card.appendChild(a);
-      if (f.note) card.appendChild(el("p", "small muted", f.note));
-      body.appendChild(card);
+      a.appendChild(el("p", "eyebrow", "New this week"));
+      a.appendChild(el("h2", "cg-feature-title", f.title));
+      if (f.note) a.appendChild(el("p", "small muted cg-feature-note", f.note));
+      a.appendChild(cgArrowLabel(el("span", "btn white sm cg-feature-go"), "Open"));
+      body.appendChild(a);
     }
 
-    if (d.isAdmin) {
-      body.appendChild(el("p", "label", "All groups"));
-      const list = el("div", "stack-sm");
-      const groups = Array.isArray(d.groups) ? d.groups : [];
-      if (!groups.length) list.appendChild(emptyState("community_groups", "No groups yet", "Tap Admin, then + to add the first group."));
-      groups.forEach(function (g) { list.appendChild(cgGroupCard(g)); });
-      body.appendChild(list);
+    // Admin (elders)
+    if (admin) {
+      const a = el("a", "card cg-rowcard cg-lift");
+      a.href = "#groups-admin";
+      a.appendChild(cgTile("gear"));
+      const t = el("span", "grow");
+      t.appendChild(el("span", "name", "Admin"));
+      t.appendChild(el("span", "sub", "Groups, leaders and guests"));
+      a.appendChild(t);
+      a.appendChild(icon("chev", "chev"));
+      body.appendChild(a);
     }
+
     $("cgOvSkel").hidden = true;
     body.hidden = false;
+    cgLift(body);
   }
 
-  /** Dark card for a group the caller belongs to (explicit membership only). */
-  function cgMyCard(g) {
-    const a = el("a", "card brand cg-mine");
-    a.href = "#group/" + encodeURIComponent(g.id);
-    const top = el("div", "row between ph-top");
-    top.appendChild(el("p", "eyebrow", "My group" + cgRoleLine(g.myTeamRole)));
-    top.appendChild(icon("chev", "chev"));
-    a.appendChild(top);
-    a.appendChild(el("h2", "", g.name));
-    a.appendChild(el("p", "ph-sub", cgWhere(g) || "No meeting details yet"));
-    a.appendChild(el("p", "week-sub", cgCountLine(g.counts)));
-    return a;
-  }
-
-  function cgGroupCard(g) {
-    const a = el("a", "proj");
-    a.href = "#group/" + encodeURIComponent(g.id);
-    const top = el("div", "proj-top");
-    const t = el("span", "grow");
-    t.appendChild(el("span", "proj-title", g.name));
-    t.appendChild(el("span", "proj-sub", cgWhere(g) || "No meeting details yet"));
+  /** Dark card: the most recently updated guide page (or a plain Guide card until the guide has loaded). */
+  function cgHomeGuideCard() {
+    const g = state.cgGuide;
+    const pages = g && Array.isArray(g.pages) ? g.pages : [];
+    const n = g ? pages.length : Number(state.cg && state.cg.guidePages) || 0;
+    let latest = null;
+    let idx = -1;
+    pages.forEach(function (p, i) {
+      const at = String(p.updatedAt || p.createdAt || "");
+      if (!latest || at > String(latest.updatedAt || latest.createdAt || "")) { latest = p; idx = i; }
+    });
+    const card = el("section", "card brand cg-guidecard cg-lift");
+    card.id = "cgHomeGuide";
+    const top = el("div", "row cg-guide-top");
+    top.appendChild(cgTile("guide"));
+    const t = el("div", "grow");
+    t.appendChild(el("p", "eyebrow", latest ? "From the Guide · Section " + (idx + 1) : "Leaders’ Guide"));
+    t.appendChild(el("h2", "cg-guide-title", latest ? latest.title : "Guide and materials"));
+    const sub = latest ? latest.subtitle : "How-tos for leading a group, and shared materials.";
+    if (sub) t.appendChild(el("p", "small muted cg-guide-sub", sub));
     top.appendChild(t);
-    if (g.mine) top.appendChild(el("span", "pill ok sm", "My group"));
-    a.appendChild(top);
-    const foot = el("div", "proj-foot");
-    foot.appendChild(el("span", "proj-sub ellip", cgLeaders(g)));
-    foot.appendChild(el("span", "proj-count", cgCountLine(g.counts)));
-    a.appendChild(foot);
-    return a;
+    card.appendChild(top);
+    const foot = el("div", "row between cg-guide-foot");
+    foot.appendChild(el("span", "small muted", n ? plural(n, "page", "pages") + " in the Guide" : "Materials and how-tos"));
+    const go = el("a", "btn white");
+    go.href = latest ? "#guide/" + encodeURIComponent(latest.id) : "#guide";
+    if (latest) cgArrowLabel(go, "Read");
+    else go.textContent = "Open the Guide";
+    foot.appendChild(go);
+    card.appendChild(foot);
+    return card;
+  }
+
+  /* ---- All groups (#all-groups, elders): each group labeled with its own name and "Admin view" ---- */
+
+  async function loadAllGroups() {
+    const seq = ++cgSeq;
+    if (state.cg) renderAllGroups();
+    else { $("cgAllSkel").hidden = false; $("cgAllBody").hidden = true; }
+    const res = await api("cgOverview", { token: token() });
+    if (seq !== cgSeq) return;
+    if (res.ok) {
+      state.cg = res;
+      cgTabs();
+      if (!$("viewCgAll").hidden) renderAllGroups();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (res.error === "forbidden") { leaveArea(res); return; }
+    if (!state.cg) showListError($("cgAllSkel"), $("cgAllBody"), res, loadAllGroups);
+    else toast(messageFor(res));
+  }
+
+  function renderAllGroups() {
+    const d = state.cg || {};
+    const body = $("cgAllBody");
+    body.textContent = "";
+    if (!d.isAdmin) { location.hash = "#groups"; return; }
+    body.appendChild(el("p", "small muted", "Admin view of every group. A group is your “My group” only when an elder assigns you to it in Admin › Leaders."));
+    const groups = (Array.isArray(d.groups) ? d.groups : []).filter(function (g) { return !g.archived; });
+    if (!groups.length) body.appendChild(emptyState("community_groups", "No groups yet", "Add the first group in Admin."));
+    groups.forEach(function (g) {
+      body.appendChild(cgGroupStatCard({ eyebrow: g.mine ? "My group" + cgRoleLine(g.myTeamRole) : "Admin view", title: g.name,
+        href: "#group/" + encodeURIComponent(g.id), sub: [cgWhere(g), cgLeaders(g)].filter(Boolean).join(" · "), counts: g.counts }));
+    });
+    $("cgAllSkel").hidden = true;
+    body.hidden = false;
+    cgLift(body);
+  }
+
+  /* ---- My group tab (#mygroup): the caller's own group, never someone else's ---- */
+
+  async function enterMyGroup() {
+    $("cgGrTitle").textContent = "My group";
+    $("cgGrBack").href = "#groups";
+    $("cgGrBack").setAttribute("aria-label", "Back to Community Groups");
+    if (state.cg) { cgGoMine(); return; }
+    $("cgGrMsg").hidden = true;
+    $("cgGrSkel").hidden = false;
+    $("cgGrBody").hidden = true;
+    const seq = ++cgSeq;
+    const res = await api("cgOverview", { token: token() });
+    if (seq !== cgSeq) return;
+    if (res.ok) { state.cg = res; cgTabs(); cgGoMine(); return; }
+    if (handleSignedOut(res)) return;
+    if (res.error === "forbidden") { leaveArea(res); return; }
+    cgGroupMsg(res);
+  }
+
+  function cgGoMine() {
+    if (currentRoute() !== "mygroup") return;
+    const mine = cgMyGroups();
+    if (mine.length) { setHash("group/" + encodeURIComponent(mine[0].id)); route(); return; }
+    if (cgIsAdmin()) { setHash("all-groups"); route(); return; }
+    // A group leader with no group yet: a clear empty state, never someone else's group.
+    $("cgGrSkel").hidden = true;
+    $("cgGrBody").hidden = true;
+    const box = $("cgGrMsg");
+    box.textContent = "";
+    const empty = emptyState("group", "No group yet", "You haven’t been assigned to a group yet. An elder assigns leaders in Groups admin, and your group shows up here.");
+    const a = el("a", "btn sage sm", "Open the Guide");
+    a.href = "#guide";
+    empty.appendChild(a);
+    box.appendChild(empty);
+    box.hidden = false;
+    cgTabs();
   }
 
   /* ---- one group (#group/{id}) ---- */
@@ -3947,7 +4926,10 @@
     else {
       state.cgGroup = null;
       state.cgFilter = "people";
+      state.cgOpen = {};
       $("cgGrTitle").textContent = "Group";
+      $("cgGrBack").href = "#groups";
+      $("cgGrBack").setAttribute("aria-label", "Back to Community Groups");
       $("cgGrSkel").hidden = false;
       $("cgGrBody").hidden = true;
     }
@@ -3980,7 +4962,7 @@
     } else {
       const b = el("button", "btn ghost sm", "Try again");
       b.type = "button";
-      b.addEventListener("click", function () { loadGroup(routeParam("group")); });
+      b.addEventListener("click", function () { route(); }); // #group/{id} or #mygroup
       empty.appendChild(b);
     }
     box.appendChild(empty);
@@ -3993,25 +4975,42 @@
     const g = d.group;
     $("cgGrTitle").textContent = g.name;
     $("cgGrEyebrow").textContent = g.mine ? "My group" + cgRoleLine(g.myTeamRole) : "Admin view";
+    // Back: your own group → Community Groups Home; a group seen in admin view → the list it was opened from.
+    const back = $("cgGrBack");
+    if (!g.mine && cgIsAdmin()) { back.href = "#all-groups"; back.setAttribute("aria-label", "Back to all groups"); }
+    else { back.href = "#groups"; back.setAttribute("aria-label", "Back to Community Groups"); }
     $("cgGrName").textContent = g.name;
     $("cgGrSub").textContent = cgWhere(g) || "No meeting details yet";
     $("cgGrEdit").hidden = !g.canEditDetails;
+    // Team by role, like the old app (Leaders / Support leaders / Connectors, plus Members when there are any)
     const team = $("cgGrTeam");
     team.textContent = "";
-    (g.team || []).forEach(function (m) {
-      const chip = el("span", "chip");
-      const ini = el("span", "ini", initials(m.name));
-      ini.setAttribute("aria-hidden", "true");
-      chip.appendChild(ini);
-      chip.appendChild(el("span", "ellip", (state.me && m.personId === state.me.id ? "You" : m.name) + " · " +
-        (CG_ROLE_LABELS[m.teamRole] || "Member") + (m.active ? "" : " (inactive)")));
-      team.appendChild(chip);
+    [["leader", "Leaders"], ["support", "Support leaders"], ["connector", "Connectors"], ["member", "Members"]].forEach(function (r) {
+      const who = (g.team || []).filter(function (m) { return (m.teamRole || "member") === r[0]; });
+      if (!who.length && r[0] === "member") return;
+      const row = el("div", "cg-role");
+      row.appendChild(el("p", "eyebrow", r[1]));
+      const chips = el("div", "cg-who");
+      who.forEach(function (m) {
+        const chip = el("span", "chip");
+        const ini = el("span", "ini", initials(m.name));
+        ini.setAttribute("aria-hidden", "true");
+        chip.appendChild(ini);
+        chip.appendChild(el("span", "ellip", (state.me && m.personId === state.me.id ? "You" : m.name) + (m.active ? "" : " (inactive)")));
+        chips.appendChild(chip);
+      });
+      if (!who.length) chips.appendChild(el("span", "small cg-none", "None yet"));
+      row.appendChild(chips);
+      team.appendChild(row);
     });
-    if (!(g.team || []).length) team.appendChild(el("p", "week-sub", "No leaders assigned yet."));
     $("cgGrCounts").textContent = cgCountLine(g.counts);
+    cgSyncOverview(g);
 
     const placements = Array.isArray(d.placements) ? d.placements : [];
     const guests = Array.isArray(d.guests) ? d.guests : [];
+    // A plain team "member" views the group read-only (no contacts, no add / status / remove / edit). The server
+    // enforces this too; canManage only decides what to show.
+    const manage = d.canManage !== false && g.canManage !== false;
     Array.prototype.forEach.call($("cgGrSeg").querySelectorAll("button"), function (b) {
       const v = b.dataset.v;
       b.setAttribute("aria-pressed", v === state.cgFilter ? "true" : "false");
@@ -4021,19 +5020,31 @@
     const list = $("cgGrList");
     list.textContent = "";
     if (state.cgFilter === "guests") {
-      if (!guests.length) list.appendChild(emptyState("community_groups", "No new guests", "When a visitor is handed to this group, log them here so someone reaches out."));
-      guests.forEach(function (x) { list.appendChild(cgGuestCard(x, false)); });
+      list.appendChild(el("p", "small muted", "When an usher meets a newcomer who lives near this group, they pass them to the Connector. Log them here and track the first contact."));
+      if (!guests.length) list.appendChild(emptyState("group", "No guests logged yet",
+        manage ? "Tap Add guest when a visitor is handed to this group." : "Your group’s leaders log guests here."));
+      const box = el("div", "stack-sm");
+      guests.forEach(function (x) { box.appendChild(cgGuestCard(x, false, manage)); });
+      if (guests.length) list.appendChild(box);
     } else {
-      if (!placements.length) list.appendChild(emptyState("community_groups", "No one in this group yet", "Tap Add people to add families from the church list."));
+      if (!placements.length) list.appendChild(emptyState("group", "No one in this group yet",
+        manage ? "Tap Add people to add families from the church list." : "Your group’s leaders add people here."));
+      else list.appendChild(el("p", "small muted", manage ? "Tap a name to see phone and email and to change their status."
+        : "Contact details and changes are for your group’s leaders, support leaders and connectors."));
+      // Every status section shows, with its count, like the old app (empty ones say so).
       ["committed", "reached", "notnow"].forEach(function (st) {
+        if (!placements.length) return;
         const rows = placements.filter(function (p) { return p.status === st; });
-        if (!rows.length) return;
-        list.appendChild(el("p", "label" + (st === "notnow" ? " grey" : ""), CG_STATUS[st].label + " · " + rows.length));
+        list.appendChild(el("p", "label" + (st === "reached" ? " amber" : st === "notnow" ? " grey" : ""),
+          (st === "notnow" ? "Not joining for now" : CG_STATUS[st].label) + " · " + rows.length));
         const box = el("div", "stack-sm");
-        rows.forEach(function (p) { box.appendChild(cgPlacementCard(p)); });
+        rows.forEach(function (p) { box.appendChild(cgPlacementCard(p, manage)); });
+        if (!rows.length) box.appendChild(el("p", "cg-empty-line", st === "committed" ? "Nobody has committed yet."
+          : st === "reached" && manage ? "Use Add people to start your list." : "Nobody here."));
         list.appendChild(box);
       });
     }
+    $("cgGrAdd").hidden = !manage;
     $("cgGrAdd").querySelector(".btn-label").textContent = state.cgFilter === "guests" ? "Add guest" : "Add people";
     $("cgGrSkel").hidden = true;
     $("cgGrMsg").hidden = true;
@@ -4055,51 +5066,99 @@
     return box.childNodes.length ? box : null;
   }
 
-  function cgPlacementCard(p) {
+  /** A status segment (old app: the pressed option takes the status colour). Calls onPick(value, button) on change. */
+  function cgStatusSeg(label, options, current, onPick) {
+    const seg = el("div", "seg cg-seg-status");
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", label);
+    options.forEach(function (o) {
+      const b = el("button", "", o[1]);
+      b.type = "button";
+      b.dataset.v = o[0];
+      b.setAttribute("aria-pressed", o[0] === current ? "true" : "false");
+      b.addEventListener("click", function () {
+        if (seg.classList.contains("busy") || b.getAttribute("aria-pressed") === "true") return;
+        const prev = seg.querySelector("button[aria-pressed=true]");
+        Array.prototype.forEach.call(seg.querySelectorAll("button"), function (x) { x.setAttribute("aria-pressed", x === b ? "true" : "false"); });
+        seg.classList.add("busy");
+        Promise.resolve(onPick(o[0], b)).then(function (ok) {
+          seg.classList.remove("busy");
+          if (ok === false) {   // revert the optimistic press
+            Array.prototype.forEach.call(seg.querySelectorAll("button"), function (x) { x.setAttribute("aria-pressed", x === prev ? "true" : "false"); });
+          }
+        });
+      });
+      seg.appendChild(b);
+    });
+    return seg;
+  }
+
+  /** Initials circle coloured by status (old app: committed = brand, reached = amber, otherwise grey). */
+  function cgStatusIni(name, tone) {
+    const ini = el("span", "ini cg-st-" + (tone || "none"), initials(name));
+    ini.setAttribute("aria-hidden", "true");
+    return ini;
+  }
+
+  /**
+   * Family / person on the group screen: tap the name to open contacts, the status segment and Remove (old app item).
+   * manage false (plain team member): names only, no status segment, no Remove.
+   */
+  function cgPlacementCard(p, manage) {
     const h = p.household || { name: "Unknown", people: [] };
-    const st = CG_STATUS[p.status] || CG_STATUS.reached;
-    const card = el("article", "card req cg-hh");
-    const top = el("div", "row between req-top");
-    top.appendChild(el("span", st.cls, st.label));
-    top.appendChild(el("span", "req-due", h.kind === "family" ? "Family" : "Person"));
-    card.appendChild(top);
-    card.appendChild(el("h3", "", h.name));
-    if (h.sub) card.appendChild(el("p", "req-sub", h.sub));
+    const open = !!state.cgOpen[p.id];
+    const card = el("article", "cg-item" + (open ? " open" : ""));
+    const head = el("button", "cg-item-head");
+    head.type = "button";
+    head.setAttribute("aria-expanded", open ? "true" : "false");
+    head.appendChild(cgStatusIni(h.name, p.status === "committed" ? "committed" : p.status === "reached" ? "reached" : "none"));
+    const t = el("span", "grow");
+    t.appendChild(el("span", "name", h.name));
+    t.appendChild(el("span", "sub", h.sub || (h.kind === "family" ? "Family" : "On their own")));
+    head.appendChild(t);
+    head.appendChild(icon("chev", "chev"));
+    card.appendChild(head);
+    const body = el("div", "cg-item-body");
+    body.hidden = !open;
+    head.addEventListener("click", function () {
+      const now = !card.classList.contains("open");
+      card.classList.toggle("open", now);
+      body.hidden = !now;
+      head.setAttribute("aria-expanded", now ? "true" : "false");
+      if (now) state.cgOpen[p.id] = true;
+      else delete state.cgOpen[p.id];
+    });
     const ul = el("ul", "cg-people");
     (h.people || []).forEach(function (x) {
       const li = el("li");
-      li.appendChild(el("span", "name", x.name + (x.child ? (x.age ? " (" + x.age + ")" : " (child)") : "")));
+      li.appendChild(el("span", "name" + (x.child ? " cg-kid" : ""), x.name + (x.child ? (x.age ? " · age " + x.age : " · child") : "")));
       const c = cgContact(x);
       if (c) li.appendChild(c);
       ul.appendChild(li);
     });
-    card.appendChild(ul);
-    if (p.addedByName) card.appendChild(el("p", "tiny muted cg-added", "Added by " + p.addedByName + (p.addedAt ? " · " + fmtDate(p.addedAt) : "")));
-    const acts = el("div", "req-actions cg-acts");
-    const sel = el("select", "input cg-status");
-    sel.setAttribute("aria-label", "Status for " + h.name);
-    Object.keys(CG_STATUS).forEach(function (k) {
-      const o = el("option", "", CG_STATUS[k].label);
-      o.value = k;
-      sel.appendChild(o);
-    });
-    sel.value = p.status;
-    sel.addEventListener("change", async function () {
-      sel.disabled = true;
-      const err = await cgPlacementCall(p, { status: sel.value }, "Status saved.");
-      sel.disabled = false;
-      if (err) { sel.value = p.status; toast(err); }
-    });
-    acts.appendChild(sel);
-    acts.appendChild(actionBtn("btn ghost sm", "Remove", function () {
-      openConfirm({
-        title: "Remove " + h.name + " from this group?",
-        text: "They go back to the list of people not in a group. Nothing else is deleted.",
-        okLabel: "Remove",
-        run: function () { return cgPlacementCall(p, { remove: true }, h.name + " removed from the group."); }
-      });
-    }));
-    card.appendChild(acts);
+    body.appendChild(ul);
+    if (manage) {
+      body.appendChild(cgStatusSeg("Status for " + h.name, [["committed", "Committed"], ["reached", "Reached out"], ["notnow", "Not now"]],
+        p.status, async function (v) {
+          const err = await cgPlacementCall(p, { status: v }, "Moved to " + (v === "notnow" ? "Not joining for now" : CG_STATUS[v].label) + ".");
+          if (err) { toast(err); return false; }
+          return true;
+        }));
+    }
+    const foot = el("div", "row between cg-item-foot");
+    foot.appendChild(el("span", "tiny muted", p.addedByName ? "Added by " + p.addedByName + (p.addedAt ? " · " + fmtDate(p.addedAt) : "") : ""));
+    if (manage) {
+      foot.appendChild(actionBtn("btn ghost sm", "Remove", function () {
+        openConfirm({
+          title: "Remove " + h.name + " from this group?",
+          text: "They go back to the list of people not in a group. Nothing else is deleted.",
+          okLabel: "Remove",
+          run: function () { return cgPlacementCall(p, { remove: true }, h.name + " removed from the group."); }
+        });
+      }));
+    }
+    body.appendChild(foot);
+    card.appendChild(body);
     return card;
   }
 
@@ -4117,24 +5176,53 @@
     return messageFor(res);
   }
 
-  function cgGuestCard(x, showGroup) {
-    const st = CG_GUEST_STATUS[x.status] || CG_GUEST_STATUS.new;
-    const card = el("article", "card req cg-guest");
-    const top = el("div", "row between req-top");
-    top.appendChild(el("span", st.cls, st.label));
-    if (x.sunday) top.appendChild(el("span", "req-due", "Visited " + fmtDay(x.sunday)));
-    card.appendChild(top);
-    card.appendChild(el("h3", "", x.name));
-    const sub = [showGroup ? x.groupName : "", x.usher ? "Usher: " + x.usher : "", x.area].filter(Boolean).join(" · ");
-    if (sub) card.appendChild(el("p", "req-sub", sub));
-    if (x.contact) card.appendChild(el("p", "cg-guest-contact", x.contact));
-    if (x.note) card.appendChild(el("p", "req-details", x.note));
-    if (x.loggedByName) card.appendChild(el("p", "tiny muted cg-added", "Logged by " + x.loggedByName + " · " + fmtDate(x.createdAt)));
-    const acts = el("div", "req-actions");
-    if (x.status === "new") acts.appendChild(actionBtn("btn primary sm", "Reached out", function (b) { cgGuestQuick(x, "reached", b); }));
-    if (x.status === "reached") acts.appendChild(actionBtn("btn sage sm", "Came to group", function (b) { cgGuestQuick(x, "came", b); }));
-    acts.appendChild(actionBtn("btn ghost sm", "Edit", function () { openGuestSheet(x, x.groupId); }));
-    card.appendChild(acts);
+  /** A guest's "how to reach them" as a tap-to-call / tap-to-email link when it is one, otherwise plain text. */
+  function cgContactLine(c) {
+    c = String(c || "").trim();
+    const p = el("span", "cg-guest-contact");
+    if (MAILTO_RE.test(c)) {
+      const a = el("a", "", c);
+      a.href = "mailto:" + c;
+      p.appendChild(a);
+    } else if (/^[\d\s()+.-]+$/.test(c) && c.replace(/[^\d]/g, "").length >= 7) {
+      const a = el("a", "", c);
+      a.href = "tel:" + c.replace(/[^\d+]/g, "");
+      p.appendChild(a);
+    } else p.textContent = c;
+    return p;
+  }
+
+  /**
+   * New guest (old app item): who, when, from which usher, contact and note; a New / Reached out / Came segment; Edit.
+   * manage false (plain team member): read-only (the server already blanks contact and note for them).
+   */
+  function cgGuestCard(x, showGroup, manage) {
+    if (manage === undefined) manage = true;
+    const card = el("article", "cg-item cg-guest");
+    const head = el("div", "cg-item-head cg-static");
+    head.appendChild(cgStatusIni(x.name, x.status === "came" ? "committed" : x.status === "reached" ? "reached" : "none"));
+    const t = el("span", "grow");
+    t.appendChild(el("span", "name", x.name));
+    const sub = [showGroup ? x.groupName : "", x.sunday ? "Visited " + fmtDay(x.sunday) : "", x.usher ? "from " + x.usher : "", x.area]
+      .filter(Boolean).join(" · ");
+    if (sub) t.appendChild(el("span", "sub", sub));
+    if (x.contact) t.appendChild(cgContactLine(x.contact));
+    if (x.note) t.appendChild(el("span", "small muted cg-guest-note", x.note));
+    head.appendChild(t);
+    card.appendChild(head);
+    const body = el("div", "cg-item-body");
+    if (manage) {
+      body.appendChild(cgStatusSeg("Status for " + x.name, [["new", "New"], ["reached", "Reached out"], ["came", "Came to group"]],
+        x.status, function (v, b) { return cgGuestQuick(x, v, b); }));
+    } else {
+      const st = x.status === "came" ? "Came to group" : x.status === "reached" ? "Reached out" : "New";
+      body.appendChild(el("span", "small muted", "Status: " + st));
+    }
+    const foot = el("div", "row between cg-item-foot");
+    foot.appendChild(el("span", "tiny muted", x.loggedByName ? "Logged by " + x.loggedByName + " · " + fmtDate(x.createdAt) : ""));
+    if (manage) foot.appendChild(actionBtn("btn ghost sm", "Edit", function () { openGuestSheet(x, x.groupId); }));
+    body.appendChild(foot);
+    card.appendChild(body);
     return card;
   }
 
@@ -4143,23 +5231,31 @@
       sunday: x.sunday || "", usher: x.usher || "", note: x.note || "", status: x.status };
   }
 
+  /** Guest status change from the segment; returns false on failure (the segment reverts). */
   async function cgGuestQuick(x, status, btn) {
-    setBusy(btn, true);
+    if (btn) btn.classList.add("busy");
     const res = await api("cgSaveGuest", Object.assign(cgGuestPayload(x), { status: status }));
-    setBusy(btn, false);
-    if (res.ok) { cgAfterGuest(res); toast(status === "came" ? "Marked as came to group." : "Marked as reached out."); return; }
-    if (handleSignedOut(res)) return;
+    if (btn) btn.classList.remove("busy");
+    if (res.ok) {
+      cgAfterGuest(res);
+      toast((firstName(x.name) || "Guest") + ": " + (status === "came" ? "came to group." : status === "reached" ? "reached out." : "new."));
+      return true;
+    }
+    if (handleSignedOut(res)) return false;
     toast(messageFor(res));
     if (res.error === "not-found") cgRefreshGuestViews();
+    return false;
   }
 
-  /** After a guest save/delete: the response is the guest's group detail. */
+  /** After a guest save/delete: the response is the guest's group detail. The tab badge and Home counts follow. */
   function cgAfterGuest(res) {
     if (!$("viewGroup").hidden && state.cgGroup && state.cgGroup.group) {
       if (res.group && res.group.id === state.cgGroup.group.id) { state.cgGroup = res; renderGroup(); }
       else loadGroup(state.cgGroup.group.id);   // the guest moved to another group
     }
     if (!$("viewGroupsAdmin").hidden) loadCgAdmin();
+    if (res.group) cgSyncOverview(res.group);
+    cgRefreshOverview(); // a guest handed to another group changes that group's count too
   }
 
   function cgRefreshGuestViews() {
@@ -4294,6 +5390,7 @@
     if (res.ok && res.group) {
       closeAllSheets();
       toast(was ? "Saved." : "Group added. Assign its leaders under Leaders.");
+      cgRefreshOverview();
       if (!$("viewGroup").hidden && state.cgGroup && state.cgGroup.group && state.cgGroup.group.id === res.group.id) {
         state.cgGroup.group = res.group;
         renderGroup();
@@ -4326,6 +5423,7 @@
         if (res.ok) {
           closeAllSheets();
           toast(g.name + " removed. Restore it from Groups admin.");
+          cgRefreshOverview();
           state.cgGroup = null;
           if (!$("viewGroupsAdmin").hidden) loadCgAdmin();
           else location.hash = "#groups-admin";
@@ -4439,69 +5537,88 @@
     });
   }
 
+  /** Guide and materials, the old app's Guide tab: a Guide / Materials segment, tiles, "New this week" pills. */
   function renderGuide() {
     const d = state.cgGuide || {};
     const body = $("cgGuideBody");
     body.textContent = "";
-    if (d.canEdit) {
-      const row = el("div", "row cg-guide-add");
-      row.appendChild(actionBtn("btn sage sm", "Add page", function () { openGuideSheet(null, "page"); }));
-      row.appendChild(actionBtn("btn sage sm", "Add material", function () { openGuideSheet(null, "link"); }));
-      body.appendChild(row);
-    }
     const pages = Array.isArray(d.pages) ? d.pages : [];
-    body.appendChild(el("p", "label", "Guide pages"));
-    const pl = el("div", "card list-card");
-    if (!pages.length) pl.appendChild(el("p", "list-empty", d.canEdit ? "No guide pages yet. Tap Add page." : "No guide pages yet."));
-    pages.forEach(function (p, i) {
-      const a = el("a", "person");
-      a.href = "#guide/" + encodeURIComponent(p.id);
-      const n = el("span", "ini", String(i + 1));
-      n.setAttribute("aria-hidden", "true");
-      a.appendChild(n);
-      const t = el("span", "grow");
-      t.appendChild(el("span", "name", p.title));
-      if (p.subtitle) t.appendChild(el("span", "sub", p.subtitle));
-      a.appendChild(t);
-      a.appendChild(icon("chev", "chev"));
-      pl.appendChild(a);
-    });
-    body.appendChild(pl);
-
     const links = Array.isArray(d.links) ? d.links : [];
-    body.appendChild(el("p", "label", "Materials"));
-    const ml = el("div", "card list-card");
-    if (!links.length) ml.appendChild(el("p", "list-empty", d.canEdit ? "No materials yet. Tap Add material." : "No materials yet."));
-    links.forEach(function (m) {
-      const row = el("div", "person cg-mat");
-      const t = el("span", "grow");
-      t.appendChild(el("span", "name", m.title));
-      if (m.note) t.appendChild(el("span", "sub", m.note));
-      const chips = el("span", "cg-mat-chips");
-      if (m.url && HTTPS_RE.test(m.url)) {
-        const a = el("a", "linkchip");
-        a.href = m.url;
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        a.appendChild(icon("link"));
-        a.appendChild(el("span", "ellip", linkLabel(m.url)));
-        a.setAttribute("aria-label", "Open " + m.title);
-        chips.appendChild(a);
-      } else {
-        chips.appendChild(el("span", "pill amber sm", "Needs a link"));
-      }
-      if (m.featured) chips.appendChild(el("span", "pill ok sm", "Featured"));
-      t.appendChild(chips);
-      row.appendChild(t);
-      if (d.canEdit) row.appendChild(actionBtn("btn ghost sm", "Edit", function () { openGuideSheet(m, "link"); }));
-      ml.appendChild(row);
+    const seg = el("div", "seg cg-lift");
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", "Show");
+    [["pages", "Guide" + (pages.length ? " · " + pages.length : "")], ["links", "Materials" + (links.length ? " · " + links.length : "")]].forEach(function (o) {
+      const b = el("button", "", o[1]);
+      b.type = "button";
+      b.setAttribute("aria-pressed", state.cgGuideSeg === o[0] ? "true" : "false");
+      b.addEventListener("click", function () {
+        if (state.cgGuideSeg === o[0]) return;
+        state.cgGuideSeg = o[0];
+        renderGuide();
+      });
+      seg.appendChild(b);
     });
-    body.appendChild(ml);
-    if (d.canEdit && links.some(function (m) { return m.needsLink; })) {
-      body.appendChild(cgHint("“Needs a link” items were uploaded files in the old app. Share each file from Google Drive, then tap Edit and paste the link. Only elders see these until then.", true));
+    body.appendChild(seg);
+
+    if (state.cgGuideSeg !== "links") {
+      body.appendChild(el("p", "small muted cg-lift", "The Leaders’ Guide, section by section, to read anytime."));
+      if (d.canEdit) body.appendChild(actionBtn("btn sage block cg-lift", "Add page", function () { openGuideSheet(null, "page"); }));
+      const list = el("div", "stack-sm");
+      if (!pages.length) list.appendChild(emptyState("guide", "No guide pages yet", d.canEdit ? "Tap Add page to write the first one." : "Guide pages show up here once an elder adds them."));
+      pages.forEach(function (p, i) {
+        const a = el("a", "cg-item cg-item-head cg-lift");
+        a.href = "#guide/" + encodeURIComponent(p.id);
+        a.appendChild(cgTile("guide"));
+        const t = el("span", "grow");
+        t.appendChild(el("span", "tiny cg-section", "Section " + (i + 1)));
+        t.appendChild(el("span", "name", p.title));
+        if (p.subtitle) t.appendChild(el("span", "sub", p.subtitle));
+        a.appendChild(t);
+        a.appendChild(icon("chev", "chev"));
+        list.appendChild(a);
+      });
+      body.appendChild(list);
+    } else {
+      if (d.canEdit) body.appendChild(actionBtn("btn sage block cg-lift", "Add material", function () { openGuideSheet(null, "link"); }));
+      const list = el("div", "stack-sm");
+      if (!links.length) list.appendChild(emptyState("link", "No materials yet", d.canEdit ? "Add articles, videos or Drive files for leaders here." : "Materials show up here once an elder adds them."));
+      links.forEach(function (m) {
+        const item = el("div", "cg-item cg-lift");
+        const head = el("div", "cg-item-head cg-static cg-mat");
+        const hasUrl = !!(m.url && HTTPS_RE.test(m.url));
+        head.appendChild(cgTile(hasUrl && /drive\.google|docs\.google/i.test(m.url) ? "file" : "link"));
+        const t = el("span", "grow");
+        const nm = el("span", "name", m.title);
+        if (m.featured) nm.appendChild(el("span", "pill amber sm", "New this week"));
+        t.appendChild(nm);
+        if (m.note) t.appendChild(el("span", "sub", m.note));
+        if (!hasUrl) t.appendChild(el("span", "pill amber sm cg-needs", "Needs a link"));
+        else t.appendChild(el("span", "tiny muted", linkLabel(m.url) + (m.createdAt ? " · " + fmtDate(m.createdAt) : "")));
+        head.appendChild(t);
+        if (hasUrl) {
+          const a = el("a", "btn sage sm", "Open");
+          a.href = m.url;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.setAttribute("aria-label", "Open " + m.title);
+          head.appendChild(a);
+        }
+        item.appendChild(head);
+        if (d.canEdit) {
+          const foot = el("div", "cg-item-edit");
+          foot.appendChild(actionBtn("btn ghost sm", "Edit", function () { openGuideSheet(m, "link"); }));
+          item.appendChild(foot);
+        }
+        list.appendChild(item);
+      });
+      body.appendChild(list);
+      if (d.canEdit && links.some(function (m) { return m.needsLink; })) {
+        body.appendChild(cgHint("“Needs a link” items were uploaded files in the old app. Share each file from Google Drive, then tap Edit and paste the link. Only elders see these until then.", true));
+      }
     }
     $("cgGuideSkel").hidden = true;
     body.hidden = false;
+    cgLift(body);
   }
 
   function loadGuidePage(id) {
@@ -4538,11 +5655,21 @@
     }
     $("cgPageTitle").textContent = page.title;
     $("cgPageEdit").hidden = !d.canEdit;
+    const pages = d.pages;
+    const idx = pages.indexOf(page);
+    body.appendChild(el("p", "eyebrow", "Leaders’ Guide · Section " + (idx + 1)));
     body.appendChild(el("h1", "cg-page-title", page.title));
     if (page.subtitle) body.appendChild(el("p", "cg-page-sub", page.subtitle));
     const content = el("div", "cg-md");
     content.appendChild(cgMarkdown(page.body));
     body.appendChild(content);
+    const next = pages[idx + 1];
+    const foot = el("div", "cg-page-foot");
+    const a = el("a", "btn " + (next ? "primary" : "sage") + " block");
+    if (next) { a.href = "#guide/" + encodeURIComponent(next.id); cgArrowLabel(a, "Next: " + next.title); }
+    else { a.href = "#guide"; a.textContent = "Back to the Guide"; }
+    foot.appendChild(a);
+    body.appendChild(foot);
   }
 
   $("cgPageEdit").addEventListener("click", function () {
@@ -4716,6 +5843,7 @@
       closeAllSheets();
       cgGuideRefresh();
       toast(was ? "Saved." : "Added to the guide.");
+      if (res.item.kind === "link") cgRefreshOverview(); // Home's "New this week" card
       return;
     }
     if (handleSignedOut(res)) return;
@@ -4741,6 +5869,7 @@
           }
           closeAllSheets();
           toast(res.ok ? "Deleted." : messageFor(res));
+          if (item.kind === "link") cgRefreshOverview();
           if (!$("viewGuidePage").hidden) location.hash = "#guide";
           else cgGuideRefresh();
           return null;
@@ -4795,23 +5924,22 @@
       const list = el("div", "stack-sm");
       if (!live.length) list.appendChild(emptyState("community_groups", "No groups yet", "Tap + to add the first group. New groups start empty."));
       live.forEach(function (g) {
-        const card = el("div", "proj");
-        const top = el("div", "proj-top");
+        // Old app admin row: name, time · area, team and counts; Edit and Open stacked on the right.
+        const card = el("div", "cg-item");
+        const head = el("div", "cg-item-head cg-static cg-adm-row");
         const t = el("span", "grow");
-        t.appendChild(el("span", "proj-title", g.name));
-        t.appendChild(el("span", "proj-sub", cgWhere(g) || "No meeting details yet"));
-        top.appendChild(t);
-        card.appendChild(top);
-        const foot = el("div", "proj-foot");
-        foot.appendChild(el("span", "proj-sub ellip", cgLeaders(g)));
-        foot.appendChild(el("span", "proj-count", cgCountLine(g.counts)));
-        card.appendChild(foot);
-        const acts = el("div", "req-actions cg-adm-acts");
-        const open = el("a", "btn sage sm", "Open");
+        t.appendChild(el("span", "name", g.name));
+        t.appendChild(el("span", "sub", cgWhere(g) || "No time or area yet"));
+        t.appendChild(el("span", "tiny muted cg-adm-line", cgLeaders(g) + " · " + cgCountLine(g.counts)));
+        head.appendChild(t);
+        const acts = el("div", "cg-adm-btns");
+        acts.appendChild(actionBtn("btn sage sm", "Edit", function () { openGroupSheet(g); }));
+        const open = el("a", "btn ghost sm", "Open");
         open.href = "#group/" + encodeURIComponent(g.id);
+        open.setAttribute("aria-label", "Open " + g.name);
         acts.appendChild(open);
-        acts.appendChild(actionBtn("btn ghost sm", "Edit", function () { openGroupSheet(g); }));
-        card.appendChild(acts);
+        head.appendChild(acts);
+        card.appendChild(head);
         list.appendChild(card);
       });
       body.appendChild(list);
@@ -4877,6 +6005,7 @@
     if (res.ok) {
       const n = Number(res.released) || 0;
       toast(g.name + " restored." + (n ? " " + plural(n, "family was", "families were") + " placed in another group meanwhile and stay there." : ""));
+      cgRefreshOverview();
       loadCgAdmin();
       return;
     }
@@ -4958,6 +6087,7 @@
       closeAllSheets();
       const name = res.member ? res.member.name : "They";
       toast(res.hasAreaRole ? "Saved." : "Saved. " + name + " has no Group leader or Elder role, so they can’t open Community Groups yet. Add the role in Me › People and roles.");
+      cgRefreshOverview(); // assigning yourself changes your My group tab
       loadCgAdmin();
       return;
     }
@@ -4978,6 +6108,7 @@
         if (res.ok || res.error === "not-found") {
           closeAllSheets();
           toast(res.ok ? m.name + " removed from " + m.groupName + "." : messageFor(res));
+          cgRefreshOverview();
           loadCgAdmin();
           return null;
         }
@@ -4987,6 +6118,1048 @@
     });
   });
 
+  /* ---------------- Journey Class (#journey/{tab}) ---------------- */
+
+  // One bundle (journeyGet) feeds every tab; writes answer with a fresh bundle, so no tab keeps its own copy.
+  // Everything is drawn with createElement / textContent. Contact fields only exist in the bundle for callers with the
+  // "contact" capability (the server leaves them out otherwise), so the UI just shows what it is given.
+  const JC_TAB_LIST = [["invite", "Invite", "invite"], ["dashboard", "Dashboard", ""], ["schedule", "Schedule", ""],
+    ["attendance", "Attendance", "attendance"], ["students", "Students", "students"], ["interviews", "Interviews", "interviews"],
+    ["childcare", "Childcare", "childcare"]];
+  const JC_PROSPECT = {
+    "": { label: "", cls: "", tone: "none" },
+    going_to_reach_out: { label: "Going to reach out", cls: "pill sm", tone: "none" },
+    reached_out: { label: "Reached out", cls: "pill sm amber", tone: "reached" },
+    committed: { label: "Committed", cls: "pill sm ok", tone: "committed" },
+    not_now: { label: "Not now", cls: "pill sm", tone: "none" }
+  };
+  const JC_BG = { "": ["Not recorded", "pill sm"], not_started: ["Not started", "pill sm"], requested: ["Requested", "pill sm amber"],
+    pending: ["Pending", "pill sm amber"], cleared: ["Cleared", "pill sm ok"], expired: ["Expired", "pill sm danger"],
+    not_required: ["Not required", "pill sm ok"] };
+  const JC_PACE = { met: ["Met", "pill sm ok", "committed"], on_track: ["On track", "pill sm ok", "none"],
+    at_risk: ["At risk", "pill sm amber", "reached"], below: ["Below pace", "pill sm danger", "none"] };
+  const JC_INTERVIEW = { ready: "pill sm ok", scheduled: "pill sm ok", undecided: "pill sm amber", needs_questionnaire: "pill sm amber",
+    needs_interview_date: "pill sm amber", needs_sessions: "pill sm danger", not_joining: "pill sm" };
+  const JC_JOINING = [["", "Not asked yet"], ["yes", "Yes"], ["undecided", "Undecided"], ["no", "No"]];
+  let jcQuietTimer = 0;
+  let jcPending = 0;   // attendance taps still waiting for the server (the quiet refresh waits for them)
+
+  function jcTab() {
+    const t = routeParam("journey");
+    const ok = JC_TAB_LIST.some(function (x) { return x[0] === t && jcTabAllowed(x); });
+    return ok ? t : "dashboard";
+  }
+  function jcTabAllowed(x) { return !x[2] || !state.jc || !!(state.jc.can && state.jc.can[x[2]]); }
+  function jcCan(cap) { return !!(state.jc && state.jc.can && state.jc.can[cap]); }
+  function jcFrozen() { return !!(state.jc && state.jc.term && state.jc.term.status === "archived"); }
+
+  function enterJourney() {
+    if (state.jc) { jcRender(); jcLoad(true); }
+    else jcLoad(false);
+  }
+
+  /** Loads the bundle for the shown term. quiet: keep what's on screen and only re-render on success. */
+  async function jcLoad(quiet) {
+    const seq = ++jcSeq;
+    if (!quiet) { $("jcSkel").hidden = false; $("jcBody").hidden = true; }
+    const payload = { token: token() };
+    if (state.jcTermId) payload.termId = state.jcTermId;
+    const res = await api("journeyGet", payload);
+    if (seq !== jcSeq || !state.me) return;
+    if (res.ok) {
+      jcSetBundle(res);
+      if (!$("viewJourney").hidden) jcRender();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (res.error === "forbidden") { leaveArea(res); return; }
+    if (res.error === "not-found" && state.jcTermId) { state.jcTermId = null; jcLoad(quiet); return; } // term removed: back to the current one
+    if (!state.jc) { showListError($("jcSkel"), $("jcBody"), res, function () { jcLoad(false); }); return; }
+    if (!quiet) {
+      toast(messageFor(res));
+      state.jcTermId = state.jc.term && !state.jc.term.current ? state.jc.term.id : null; // stay on what was shown
+      if (!$("viewJourney").hidden) jcRender();
+    }
+  }
+
+  function jcSetBundle(res) {
+    const oldTerm = state.jc && state.jc.term ? state.jc.term.id : "";
+    state.jc = res;
+    state.jcTermId = res.term && !res.term.current ? res.term.id : null;
+    if ((res.term ? res.term.id : "") !== oldTerm) { state.jcWeek = 0; state.jcCcWeek = 0; }
+  }
+
+  /** A debounced background refresh (after attendance taps) that waits for taps still in flight. */
+  function jcQuietRefresh() {
+    clearTimeout(jcQuietTimer);
+    jcQuietTimer = setTimeout(function () {
+      if (jcPending) { jcQuietRefresh(); return; }
+      if (state.me && !$("viewJourney").hidden) jcLoad(true);
+    }, 1500);
+  }
+
+  /**
+   * Every Journey write. Adds the token and the shown term, applies the returned bundle and re-renders.
+   * Resolves to { res } on success, or { error } with the message to show (error "" = already handled).
+   */
+  async function jcWrite(action, payload) {
+    const body = Object.assign({ token: token() }, payload || {});
+    if (body.termId === undefined && state.jc && state.jc.term) body.termId = state.jc.term.id;
+    const res = await api(action, body);
+    if (res.ok) {
+      jcSetBundle(res);
+      if (!$("viewJourney").hidden) jcRender();
+      return { res: res };
+    }
+    if (handleSignedOut(res)) return { error: "" };
+    if (res.error === "forbidden" && /is for elders/.test(res.message || "")) { leaveArea(res); return { error: "" }; }
+    return { error: messageFor(res) };
+  }
+
+  function jcRender() {
+    const d = state.jc;
+    if (!d) return;
+    const tab = jcTab();
+    $("jcSkel").hidden = true;
+    $("jcDemo").hidden = !d.demo;
+    const body = $("jcBody");
+    body.textContent = "";
+    body.hidden = false;
+    const pane = { invite: jcInvitePane, dashboard: jcDashboardPane, schedule: jcSchedulePane, attendance: jcAttendancePane,
+      students: jcStudentsPane, interviews: jcInterviewsPane, childcare: jcChildcarePane }[tab];
+    // Hero first (each pane makes its own), then the tab pills, then the pane's lists.
+    const parts = pane(d);
+    body.appendChild(parts.hero);
+    body.appendChild(jcTabs(tab));
+    if (d.term && d.term.status === "archived" && tab !== "invite") {
+      const h = el("div", "hintcard warn");
+      h.appendChild(icon("warn"));
+      h.appendChild(el("span", "", "“" + d.term.name + "” is archived, so it’s read-only. Restore it in Schedule › Edit term."));
+      body.appendChild(h);
+    }
+    parts.nodes.forEach(function (n) { if (n) body.appendChild(n); });
+    // Keep the active pill in view in the sideways-scrolling tab row (without scrolling the page).
+    const nav = body.querySelector(".jc-tabs");
+    const cur = nav && nav.querySelector(".jc-tab[aria-current=page]");
+    if (cur) nav.scrollLeft = Math.max(0, cur.offsetLeft - (nav.clientWidth - cur.offsetWidth) / 2);
+  }
+
+  /** Brand hero: eyebrow, serif headline with one mint word, short lede. */
+  function jcHero(eyebrow, lead, accent, tail, lede) {
+    const card = el("section", "card brand jc-hero");
+    card.appendChild(el("p", "eyebrow", eyebrow));
+    const h = el("h1", "");
+    if (lead) h.appendChild(document.createTextNode(lead));
+    if (accent) h.appendChild(el("em", "", accent));
+    if (tail) h.appendChild(document.createTextNode(tail));
+    card.appendChild(h);
+    if (lede) card.appendChild(el("p", "jc-lede", lede));
+    return card;
+  }
+  /** Hero headline from a free text (chapter title): the last word is the mint one. */
+  function jcHeroText(eyebrow, text, lede) {
+    const t = String(text || "").trim();
+    const i = t.lastIndexOf(" ");
+    return i === -1 ? jcHero(eyebrow, "", t, "", lede) : jcHero(eyebrow, t.slice(0, i + 1), t.slice(i + 1), "", lede);
+  }
+
+  function jcTabs(active) {
+    const nav = el("nav", "jc-tabs");
+    nav.setAttribute("aria-label", "Journey Class sections");
+    JC_TAB_LIST.forEach(function (x) {
+      if (!jcTabAllowed(x)) return;
+      const a = el("a", "jc-tab", x[1]);
+      a.href = "#journey/" + x[0];
+      if (x[0] === active) a.setAttribute("aria-current", "page");
+      nav.appendChild(a);
+    });
+    return nav;
+  }
+
+  /** A "person" row (button when onClick): initials, name, sub line, pills; trailing node optional. */
+  function jcRow(o) {
+    const row = el(o.onClick ? "button" : "div", "person jc-row");
+    if (o.onClick) { row.type = "button"; row.addEventListener("click", o.onClick); }
+    const ini = el("span", "ini cg-st-" + (o.tone || "none"), initials(o.name));
+    ini.setAttribute("aria-hidden", "true");
+    row.appendChild(ini);
+    const g = el("span", "grow");
+    g.appendChild(el("span", "name", o.name));
+    if (o.sub) g.appendChild(el("span", "sub", o.sub));
+    const pills = (o.pills || []).filter(function (p) { return p && p[0]; });
+    if (pills.length) {
+      const box = el("span", "pills");
+      pills.forEach(function (p) { box.appendChild(el("span", p[1] || "pill sm", p[0])); });
+      g.appendChild(box);
+    }
+    row.appendChild(g);
+    if (o.trail) row.appendChild(o.trail);
+    else if (o.onClick) row.appendChild(icon("chev", "chev"));
+    return row;
+  }
+
+  function jcList(rows, emptyText) {
+    const card = el("div", "card list-card");
+    if (!rows.length) card.appendChild(el("p", "list-empty", emptyText));
+    rows.forEach(function (r) { card.appendChild(r); });
+    return card;
+  }
+
+  function jcLabel(text) { return el("p", "label", text); }
+
+  function jcBtnRow(btns) {
+    const r = el("div", "row jc-actions");
+    btns.filter(Boolean).forEach(function (b) { r.appendChild(b); });
+    return r.childNodes.length ? r : null;
+  }
+
+  /** The "no term yet" pane body (every tab but Invite needs a term). */
+  function jcNoTerm() {
+    const box = emptyState("journey_class", "No term yet", jcCan("terms")
+      ? "Add the first Journey Class term to get the schedule, attendance and interviews going."
+      : "An elder adds the term in Schedule.");
+    if (jcCan("terms")) box.appendChild(actionBtn("btn primary sm", "New term", function () { jcTermSheet(null); }));
+    return box;
+  }
+
+  function jcWeekTitle(w) {
+    if (!w) return "";
+    return (w.chapter ? "Ch. " + w.chapter : "Week " + w.week) + (w.chapterTitle ? " · " + w.chapterTitle : "");
+  }
+
+  function jcFindWeek(n) { return (state.jc.weeks || []).filter(function (w) { return w.week === n; })[0] || null; }
+
+  /** Week picker: one round button per week; the current week is marked. */
+  function jcWeekPicker(selected, onPick) {
+    const box = el("div", "jc-weekpick");
+    box.setAttribute("role", "group");
+    box.setAttribute("aria-label", "Week");
+    (state.jc.weeks || []).forEach(function (w) {
+      const b = el("button", w.week === state.jc.currentWeek ? "now" : "", String(w.week));
+      b.type = "button";
+      b.setAttribute("aria-pressed", w.week === selected ? "true" : "false");
+      b.setAttribute("aria-label", "Week " + w.week + (w.date ? ", " + fmtDay(w.date) : "") + (w.week === state.jc.currentWeek ? ", this week" : ""));
+      b.addEventListener("click", function () { onPick(w.week); });
+      box.appendChild(b);
+    });
+    return box;
+  }
+
+  function jcStat(value, label, href) {
+    const st = el(href ? "a" : "div", "cg-stat");
+    if (href) st.href = href;
+    st.appendChild(el("b", "", value === null || value === undefined ? "—" : String(value)));
+    st.appendChild(el("span", "", label));
+    return st;
+  }
+
+  function jcTel(phone) { return "tel:" + String(phone || "").replace(/[^0-9+]/g, ""); }
+
+  /** Contact chips (tel: / mailto: built from stored fields; never a stored URL). */
+  function jcContacts(o) {
+    const box = el("div", "pills jc-contacts");
+    if (o.phone && /[0-9]/.test(o.phone)) {
+      const a = el("a", "linkchip");
+      a.href = jcTel(o.phone);
+      a.appendChild(icon("phone"));
+      a.appendChild(document.createTextNode(o.phone));
+      box.appendChild(a);
+    }
+    if (o.email && EMAIL_RE.test(o.email)) {
+      const a = el("a", "linkchip");
+      a.href = "mailto:" + o.email;
+      a.appendChild(icon("link"));
+      a.appendChild(document.createTextNode(o.email));
+      box.appendChild(a);
+    }
+    return box.childNodes.length ? box : null;
+  }
+
+  /* ---- the sheet + a small form builder (createElement only) ---- */
+
+  function jcSheet(title, context, nodes) {
+    $("jcSheetTitle").textContent = title;
+    const ctx = $("jcSheetContext");
+    ctx.textContent = context || "";
+    ctx.hidden = !context;
+    const body = $("jcSheetBody");
+    body.textContent = "";
+    nodes.forEach(function (n) { if (n) body.appendChild(n); });
+    const sheet = $("jcSheet");
+    if (sheet.hidden) openSheet(sheet, body.querySelector("input,select,textarea") || null);
+  }
+
+  /**
+   * fields: [{ key, label, type: text|textarea|date|time|number|select|check|tel|email, value, options, max, hint, list }].
+   * save(values) resolves to an error message (shown under the form) or "" / null when done.
+   */
+  function jcForm(fields, submitLabel, save) {
+    const form = el("form", "jc-form");
+    form.noValidate = true;
+    const inputs = {};
+    fields.forEach(function (f) {
+      if (!f) return;
+      if (f.type === "check") {
+        const lab = el("label", "check");
+        const i = el("input");
+        i.type = "checkbox";
+        i.checked = !!f.value;
+        lab.appendChild(i);
+        lab.appendChild(el("span", "", f.label));
+        form.appendChild(lab);
+        inputs[f.key] = i;
+        return;
+      }
+      const lab = el("label", "field");
+      lab.appendChild(el("span", "", f.label));
+      let i;
+      if (f.type === "textarea") { i = el("textarea", "input"); i.rows = f.rows || 3; }
+      else if (f.type === "select") {
+        i = el("select", "input");
+        f.options.forEach(function (o) { const op = el("option", "", o[1]); op.value = o[0]; i.appendChild(op); });
+      } else {
+        i = el("input", "input");
+        i.type = f.type || "text";
+        i.autocomplete = "off";
+      }
+      if (f.type === "number") { i.inputMode = "numeric"; i.min = "1"; i.max = "16"; i.step = "1"; }
+      if (f.max) i.maxLength = f.max;
+      if (f.list) i.setAttribute("list", f.list);
+      i.value = f.value === undefined || f.value === null ? "" : String(f.value);
+      lab.appendChild(i);
+      if (f.hint) lab.appendChild(el("small", "hint", f.hint));
+      form.appendChild(lab);
+      inputs[f.key] = i;
+    });
+    const err = el("p", "err");
+    err.setAttribute("role", "alert");
+    form.appendChild(err);
+    const btn = el("button", "btn primary block");
+    btn.type = "submit";
+    btn.appendChild(el("span", "btn-label", submitLabel || "Save"));
+    form.appendChild(btn);
+    form.addEventListener("submit", async function (ev) {
+      ev.preventDefault();
+      if (btn.disabled) return;
+      const v = {};
+      Object.keys(inputs).forEach(function (k) {
+        const i = inputs[k];
+        v[k] = i.type === "checkbox" ? i.checked : i.tagName === "TEXTAREA" ? i.value : i.value.trim();
+      });
+      setError(err, "");
+      setBusy(btn, true);
+      let msg = null;
+      try { msg = await save(v); } catch (e) { msg = MESSAGES["server-error"]; }
+      setBusy(btn, false);
+      if (msg) setError(err, msg);
+    });
+    return form;
+  }
+
+  /** Runs a write from a sheet: closes the sheet on success (or calls then(res)); returns the error for the form. */
+  async function jcSave(action, payload, then) {
+    const r = await jcWrite(action, payload);
+    if (r.error !== undefined) return r.error;
+    if (then) then(r.res);
+    else closeSheet($("jcSheet"));
+    return "";
+  }
+
+  function jcRemoveBtn(label, title, text, kind, id, done) {
+    const wrap = el("div", "jc-remove");
+    wrap.appendChild(el("hr", "soft"));
+    wrap.appendChild(actionBtn("btn danger block", label, function () {
+      openConfirm({ title: title, text: text, okLabel: "Remove", run: async function () {
+        const r = await jcWrite("jcDelete", { kind: kind, id: id });
+        if (r.error) return r.error;
+        if (r.error === "") return null;
+        closeSheet($("jcSheet"));
+        if (done) done(r.res);
+        return null;
+      } });
+    }));
+    return wrap;
+  }
+
+  /* ---- Invite ---- */
+
+  function jcInvitePane(d) {
+    const list = d.prospects || [];
+    const groups = {
+      open: list.filter(function (p) { return p.status !== "committed" && p.status !== "not_now"; }),
+      mine: list.filter(function (p) { return p.mine && p.status !== "committed"; }),
+      committed: list.filter(function (p) { return p.status === "committed"; }),
+      parked: list.filter(function (p) { return p.status === "not_now"; })
+    };
+    const unclaimed = groups.open.filter(function (p) { return !p.claimedBy && !p.claimedByName; }).length;
+    const hero = jcHero("Invite · " + plural(groups.open.length, "person", "people") + " to reach", "Invite them ", "in.", "",
+      unclaimed ? plural(unclaimed, "person isn’t", "people aren’t") + " claimed yet. Claim someone so nobody gets two calls."
+        : "Everyone on the list has someone reaching out.");
+    const nodes = [];
+    const seg = el("div", "seg jc-seg");
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", "Show");
+    [["open", "Open"], ["mine", "Mine"], ["committed", "Committed"], ["parked", "Not now"]].forEach(function (f) {
+      const b = el("button", "", f[1] + " " + groups[f[0]].length);
+      b.type = "button";
+      b.setAttribute("aria-pressed", state.jcInvite === f[0] ? "true" : "false");
+      b.addEventListener("click", function () { state.jcInvite = f[0]; jcRender(); });
+      seg.appendChild(b);
+    });
+    nodes.push(seg);
+    nodes.push(jcBtnRow([actionBtn("btn sage sm", "Add person", function () { jcProspectForm(null); })]));
+    if (!d.pcSync) {
+      const h = el("div", "hintcard");
+      h.appendChild(icon("info"));
+      h.appendChild(el("span", "", "Planning Center sync is off for now, so people are added here by hand. It turns on after the hub moves to the church’s own address."));
+      nodes.push(h);
+    }
+    const shown = groups[state.jcInvite] || groups.open;
+    if (!list.length) {
+      nodes.push(emptyState("people", "Nobody on the list yet", "Add someone who has been coming for a while and might be ready for Journey Class."));
+      return { hero: hero, nodes: nodes };
+    }
+    const empty = { open: "Everyone on the list has been marked committed or not now.", mine: "You haven’t claimed anyone yet. Open a person and tap “I’ll reach out”.",
+      committed: "Nobody has committed yet.", parked: "Nobody is parked as “not now”." }[state.jcInvite] || "";
+    nodes.push(jcList(shown.map(function (p) {
+      const st = JC_PROSPECT[p.status] || JC_PROSPECT[""];
+      const bits = [];
+      if (p.monthsAt !== null && p.monthsAt !== undefined) bits.push(p.monthsAt < 1 ? "New this month" : "Here " + plural(p.monthsAt, "month", "months"));
+      bits.push(p.mine ? "Claimed by you" : p.claimedByName ? "Claimed by " + p.claimedByName : "Not claimed");
+      return jcRow({ name: p.name, tone: st.tone, sub: bits.join(" · "), pills: [[st.label, st.cls], p.source === "planningcenter" ? ["Planning Center", "pill sm"] : null],
+        onClick: function () { jcProspectSheet(p.id); } });
+    }), empty));
+    return { hero: hero, nodes: nodes };
+  }
+
+  function jcProspectSheet(id) {
+    const p = (state.jc.prospects || []).filter(function (x) { return x.id === id; })[0];
+    if (!p) { closeSheet($("jcSheet")); return; }
+    const reopen = function () { jcProspectSheet(id); };
+    const nodes = [];
+    const ctx = [];
+    if (p.household) ctx.push(p.household);
+    if (p.firstSeen) ctx.push("First came " + fmtDay(p.firstSeen));
+    ctx.push(p.source === "planningcenter" ? "From Planning Center" : "Added by hand");
+    nodes.push(jcContacts(p));
+    if (p.notes) nodes.push(el("p", "small jc-notes", p.notes));
+
+    // Claim: one elder per person, so nobody gets two calls.
+    const claim = el("div", "jc-block");
+    claim.appendChild(el("p", "field-label", "Who’s reaching out"));
+    const held = !!p.claimedBy || !!p.claimedByName;
+    claim.appendChild(el("p", "small muted", p.mine ? "You are." : held ? p.claimedByName + " is." : "Nobody yet."));
+    const claimBtns = [];
+    if (!held) claimBtns.push(actionBtn("btn primary sm", "I’ll reach out", async function (b) {
+      setBusy(b, true);
+      const r = await jcWrite("jcClaimProspect", { id: p.id, op: "claim" });
+      setBusy(b, false);
+      if (r.error) toast(r.error); else if (r.res) reopen();
+    }));
+    if (held && (p.mine || jcCan("claimsAdmin"))) claimBtns.push(actionBtn("btn ghost sm", p.mine ? "Release" : "Release claim", async function (b) {
+      setBusy(b, true);
+      const r = await jcWrite("jcClaimProspect", { id: p.id, op: "unclaim" });
+      setBusy(b, false);
+      if (r.error) toast(r.error); else if (r.res) reopen();
+    }));
+    const btnRow = jcBtnRow(claimBtns);
+    if (btnRow) claim.appendChild(btnRow);
+    if (!held || p.mine || jcCan("claimsAdmin")) {
+      const others = (state.jc.elders || []).filter(function (e) { return e.id !== p.claimedBy; });
+      if (others.length) {
+        const r = el("div", "row jc-assign");
+        const sel = el("select", "input");
+        sel.setAttribute("aria-label", "Hand to");
+        others.forEach(function (e) { const o = el("option", "", e.name); o.value = e.id; sel.appendChild(o); });
+        r.appendChild(sel);
+        r.appendChild(actionBtn("btn sage sm", "Hand to", async function (b) {
+          setBusy(b, true);
+          const res = await jcWrite("jcClaimProspect", { id: p.id, op: "assign", personId: sel.value });
+          setBusy(b, false);
+          if (res.error) toast(res.error); else if (res.res) { toast("Handed to " + sel.options[sel.selectedIndex].textContent + "."); reopen(); }
+        }));
+        claim.appendChild(r);
+      }
+    }
+    nodes.push(claim);
+
+    // Status marker
+    const stBox = el("div", "jc-block");
+    stBox.appendChild(el("p", "field-label", "Where things are"));
+    const opts = [["going_to_reach_out", "Going to"], ["reached_out", "Reached out"], ["committed", "Committed"], ["not_now", "Not now"]];
+    if (!jcCan("students")) opts.splice(2, 1);
+    stBox.appendChild(cgStatusSeg("Status", opts, p.status, async function (v) {
+      const r = await jcWrite("jcSetProspectStatus", { id: p.id, status: v });
+      if (r.error !== undefined) { if (r.error) toast(r.error); return false; }
+      const res = r.res;
+      if (res.studentId && v === "committed") toast("Added to the " + (res.term ? res.term.name : "term") + " student list.");
+      else if (res.studentRemoved) toast("Taken off the student list.");
+      else if (res.studentKept) toast("Still on the student list: attendance or interview details are already recorded.");
+      reopen();
+      return true;
+    }));
+    if (p.status) {
+      stBox.appendChild(actionBtn("btn ghost sm", "Clear marker", async function (b) {
+        setBusy(b, true);
+        const r = await jcWrite("jcSetProspectStatus", { id: p.id, status: "" });
+        setBusy(b, false);
+        if (r.error) toast(r.error);
+        else if (r.res) { if (r.res.studentRemoved) toast("Taken off the student list."); reopen(); }
+      }));
+    }
+    if (p.statusByName && p.statusAt) stBox.appendChild(el("p", "hint", "Last marked by " + p.statusByName + " · " + fmtDate(p.statusAt)));
+    nodes.push(stBox);
+
+    nodes.push(jcBtnRow([actionBtn("btn sage sm", "Edit details", function () { jcProspectForm(p); })]));
+    nodes.push(jcRemoveBtn("Remove from the list", "Remove " + p.name + "?", p.status === "committed"
+      ? "They come off the Invite list. They stay on the student list." : "They come off the Invite list. Nothing else changes.",
+      "prospect", p.id));
+    jcSheet(p.name, ctx.join(" · "), nodes);
+  }
+
+  function jcProspectForm(p) {
+    const contact = jcCan("contact");
+    const fields = [
+      { key: "name", label: "Name", value: p ? p.name : "", max: 80 },
+      contact ? { key: "phone", label: "Phone", type: "tel", value: p ? p.phone : "", max: 40 } : null,
+      contact ? { key: "email", label: "Email", type: "email", value: p ? p.email : "", max: 120 } : null,
+      contact ? { key: "household", label: "Household", value: p ? p.household : "", max: 80 } : null,
+      { key: "firstSeen", label: "First came", type: "date", value: p ? p.firstSeen : "", hint: "Roughly is fine. Shows how long they’ve been around." },
+      { key: "notes", label: "Notes", type: "textarea", value: p ? p.notes : "", max: 300, hint: "Light notes only, like “Check back after the holidays.”" }
+    ];
+    const form = jcForm(fields, p ? "Save" : "Add to the list", function (v) {
+      const payload = { name: v.name, firstSeen: v.firstSeen, notes: v.notes };
+      if (contact) { payload.phone = v.phone; payload.email = v.email; payload.household = v.household; }
+      if (p) payload.id = p.id;
+      return jcSave("jcSaveProspect", payload, function (res) { jcProspectSheet(res.prospectId || (p && p.id)); });
+    });
+    jcSheet(p ? "Edit " + p.name : "Add someone", "", [form]);
+  }
+
+  /* ---- Dashboard ---- */
+
+  function jcDashboardPane(d) {
+    if (!d.term) return { hero: jcHero("Journey Class", "Where the class ", "stands.", "", "No term yet."), nodes: [jcNoTerm()] };
+    const s = d.dashboard || {};
+    const T = d.term;
+    const wk = jcFindWeek(d.currentWeek);
+    const hero = jcHero(T.name, "Where the class ", "stands.", "",
+      "Week " + Math.min(s.weeksDone || 0, T.weeks) + " of " + T.weeks + " done · " + plural(s.enrolled, "student", "students") +
+      (wk && wk.status === "this_week" ? " · this week: " + jcWeekTitle(wk) : ""));
+    const nodes = [];
+    const st1 = el("div", "cg-stats jc-stats");
+    st1.appendChild(jcStat(s.enrolled, "Enrolled", "#journey/students"));
+    st1.appendChild(jcStat(s.avgAttendance === null ? null : s.avgAttendance + "%", "Avg attendance", "#journey/attendance"));
+    st1.appendChild(jcStat(s.metRequirement, "Met " + T.sessionsRequired + "+ classes", "#journey/students"));
+    nodes.push(st1);
+    if (s.questionnairesIn !== null && s.questionnairesIn !== undefined) {
+      const st2 = el("div", "cg-stats jc-stats");
+      st2.appendChild(jcStat(s.questionnairesIn + "/" + (s.questionnairesIn + s.questionnairesOut), "Questionnaires in", "#journey/interviews"));
+      st2.appendChild(jcStat(s.interviewsScheduled, "Interviews booked", "#journey/interviews"));
+      st2.appendChild(jcStat(s.ready, "Ready to join", "#journey/interviews"));
+      nodes.push(st2);
+    }
+
+    // Needs attention: each line taps through to the tab that fixes it.
+    const att = [];
+    const add = function (text, href, tone) {
+      const a = el("a", "linkrow jc-attn");
+      a.href = href;
+      const dot = el("span", "pill sm " + (tone || "amber"), "!");
+      dot.setAttribute("aria-hidden", "true");
+      a.appendChild(dot);
+      a.appendChild(el("span", "grow", text));
+      a.appendChild(icon("chev", "chev"));
+      att.push(a);
+    };
+    if (s.belowPace) add(plural(s.belowPace, "student can’t", "students can’t") + " reach " + T.sessionsRequired + " classes this term", "#journey/attendance", "danger");
+    const risk = (s.eligibility || []).filter(function (e) { return e.pace === "at_risk"; }).length;
+    if (risk) add(plural(risk, "student needs", "students need") + " every class left", "#journey/attendance");
+    if (s.questionnairesOut) add(plural(s.questionnairesOut, "questionnaire", "questionnaires") + " still out (due week " + T.questionnaireDueWeek + ")", "#journey/interviews");
+    if (s.incompleteContact) add(plural(s.incompleteContact, "student is", "students are") + " missing a phone or email", "#journey/students");
+    const cc = s.childcare;
+    if (cc) {
+      if (cc.unstaffed.length) add("Childcare has no volunteers for week " + cc.unstaffed.join(", "), "#journey/childcare", "danger");
+      if (cc.notCleared.length) add(plural(cc.notCleared.length, "childcare volunteer isn’t", "childcare volunteers aren’t") + " cleared yet", "#journey/childcare", "danger");
+      if (cc.unconfirmed.length) add("Childcare not confirmed for week " + cc.unconfirmed.join(", "), "#journey/childcare");
+    }
+    nodes.push(jcLabel("Needs attention"));
+    if (att.length) {
+      const card = el("div", "card list-card jc-links");
+      att.forEach(function (a) { card.appendChild(a); });
+      nodes.push(card);
+    } else nodes.push(jcList([], "Nothing right now. The class is on track."));
+
+    if (s.joining) {
+      nodes.push(jcLabel("Joining"));
+      const j = el("div", "cg-stats jc-stats");
+      j.appendChild(jcStat(s.joining.yes, "Yes", "#journey/interviews"));
+      j.appendChild(jcStat(s.joining.undecided, "Undecided", "#journey/interviews"));
+      j.appendChild(jcStat(s.joining.no, "Not now", "#journey/interviews"));
+      nodes.push(j);
+    }
+
+    nodes.push(jcLabel("Membership eligibility"));
+    nodes.push(jcList((s.eligibility || []).map(function (e) {
+      const pace = JC_PACE[e.pace] || JC_PACE.on_track;
+      return jcRow({ name: e.name, tone: pace[2], sub: e.attended + " of " + e.required + " classes needed",
+        pills: [[pace[0], pace[1]]], onClick: jcCan("students") ? function () { jcStudentSheet(e.studentId); } : null });
+    }), "No students yet. Mark someone “Committed” in Invite or add them in Students."));
+    return { hero: hero, nodes: nodes };
+  }
+
+  /* ---- Schedule ---- */
+
+  function jcSchedulePane(d) {
+    if (!d.term) {
+      const nodes = [jcNoTerm()];
+      if (d.terms && d.terms.length) nodes.push(jcOtherTerms(d));
+      return { hero: jcHero("Schedule", "Week by ", "week.", "", "The curriculum, milestones and teachers for each term."), nodes: nodes };
+    }
+    const T = d.term;
+    const hero = jcHero("Schedule · " + T.name, "Week by ", "week.", "",
+      fmtDay(T.startDate) + " to " + fmtDay(T.endDate) + " · " + plural(T.weeks, "class", "classes"));
+    const nodes = [];
+    const card = el("section", "card jc-term");
+    card.appendChild(el("p", "eyebrow", T.status === "archived" ? "Archived term" : T.current ? "This term" : "Term"));
+    card.appendChild(el("h2", "cg-card-title", T.name));
+    const lines = [];
+    if (T.classRoom) lines.push("Class in " + T.classRoom);
+    if (T.childcareRoom) lines.push("childcare in " + T.childcareRoom);
+    if (lines.length) card.appendChild(el("p", "small muted", lines.join(", ")));
+    card.appendChild(el("p", "small muted", T.sessionsRequired + " classes needed for membership · questionnaires due week " + T.questionnaireDueWeek));
+    if (jcCan("terms")) {
+      const r = jcBtnRow([actionBtn("btn sage sm", "Edit term", function () { jcTermSheet(T); }),
+        actionBtn("btn ghost sm", "New term", function () { jcTermSheet(null); })]);
+      if (r) card.appendChild(r);
+    }
+    nodes.push(card);
+
+    nodes.push(jcLabel("Weeks"));
+    const list = el("div", "card list-card jc-weeks");
+    (d.weeks || []).forEach(function (w) {
+      const row = el(jcCan("schedule") ? "button" : "div", "jc-week" + (w.status === "this_week" ? " now" : ""));
+      if (jcCan("schedule")) { row.type = "button"; row.addEventListener("click", function () { jcWeekSheet(w.week); }); }
+      const top = el("span", "jc-week-top");
+      top.appendChild(el("span", "jc-chno", w.chapter ? "Ch. " + w.chapter : "Week " + w.week));
+      if (w.chapterTitle) top.appendChild(el("span", "jc-chtitle", " · " + w.chapterTitle));
+      row.appendChild(top);
+      const sub = ["Week " + w.week, fmtDay(w.date)];
+      if (w.teacherName) sub.push("Teacher: " + w.teacherName);
+      if (w.held && w.attendancePct !== null) sub.push(w.presentCount + " here (" + w.attendancePct + "%)");
+      row.appendChild(el("span", "sub", sub.join(" · ")));
+      const pills = el("span", "pills");
+      if (w.status === "this_week") pills.appendChild(el("span", "pill sm ok", "This week"));
+      else if (w.status === "done") pills.appendChild(el("span", "pill sm", "Done"));
+      if (w.milestone) pills.appendChild(el("span", "pill sm " + (w.milestoneCore ? "amber" : ""), (w.milestoneCore ? "Core: " : "") + w.milestone));
+      if (w.questionnaireDue && !/questionnaire/i.test(w.milestone)) pills.appendChild(el("span", "pill sm amber", "Questionnaires due"));
+      if (pills.childNodes.length) row.appendChild(pills);
+      if (w.announcements) row.appendChild(el("span", "jc-announce", w.announcements));
+      list.appendChild(row);
+    });
+    nodes.push(list);
+    if ((d.terms || []).length > 1) nodes.push(jcOtherTerms(d));
+    return { hero: hero, nodes: nodes };
+  }
+
+  function jcOtherTerms(d) {
+    const wrap = el("div", "stack jc-terms");
+    wrap.appendChild(jcLabel("All terms"));
+    wrap.appendChild(jcList((d.terms || []).map(function (t) {
+      const shown = d.term && d.term.id === t.id;
+      return jcRow({ name: t.name, tone: t.status === "archived" ? "none" : "committed",
+        sub: fmtDay(t.startDate) + " · " + plural(t.weeks, "week", "weeks"),
+        pills: [shown ? ["Showing", "pill sm ok"] : null, t.current ? ["Current", "pill sm"] : null,
+          t.status === "archived" ? ["Archived", "pill sm"] : null, t.demo ? ["Demo", "pill sm amber"] : null],
+        onClick: shown ? null : function () {
+          state.jcTermId = t.current ? null : t.id;
+          jcLoad(false);
+        } });
+    }), ""));
+    return wrap;
+  }
+
+  function jcTermSheet(T) {
+    const fields = [
+      { key: "name", label: "Term name", value: T ? T.name : "", max: 60, hint: T ? "" : "Like “Spring 2027”." },
+      { key: "startDate", label: "First class", type: "date", value: T ? T.startDate : "" },
+      { key: "weeks", label: "Weeks", type: "number", value: T ? T.weeks : 8 },
+      { key: "sessionsRequired", label: "Classes needed for membership", type: "number", value: T ? T.sessionsRequired : 5 },
+      { key: "questionnaireDueWeek", label: "Questionnaires due in week", type: "number", value: T ? T.questionnaireDueWeek : 7 },
+      { key: "classRoom", label: "Class room", value: T ? T.classRoom : "", max: 40 },
+      { key: "childcareRoom", label: "Childcare room", value: T ? T.childcareRoom : "", max: 40 },
+      T ? { key: "status", label: "Status", type: "select", value: T.status, options: [["active", "Active"], ["archived", "Archived (read-only)"]] } : null
+    ];
+    const num = function (v) { const n = Number(v); return v === "" ? undefined : n; };
+    const form = jcForm(fields, T ? "Save term" : "Add term", function (v) {
+      const payload = { name: v.name, startDate: v.startDate, weeks: num(v.weeks), sessionsRequired: num(v.sessionsRequired),
+        questionnaireDueWeek: num(v.questionnaireDueWeek), classRoom: v.classRoom, childcareRoom: v.childcareRoom };
+      if (T) { payload.id = T.id; payload.status = v.status; payload.termId = T.id; }
+      else payload.termId = "";
+      return jcSave("jcSaveTerm", payload);
+    });
+    jcSheet(T ? "Edit term" : "New term", T ? "" : "The weeks are filled in with the Journey curriculum and milestones. You can change any of it.", [form]);
+  }
+
+  function jcWeekSheet(n) {
+    const w = jcFindWeek(n);
+    if (!w || !w.id) return;
+    const elders = [["", "No teacher yet"]].concat((state.jc.elders || []).map(function (e) { return [e.id, e.name]; }));
+    if (w.teacherId && !elders.some(function (e) { return e[0] === w.teacherId; })) elders.push([w.teacherId, w.teacherName || "Former teacher"]);
+    const form = jcForm([
+      { key: "date", label: "Class date", type: "date", value: w.date },
+      { key: "chapter", label: "Chapter", value: w.chapter, max: 20, hint: "Like “3 & 4”." },
+      { key: "chapterTitle", label: "Chapter title", value: w.chapterTitle, max: 120 },
+      { key: "teacherId", label: "Teacher", type: "select", value: w.teacherId, options: elders },
+      { key: "milestone", label: "Milestone", value: w.milestone, max: 200 },
+      { key: "milestoneOwner", label: "Milestone owner", value: w.milestoneOwner, max: 80 },
+      { key: "milestoneCore", label: "Core milestone", type: "check", value: w.milestoneCore },
+      { key: "announcements", label: "Announcements", type: "textarea", value: w.announcements, max: 1000 }
+    ], "Save week", function (v) {
+      return jcSave("jcSaveWeek", { id: w.id, date: v.date, chapter: v.chapter, chapterTitle: v.chapterTitle, teacherId: v.teacherId,
+        milestone: v.milestone, milestoneOwner: v.milestoneOwner, milestoneCore: v.milestoneCore, announcements: v.announcements });
+    });
+    jcSheet("Week " + w.week, jcWeekTitle(w), [form]);
+  }
+
+  /* ---- Attendance ---- */
+
+  function jcAttendancePane(d) {
+    if (!d.term) return { hero: jcHero("Attendance", "Who’s ", "here.", "", "No term yet."), nodes: [jcNoTerm()] };
+    const n = state.jcWeek && jcFindWeek(state.jcWeek) ? state.jcWeek : d.currentWeek;
+    const w = jcFindWeek(n) || { week: n, chapter: "", chapterTitle: "", date: "" };
+    const present = (d.attendance.student[n] || []).length;
+    const hero = jcHeroText((w.chapter ? "Ch. " + w.chapter + " · " : "") + "Week " + n + (w.date ? " · " + fmtDay(w.date) : ""),
+      w.chapterTitle || "Week " + n, "");
+    const lede = el("p", "jc-lede", "");
+    lede.id = "jcAttLede";
+    jcAttLede(lede, present, d.students.length, w);
+    hero.appendChild(lede);
+    const nodes = [];
+    nodes.push(jcWeekPicker(n, function (k) { state.jcWeek = k; jcRender(); }));
+    if (w.status === "upcoming") nodes.push(el("p", "small muted jc-note", "This class hasn’t happened yet."));
+    const marked = {};
+    (d.attendance.student[n] || []).forEach(function (id) { marked[id] = true; });
+    const canMark = jcCan("attendance") && !jcFrozen();
+    nodes.push(jcList(d.students.map(function (s) {
+      const pace = JC_PACE[s.pace] || JC_PACE.on_track;
+      return jcRow({ name: s.name, tone: pace[2], sub: s.attended + " of " + d.term.sessionsRequired + " classes · " + pace[0],
+        trail: jcToggle("student", s.id, s.name, n, !!marked[s.id], canMark) });
+    }), "No students yet. Mark someone “Committed” in Invite or add them in Students."));
+    return { hero: hero, nodes: nodes };
+  }
+
+  function jcAttLede(node, present, total, w) {
+    node.textContent = present + " of " + total + " here" + (w && w.teacherName ? " · " + w.teacherName + " teaching" : "") +
+      (state.jc.term && state.jc.term.classRoom ? " · " + state.jc.term.classRoom : "");
+  }
+
+  /** The big round present toggle: flips at once, the server confirms (or it flips back with a message). */
+  function jcToggle(type, id, name, week, on, enabled) {
+    const b = el("button", "jc-att");
+    b.type = "button";
+    b.setAttribute("aria-pressed", on ? "true" : "false");
+    b.setAttribute("aria-label", name + " present, week " + week);
+    b.appendChild(icon("check"));
+    b.disabled = !enabled;
+    b.addEventListener("click", async function () {
+      if (b.classList.contains("busy")) return;
+      const d = state.jc;
+      if (!d || !d.term) return;
+      const termId = d.term.id;
+      const next = b.getAttribute("aria-pressed") !== "true";
+      b.setAttribute("aria-pressed", next ? "true" : "false");
+      b.classList.add("busy");
+      jcLocalMark(type, week, id, next);
+      jcPending++;
+      const res = await api("jcSetAttendance", { token: token(), termId: termId, week: week, personType: type, personId: id, present: next });
+      jcPending--;
+      b.classList.remove("busy");
+      if (res.ok) {
+        jcQuietRefresh();
+        return;
+      }
+      b.setAttribute("aria-pressed", next ? "false" : "true");
+      jcLocalMark(type, week, id, !next);
+      if (handleSignedOut(res)) return;
+      if (res.error === "forbidden" && /is for elders/.test(res.message || "")) { leaveArea(res); return; }
+      toast(messageFor(res));
+    });
+    return b;
+  }
+
+  /** Keeps the local bundle in step with a tap, so the hero count and a re-render agree before the refresh lands. */
+  function jcLocalMark(type, week, id, on) {
+    const d = state.jc;
+    if (!d) return;
+    const map = d.attendance[type];
+    const list = (map[week] || []).filter(function (x) { return x !== id; });
+    if (on) list.push(id);
+    map[week] = list;
+    const lede = document.getElementById("jcAttLede");
+    if (lede && type === "student") jcAttLede(lede, list.length, d.students.length, jcFindWeek(week));
+    const kids = document.getElementById("jcKidsCount");
+    if (kids && type === "child") kids.textContent = list.length + " of " + d.children.length + " kids in";
+  }
+
+  /* ---- Students ---- */
+
+  function jcStudentsPane(d) {
+    if (!d.term) return { hero: jcHero("Students", "Who’s in the ", "room.", "", "No term yet."), nodes: [jcNoTerm()] };
+    const complete = d.students.filter(function (s) { return s.complete; }).length;
+    const hero = jcHero("Students · " + d.term.name, "Who’s in the ", "room.", "",
+      plural(d.students.length, "student", "students") + " · " + complete + " with full contact info");
+    const nodes = [];
+    if (jcCan("students") && !jcFrozen()) nodes.push(jcBtnRow([actionBtn("btn sage sm", "Add student", function () { jcStudentForm(null); })]));
+    nodes.push(jcList(d.students.map(function (s) {
+      const pace = JC_PACE[s.pace] || JC_PACE.on_track;
+      const sub = [];
+      if (s.household) sub.push(s.household);
+      sub.push(s.attended + " of " + d.term.sessionsRequired + " classes");
+      if (s.children && s.children.length) sub.push(plural(s.children.length, "child", "children"));
+      const pills = [[pace[0], pace[1]]];
+      if (s.missing && s.missing.length) pills.push(["No " + s.missing.join(" or "), "pill sm amber"]);
+      else if (!s.complete && !s.missing) pills.push(["Contact incomplete", "pill sm amber"]);
+      if (s.source === "prospect") pills.push(["From Invite", "pill sm"]);
+      return jcRow({ name: s.name, tone: pace[2], sub: sub.join(" · "), pills: pills, onClick: function () { jcStudentSheet(s.id); } });
+    }), "No students yet. Mark someone “Committed” in Invite, or add a student here."));
+    return { hero: hero, nodes: nodes };
+  }
+
+  function jcStudentSheet(id) {
+    const s = (state.jc.students || []).filter(function (x) { return x.id === id; })[0];
+    if (!s) { closeSheet($("jcSheet")); return; }
+    const frozen = jcFrozen();
+    const nodes = [];
+    const pace = JC_PACE[s.pace] || JC_PACE.on_track;
+    const ctx = [s.household, s.attended + " of " + state.jc.term.sessionsRequired + " classes · " + pace[0]].filter(Boolean).join(" · ");
+    const contacts = jcContacts(s);
+    if (contacts) nodes.push(contacts);
+    if (s.missing && s.missing.length) nodes.push(el("p", "small muted", "Missing: " + s.missing.join(" and ") + "."));
+    if (s.pcProfile) nodes.push(el("p", "small muted", "Has a Planning Center profile."));
+    if (s.children) {
+      const kids = el("div", "jc-block");
+      kids.appendChild(el("p", "field-label", "Children"));
+      if (!s.children.length) kids.appendChild(el("p", "small muted", "None listed."));
+      s.children.forEach(function (c) {
+        kids.appendChild(jcRow({ name: c.name, sub: c.age ? "Age " + c.age : "", onClick: frozen ? null : function () { jcChildForm(s, c); } }));
+      });
+      if (!frozen && jcCan("students")) kids.appendChild(actionBtn("btn ghost sm", "Add child", function () { jcChildForm(s, null); }));
+      nodes.push(kids);
+    }
+    if (!frozen && jcCan("students")) {
+      nodes.push(jcBtnRow([actionBtn("btn sage sm", "Edit details", function () { jcStudentForm(s); }),
+        jcCan("interviews") ? actionBtn("btn ghost sm", "Interview", function () { jcInterviewSheet(s.id); }) : null]));
+      nodes.push(jcRemoveBtn("Remove from the term", "Remove " + s.name + "?",
+        "They come off this term’s student list, attendance and interviews. Their rows are kept, not erased.", "student", s.id));
+    }
+    jcSheet(s.name, ctx, nodes);
+  }
+
+  function jcStudentForm(s) {
+    const contact = jcCan("contact");
+    const form = jcForm([
+      { key: "name", label: "Name", value: s ? s.name : "", max: 80 },
+      contact ? { key: "phone", label: "Phone", type: "tel", value: s ? s.phone : "", max: 40 } : null,
+      contact ? { key: "email", label: "Email", type: "email", value: s ? s.email : "", max: 120 } : null,
+      contact ? { key: "household", label: "Household", value: s ? s.household : "", max: 80 } : null,
+      { key: "pcProfile", label: "Has a Planning Center profile", type: "check", value: s ? s.pcProfile : false }
+    ], s ? "Save" : "Add student", function (v) {
+      const payload = { name: v.name, pcProfile: v.pcProfile };
+      if (contact) { payload.phone = v.phone; payload.email = v.email; payload.household = v.household; }
+      if (s) payload.id = s.id;
+      return jcSave("jcSaveStudent", payload, function (res) { jcStudentSheet(res.studentId || (s && s.id)); });
+    });
+    jcSheet(s ? "Edit " + s.name : "Add a student", s ? "" : "To " + state.jc.term.name + ".", [form]);
+  }
+
+  function jcChildForm(s, c) {
+    const nodes = [jcForm([
+      { key: "name", label: "Child’s name", value: c ? c.name : "", max: 80 },
+      { key: "age", label: "Age", value: c ? c.age : "", max: 12 }
+    ], c ? "Save" : "Add child", function (v) {
+      const payload = { name: v.name, age: v.age };
+      if (c) payload.id = c.id; else payload.studentId = s.id;
+      return jcSave("jcSaveChild", payload, function () { jcStudentSheet(s.id); });
+    })];
+    if (c) nodes.push(jcRemoveBtn("Remove child", "Remove " + c.name + "?", "They come off the childcare list.", "child", c.id,
+      function () { jcStudentSheet(s.id); }));
+    jcSheet(c ? c.name : "Add a child", s.name + "’s family", nodes);
+  }
+
+  /* ---- Interviews ---- */
+
+  function jcInterviewsPane(d) {
+    if (!d.term) return { hero: jcHero("Pastoral interviews", "Almost ", "home.", "", "No term yet."), nodes: [jcNoTerm()] };
+    const s = d.dashboard || {};
+    const hero = jcHero("Pastoral interviews · " + d.term.name, "Almost ", "home.", "",
+      (s.ready || 0) + " ready · " + plural(s.interviewsScheduled || 0, "interview", "interviews") + " booked · " +
+      (s.questionnairesIn || 0) + " of " + d.students.length + " questionnaires in");
+    const order = { ready: 0, scheduled: 1, undecided: 2, needs_sessions: 3, needs_interview_date: 4, needs_questionnaire: 5, not_joining: 6 };
+    const list = d.students.slice().sort(function (a, b) {
+      return (order[a.interviewStatus] - order[b.interviewStatus]) || (a.daysOut === null ? 1 : b.daysOut === null ? -1 : a.daysOut - b.daysOut);
+    });
+    const nodes = [jcList(list.map(function (st) {
+      const sub = [];
+      if (st.interviewDate) {
+        const when = st.daysOut === 0 ? "today" : st.daysOut > 0 ? "in " + plural(st.daysOut, "day", "days") : plural(-st.daysOut, "day", "days") + " ago";
+        sub.push(fmtDay(st.interviewDate) + (st.interviewTime ? " " + fmtTime(st.interviewTime) : "") + " · " + when);
+      } else sub.push("No interview yet");
+      if (st.interviewElderName) sub.push(st.interviewElderName);
+      const tone = st.interviewStatus === "ready" ? "committed" : st.interviewStatus === "scheduled" || st.interviewStatus === "undecided" ? "reached" : "none";
+      return jcRow({ name: st.name, tone: tone, sub: sub.join(" · "),
+        pills: [[st.interviewStatusLabel, JC_INTERVIEW[st.interviewStatus] || "pill sm"], st.questionnaireReceived ? ["Questionnaire in", "pill sm ok"] : null],
+        onClick: function () { jcInterviewSheet(st.id); } });
+    }), "No students yet.")];
+    return { hero: hero, nodes: nodes };
+  }
+
+  function jcInterviewSheet(id) {
+    const s = (state.jc.students || []).filter(function (x) { return x.id === id; })[0];
+    if (!s) { closeSheet($("jcSheet")); return; }
+    const pace = JC_PACE[s.pace] || JC_PACE.on_track;
+    const ctx = s.interviewStatusLabel + " · " + s.attended + " of " + state.jc.term.sessionsRequired + " classes (" + pace[0].toLowerCase() + ")";
+    if (jcFrozen()) { jcSheet(s.name, ctx, [el("p", "small muted", "This term is archived, so it’s read-only.")]); return; }
+    const elders = [["", "Not assigned"]].concat((state.jc.elders || []).map(function (e) { return [e.id, e.name]; }));
+    if (s.interviewElderId && !elders.some(function (e) { return e[0] === s.interviewElderId; })) elders.push([s.interviewElderId, s.interviewElderName || "Former elder"]);
+    const bg = [["", "Not recorded"]].concat(Object.keys(JC_BG).filter(Boolean).map(function (k) { return [k, JC_BG[k][0]]; }));
+    const form = jcForm([
+      { key: "questionnaireReceived", label: "Questionnaire received", type: "check", value: s.questionnaireReceived },
+      { key: "questionnaireDate", label: "Questionnaire came in", type: "date", value: s.questionnaireDate, hint: "Ticking the box fills in today if this is empty." },
+      { key: "bgStatus", label: "Background check", type: "select", value: s.bgStatus, options: bg },
+      { key: "bgDate", label: "Background check date", type: "date", value: s.bgDate },
+      { key: "interviewElderId", label: "Interviewing elder", type: "select", value: s.interviewElderId, options: elders },
+      { key: "interviewDate", label: "Interview date", type: "date", value: s.interviewDate },
+      { key: "interviewTime", label: "Time", type: "time", value: s.interviewTime },
+      { key: "interviewLocation", label: "Where", value: s.interviewLocation, max: 80 },
+      { key: "joining", label: "Joining?", type: "select", value: s.joining, options: JC_JOINING },
+      { key: "notes", label: "Notes", type: "textarea", value: s.notes, max: 300, hint: "Light notes only (scheduling, follow-ups). No pastoral care details here." }
+    ], "Save", function (v) {
+      const payload = Object.assign({ id: s.id }, v);
+      return jcSave("jcSaveInterview", payload);
+    });
+    jcSheet(s.name, ctx, [form]);
+  }
+
+  /* ---- Childcare ---- */
+
+  function jcChildcarePane(d) {
+    if (!d.term) return { hero: jcHero("Childcare", "Little ones, ", "loved.", "", "No term yet."), nodes: [jcNoTerm()] };
+    const cc = (d.dashboard && d.dashboard.childcare) || { unstaffed: [], notCleared: [], unconfirmed: [] };
+    const hero = jcHero("Childcare · " + (d.term.childcareRoom || "Room not set"), "Little ones, ", "loved.", "",
+      plural(d.children.length, "child", "children") + " · " + plural(d.volunteers.length, "volunteer", "volunteers") + " on the roster");
+    const nodes = [];
+    const warn = [];
+    if (cc.unstaffed.length) warn.push("No volunteers yet for week " + cc.unstaffed.join(", ") + ".");
+    cc.notCleared.forEach(function (x) {
+      warn.push("Week " + x.week + ": " + x.name + (x.match === "unmatched" ? " isn’t on the volunteer roster, so their background check can’t be looked up." : " doesn’t have a cleared background check."));
+    });
+    if (warn.length) {
+      const h = el("div", "hintcard warn");
+      h.appendChild(icon("warn"));
+      const t = el("span", "");
+      warn.forEach(function (line, i) { if (i) t.appendChild(el("br")); t.appendChild(document.createTextNode(line)); });
+      h.appendChild(t);
+      nodes.push(h);
+    }
+    nodes.push(jcLabel("Schedule"));
+    const list = el("div", "card list-card jc-weeks");
+    (d.childcare || []).forEach(function (c) {
+      const can = jcCan("childcare") && !jcFrozen();
+      const row = el(can ? "button" : "div", "jc-week" + (c.status === "this_week" ? " now" : ""));
+      if (can) { row.type = "button"; row.addEventListener("click", function () { jcChildcareSheet(c.week); }); }
+      const top = el("span", "jc-week-top");
+      top.appendChild(el("span", "jc-chno", "Week " + c.week));
+      top.appendChild(el("span", "jc-chtitle", " · " + fmtDay(c.date) + (c.room ? " · " + c.room : "")));
+      row.appendChild(top);
+      const pills = el("span", "pills");
+      if (!c.volunteers.length) pills.appendChild(el("span", c.status === "done" ? "pill sm" : "pill sm danger", "No volunteers"));
+      c.volunteers.forEach(function (v) {
+        const cls = v.match === "cleared" ? "pill sm ok" : v.match === "not_cleared" ? "pill sm amber" : "pill sm danger";
+        pills.appendChild(el("span", cls, v.name + (v.match === "cleared" ? "" : v.match === "not_cleared" ? " · check " + (JC_BG[v.bgStatus] || JC_BG[""])[0].toLowerCase() : " · not on roster")));
+      });
+      if (c.volunteers.length) pills.appendChild(el("span", c.confirmed ? "pill sm ok" : "pill sm", c.confirmed ? "Confirmed" : "Not confirmed"));
+      row.appendChild(pills);
+      const sub = [];
+      if (c.status === "done" || c.kidsIn) sub.push(plural(c.kidsIn, "kid", "kids") + " in");
+      if (c.notes) sub.push(c.notes);
+      if (sub.length) row.appendChild(el("span", "sub", sub.join(" · ")));
+      list.appendChild(row);
+    });
+    nodes.push(list);
+
+    // Kids in, for one week
+    const n = state.jcCcWeek && jcFindWeek(state.jcCcWeek) ? state.jcCcWeek : d.currentWeek;
+    const marked = {};
+    (d.attendance.child[n] || []).forEach(function (id) { marked[id] = true; });
+    const kidsHead = el("div", "row between jc-kids-head");
+    kidsHead.appendChild(jcLabel("Kids in · week " + n));
+    const count = el("span", "small muted", (d.attendance.child[n] || []).length + " of " + d.children.length + " kids in");
+    count.id = "jcKidsCount";
+    kidsHead.appendChild(count);
+    nodes.push(kidsHead);
+    nodes.push(jcWeekPicker(n, function (k) { state.jcCcWeek = k; jcRender(); }));
+    const canMark = jcCan("childcare") && !jcFrozen();
+    nodes.push(jcList(d.children.map(function (c) {
+      return jcRow({ name: c.name, sub: [c.age ? "Age " + c.age : "", c.parentName].filter(Boolean).join(" · "),
+        trail: jcToggle("child", c.id, c.name, n, !!marked[c.id], canMark) });
+    }), "No children listed. Add them from a student’s card in Students."));
+
+    // Volunteer roster (background checks)
+    nodes.push(jcLabel("Volunteers"));
+    if (jcCan("childcare")) nodes.push(jcBtnRow([actionBtn("btn sage sm", "Add volunteer", function () { jcVolunteerForm(null); })]));
+    nodes.push(jcList(d.volunteers.map(function (v) {
+      const bg = JC_BG[v.bgStatus] || JC_BG[""];
+      return jcRow({ name: v.name, tone: v.cleared ? "committed" : "reached",
+        sub: "Background check" + (v.bgDate ? " · " + fmtDay(v.bgDate) : ""), pills: [[bg[0], bg[1]]],
+        onClick: jcCan("childcare") ? function () { jcVolunteerForm(v); } : null });
+    }), "No volunteers yet. Add them so the schedule can look up their background checks."));
+    return { hero: hero, nodes: nodes };
+  }
+
+  function jcChildcareSheet(week) {
+    const c = (state.jc.childcare || []).filter(function (x) { return x.week === week; })[0];
+    if (!c) return;
+    const dl = el("datalist");
+    dl.id = "jcVolNames";
+    (state.jc.volunteers || []).forEach(function (v) { const o = el("option"); o.value = v.name; dl.appendChild(o); });
+    const names = c.volunteers.map(function (v) { return v.name; });
+    const form = jcForm([
+      { key: "v1", label: "Volunteer 1", value: names[0] || "", max: 80, list: "jcVolNames" },
+      { key: "v2", label: "Volunteer 2", value: names[1] || "", max: 80, list: "jcVolNames" },
+      { key: "v3", label: "Volunteer 3", value: names[2] || "", max: 80, list: "jcVolNames",
+        hint: "Pick from the roster so the background check is looked up. Names not on the roster get a warning." },
+      { key: "room", label: "Room", value: c.room, max: 40 },
+      { key: "confirmed", label: "Volunteers confirmed", type: "check", value: c.confirmed },
+      { key: "notes", label: "Notes", type: "textarea", value: c.notes, max: 300 }
+    ], "Save week", function (v) {
+      return jcSave("jcSaveChildcare", { termId: state.jc.term.id, week: week, volunteers: [v.v1, v.v2, v.v3].filter(Boolean),
+        room: v.room, confirmed: v.confirmed, notes: v.notes });
+    });
+    jcSheet("Childcare · week " + week, fmtDay(c.date), [dl, form]);
+  }
+
+  function jcVolunteerForm(v) {
+    const contact = jcCan("contact");
+    const nodes = [];
+    if (v) { const c = jcContacts(v); if (c) nodes.push(c); }
+    const bg = Object.keys(JC_BG).filter(Boolean).map(function (k) { return [k, JC_BG[k][0]]; });
+    nodes.push(jcForm([
+      { key: "name", label: "Name", value: v ? v.name : "", max: 80, hint: "Use the same name as on the childcare schedule." },
+      contact ? { key: "phone", label: "Phone", type: "tel", value: v ? v.phone : "", max: 40 } : null,
+      contact ? { key: "email", label: "Email", type: "email", value: v ? v.email : "", max: 120 } : null,
+      { key: "bgStatus", label: "Background check", type: "select", value: v ? v.bgStatus || "not_started" : "not_started", options: bg },
+      { key: "bgDate", label: "Background check date", type: "date", value: v ? v.bgDate : "" }
+    ], v ? "Save" : "Add volunteer", function (x) {
+      const payload = { name: x.name, bgStatus: x.bgStatus, bgDate: x.bgDate };
+      if (contact) { payload.phone = x.phone; payload.email = x.email; }
+      if (v) payload.id = v.id;
+      return jcSave("jcSaveVolunteer", payload);
+    }));
+    if (v) nodes.push(jcRemoveBtn("Remove volunteer", "Remove " + v.name + "?", "They come off the roster. Weeks that list them will warn until someone else is picked.", "volunteer", v.id));
+    jcSheet(v ? v.name : "Add a volunteer", "", nodes);
+  }
+
   /* ---------------- bottom sheets ---------------- */
 
   const sheetFocusStack = [];
@@ -4994,7 +7167,7 @@
   let confirmBusy = false;
   // Content sheets (one at a time) + the confirm sheet that can stack on top of them.
   const CONTENT_SHEETS = ["personSheet", "designSheet", "eventSheet", "projectSheet", "taskSheet",
-    "cgGroupSheet", "cgMemberSheet", "cgGuestSheet", "cgGuideSheet", "cgPickerSheet"];
+    "cgGroupSheet", "cgMemberSheet", "cgGuestSheet", "cgGuideSheet", "cgPickerSheet", "jcSheet"];
 
   CONTENT_SHEETS.concat(["confirmSheet"]).forEach(function (id) { $(id).tabIndex = -1; });
 
@@ -5138,7 +7311,8 @@
   if (typeof APP_NAME === "string" && APP_NAME) document.title = APP_NAME;
 
   async function boot() {
-    // ?mock=1&screen=code|home|projects|project|updates|me|people|design|calendar|groups|group|guide|guidepage|groups-admin
+    // ?mock=1&screen=code|home|projects|project|updates|me|people|design|calendar|groups|mygroup|all-groups|group|guide|
+    // guidepage|groups-admin
     // jumps straight to a screen for visual checks (&screen=project opens the "Christmas Eve service" fixture; &project=<id>
     // picks another; &screen=group opens "Northside" (&group=<id>); &screen=guidepage opens the first guide page (&page=<id>)).
     const screen = MOCK ? params.get("screen") : null;
@@ -5148,6 +7322,7 @@
       if (screen === "project") hash = "project/" + encodeURIComponent(params.get("project") || "mock-project-1");
       else if (screen === "group") hash = "group/" + encodeURIComponent(params.get("group") || "mock-group-1");
       else if (screen === "guidepage") hash = "guide/" + encodeURIComponent(params.get("page") || "mock-guide-1");
+      else if (screen === "journey") hash = "journey/" + encodeURIComponent(params.get("tab") || "dashboard");
       setHash(hash);
     }
     if (screen === "code") {

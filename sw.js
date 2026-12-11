@@ -10,7 +10,7 @@
    - On activate, every older trinity_hub_shell_* cache is deleted. */
 "use strict";
 
-const CACHE = "trinity_hub_shell_v2"; // v2: Part 2 (Community Groups) front end
+const CACHE = "trinity_hub_shell_v5"; // v5: Journey Class area; v4: security batch 1 (Me › Your devices, read-only group view, https links); v3: Community Groups tab bar + old-app look (Dec 11); v2: Part 2 front end
 const CACHE_PREFIX = "trinity_hub_shell_";
 
 // Needed for the app to open at all: install fails (and the old worker stays) if one of these can't be fetched.

@@ -244,6 +244,12 @@
         </div>
       </div>
 
+      <div class="card">
+        <p class="field-label">Your devices</p>
+        <p class="small muted">Phones and computers signed in as you. Sign out any you don’t recognize or no longer use.</p>
+        <ul class="devices" id="meDevices"></ul>
+      </div>
+
       <a class="card linkrow" href="#people" id="peopleLink" hidden>
         <span class="tile sm"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-people"/></svg></span>
         <span class="grow">
@@ -334,24 +340,41 @@
       </div>
     </section>
 
-    <!-- Part 2: Community Groups (elder, group_leader — the server checks every call; "My group" = explicit membership) -->
-    <section id="viewGroups" class="stack" hidden>
+    <!-- Part 2: Community Groups (elder, group_leader — the server checks every call; "My group" = explicit membership).
+         Inside the area the hub tab bar is swapped for the Community Groups tab bar (#cgTabbar), like the old leaders app. -->
+    <!-- Community Groups Home (the old app's Home). Route: #groups -->
+    <section id="viewGroups" class="stack cg" hidden>
       <div class="titlebar">
-        <a class="icon-btn" href="#home" aria-label="Back to Home"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
-        <h2>Community Groups</h2>
-        <a class="btn ghost sm" href="#groups-admin" id="cgAdminLink" hidden>Admin</a>
+        <a class="cg-exit" href="#home" aria-label="Back to Trinity Hub">
+          <span class="icon-btn" aria-hidden="true"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></span>
+          <span class="eyebrow">Trinity Hub</span>
+        </a>
       </div>
-      <div class="stack" id="cgOvSkel" aria-busy="true" aria-label="Loading groups">
-        <div class="card brand skel-card on-brand"><span class="skel w40"></span><span class="skel h32 w80"></span><span class="skel w60"></span></div>
-        <div class="proj skel-card"><span class="skel w60"></span><span class="skel w40"></span></div>
+      <div class="stack" id="cgOvSkel" aria-busy="true" aria-label="Loading Community Groups">
+        <div class="card skel-card"><span class="skel w40"></span><span class="skel h32 w80"></span><span class="skel w60"></span></div>
+        <div class="card brand skel-card on-brand"><span class="skel w40"></span><span class="skel w80"></span><span class="skel w60"></span></div>
       </div>
-      <div class="stack" id="cgOvBody" hidden></div>
+      <div class="stack cg-home" id="cgOvBody" hidden></div>
     </section>
 
-    <!-- One group. Route: #group/{id}. Eyebrow: "My group" (member) or "Admin view" (elder, not a member). -->
-    <section id="viewGroup" class="stack" hidden>
+    <!-- Every group, admin view (elders). Route: #all-groups. The "Groups" tab for an elder who is in no group. -->
+    <section id="viewCgAll" class="stack cg" hidden>
       <div class="titlebar">
         <a class="icon-btn" href="#groups" aria-label="Back to Community Groups"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
+        <h2>All groups</h2>
+      </div>
+      <div class="stack" id="cgAllSkel" aria-busy="true" aria-label="Loading groups">
+        <div class="card skel-card"><span class="skel w40"></span><span class="skel h32 w60"></span><span class="skel w80"></span></div>
+        <div class="card skel-card"><span class="skel w40"></span><span class="skel h32 w60"></span><span class="skel w80"></span></div>
+      </div>
+      <div class="stack cg-home" id="cgAllBody" hidden></div>
+    </section>
+
+    <!-- One group. Routes: #group/{id}, and #mygroup (the My group tab; resolves to the caller's own group, never someone
+         else's). Eyebrow: "My group" (member) or "Admin view" (elder, not a member). -->
+    <section id="viewGroup" class="stack cg" hidden>
+      <div class="titlebar">
+        <a class="icon-btn" href="#groups" id="cgGrBack" aria-label="Back to Community Groups"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
         <h2 class="ellip" id="cgGrTitle">Group</h2>
       </div>
       <div class="stack" id="cgGrSkel" aria-busy="true" aria-label="Loading group">
@@ -360,10 +383,10 @@
       </div>
       <div id="cgGrMsg" hidden></div>
       <div class="stack" id="cgGrBody" hidden>
-        <div class="card brand proj-head">
+        <div class="card brand cg-grhead">
           <div class="row between ph-top">
             <p class="eyebrow" id="cgGrEyebrow"></p>
-            <button class="btn on-brand sm" type="button" id="cgGrEdit" hidden><span class="btn-label">Edit</span></button>
+            <button class="btn white sm" type="button" id="cgGrEdit" hidden><span class="btn-label">Edit</span></button>
           </div>
           <h2 id="cgGrName"></h2>
           <p class="ph-sub" id="cgGrSub"></p>
@@ -374,13 +397,13 @@
           <button type="button" data-v="people" aria-pressed="true">People</button>
           <button type="button" data-v="guests" aria-pressed="false">New guests</button>
         </div>
+        <button class="btn primary block" type="button" id="cgGrAdd"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span class="btn-label">Add people</span></button>
         <div class="stack" id="cgGrList"></div>
-        <button class="btn sage block" type="button" id="cgGrAdd"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span class="btn-label">Add people</span></button>
       </div>
     </section>
 
     <!-- Guide library + materials (read-only reading; elders edit). Routes: #guide and #guide/{id} -->
-    <section id="viewGuide" class="stack" hidden>
+    <section id="viewGuide" class="stack cg" hidden>
       <div class="titlebar">
         <a class="icon-btn" href="#groups" aria-label="Back to Community Groups"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
         <h2>Guide</h2>
@@ -392,7 +415,7 @@
       <div class="stack" id="cgGuideBody" hidden></div>
     </section>
 
-    <section id="viewGuidePage" class="stack" hidden>
+    <section id="viewGuidePage" class="stack cg" hidden>
       <div class="titlebar">
         <a class="icon-btn" href="#guide" aria-label="Back to the Guide"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
         <h2 class="ellip" id="cgPageTitle">Guide</h2>
@@ -401,11 +424,11 @@
       <div class="card skel-card" id="cgPageSkel" aria-busy="true" aria-label="Loading page">
         <span class="skel h32 w80"></span><span class="skel w60"></span><span class="skel w80"></span><span class="skel w40"></span>
       </div>
-      <article class="card cg-page" id="cgPageBody" hidden></article>
+      <article class="cg-page" id="cgPageBody" hidden></article>
     </section>
 
     <!-- Elder admin: groups (add / edit / archive), team assignments, all new guests -->
-    <section id="viewGroupsAdmin" class="stack" hidden>
+    <section id="viewGroupsAdmin" class="stack cg" hidden>
       <div class="titlebar">
         <a class="icon-btn" href="#groups" aria-label="Back to Community Groups"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
         <h2>Groups admin</h2>
@@ -422,6 +445,28 @@
       </div>
       <div class="stack" id="cgAdmBody" hidden></div>
     </section>
+
+    <!-- Journey Class (elders; every call is checked on the server). Route: #journey/{tab}, tab = invite | dashboard |
+         schedule | attendance | students | interviews | childcare. Each tab: brand hero card, the tab pills, then the list.
+         The body is drawn by app.js with createElement / textContent only. -->
+    <section id="viewJourney" class="stack jc" hidden>
+      <div class="titlebar">
+        <a class="icon-btn" href="#home" aria-label="Back to Home"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
+        <h2>Journey Class</h2>
+      </div>
+      <div class="hintcard warn" id="jcDemo" role="status" hidden>
+        <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-warn"/></svg>
+        <span><b>Demo data.</b> Everyone in Journey Class right now is made up (“Demo Student One” and so on) to show how it works. No real people until the hub moves to the church’s own address.</span>
+      </div>
+      <div class="stack" id="jcSkel" aria-busy="true" aria-label="Loading Journey Class">
+        <div class="card brand skel-card on-brand"><span class="skel w40"></span><span class="skel h32 w80"></span><span class="skel w60"></span></div>
+        <div class="card list-card skel-card">
+          <div class="row skel-row"><span class="skel round40"></span><span class="grow skel-lines"><span class="skel w60"></span><span class="skel w40"></span></span></div>
+          <div class="row skel-row"><span class="skel round40"></span><span class="grow skel-lines"><span class="skel w80"></span><span class="skel w40"></span></span></div>
+        </div>
+      </div>
+      <div class="stack" id="jcBody" hidden></div>
+    </section>
   </main>
 </div>
 
@@ -431,6 +476,17 @@
   <a href="#projects" data-tab="projects" data-area="projects" hidden><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-projects"/></svg>Projects</a>
   <a href="#updates" data-tab="updates" data-area="updates" hidden><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-updates"/></svg>Updates</a>
   <a href="#me" data-tab="me"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-me"/></svg>Me</a>
+</nav>
+
+<!-- Community Groups tab bar (the old leaders app's bar, minus Lessons). Shown instead of the hub tab bar on Community
+     Groups screens only, so there is never more than one bottom bar. The glow slides under the current tab. The second
+     tab is "My group" (your own group, or an empty state), or "Groups" (all groups, admin view) for an elder in no group. -->
+<nav class="tabbar cg-tabbar" id="cgTabbar" aria-label="Community Groups" hidden>
+  <span class="cg-glow" id="cgGlow" aria-hidden="true"></span>
+  <a href="#groups" data-cgtab="home"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-home"/></svg><span>Home</span></a>
+  <a href="#mygroup" data-cgtab="group" id="cgTabGroup"><svg class="ico" aria-hidden="true" focusable="false"><use id="cgTabGroupIcon" href="#i-group"/></svg><span id="cgTabGroupLabel">My group</span><span class="cg-badge" id="cgTabBadge" aria-hidden="true" hidden></span></a>
+  <a href="#guide" data-cgtab="guide"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-guide"/></svg><span>Guide</span></a>
+  <a href="#groups-admin" data-cgtab="admin" id="cgTabAdmin" hidden><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-gear"/></svg><span>Admin</span></a>
 </nav>
 
 <!-- Bottom sheets -->
@@ -499,7 +555,7 @@
     <label class="field"><span>File links</span>
       <textarea class="input links" id="dfLinks" name="fileLinks" rows="3" maxlength="2000" autocapitalize="off"
                 autocorrect="off" spellcheck="false" placeholder="https://drive.google.com/…"></textarea>
-      <small class="hint">One Drive or web link per line. No uploads.</small>
+      <small class="hint">One Drive or web link per line, starting with https://. No uploads.</small>
     </label>
     <label class="field" id="dfStatusField" hidden><span>Status</span>
       <select class="input" id="dfStatus" name="status">
@@ -770,7 +826,7 @@
       <label class="field"><span>Note</span>
         <input class="input" id="cgdNote" name="note" type="text" maxlength="200" autocomplete="off">
       </label>
-      <label class="check"><input type="checkbox" id="cgdFeatured"> Feature on the Community Groups screen</label>
+      <label class="check"><input type="checkbox" id="cgdFeatured"> Show as “New this week” on Community Groups Home</label>
     </div>
     <p class="err" id="cgdErr" role="alert"></p>
     <button class="btn primary block" type="submit" id="cgdSave"><span class="btn-label">Save</span></button>
@@ -792,6 +848,17 @@
     <input class="input" id="cgpSearch" type="search" autocomplete="off" placeholder="Search families and people">
   </label>
   <div class="card list-card cg-pick" id="cgpList"></div>
+</section>
+
+<!-- Journey Class: one sheet for every Journey form and detail view (contents built by app.js with createElement) -->
+<section class="sheet" id="jcSheet" role="dialog" aria-modal="true" aria-labelledby="jcSheetTitle" hidden>
+  <div class="grab" aria-hidden="true"></div>
+  <div class="row between sheet-head">
+    <h2 id="jcSheetTitle">Journey Class</h2>
+    <button class="btn ghost sm" type="button" data-close>Close</button>
+  </div>
+  <p class="small muted sheet-context" id="jcSheetContext" hidden></p>
+  <div id="jcSheetBody"></div>
 </section>
 
 <section class="sheet confirm" id="confirmSheet" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmText" hidden>
@@ -828,6 +895,11 @@
   <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="3"/><path d="M10.5 18.5h3"/></symbol>
   <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+  <!-- Community Groups tab icons (paths from the old leaders app, docs/cg-reference/) -->
+  <symbol id="i-group" viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3.2"/><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5"/><circle cx="16.8" cy="9.5" r="2.5"/><path d="M15.8 14.2c2.3.1 4 1.6 4.6 4.3"/></symbol>
+  <symbol id="i-guide" viewBox="0 0 24 24"><path d="M6 3.5h9l3 3V20a.5.5 0 0 1-.5.5h-11A.5.5 0 0 1 6 20z"/><path d="M9 10h6M9 13.5h6M9 17h3.5"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M4.2 6.2l2.1 2.1M17.7 15.7l2.1 2.1M2.5 12h3M18.5 12h3M4.2 17.8l2.1-2.1M17.7 8.3l2.1-2.1"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M7 3.5h7l4 4V20a.5.5 0 0 1-.5.5h-10.5a.5.5 0 0 1-.5-.5V4a.5.5 0 0 1 .5-.5z"/><path d="M14 3.5V8h4"/></symbol>
   <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.5 3.3-5.5 6.5-5.5s5.7 2 6.5 5.5"/><path d="M15.5 4.8a3.5 3.5 0 0 1 0 6.4"/><path d="M17.5 14.8c2 .7 3.4 2.4 4 5.2"/></symbol>
 </svg>
 </body>

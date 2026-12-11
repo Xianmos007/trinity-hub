@@ -512,6 +512,178 @@ textarea.input.cg-body-input{min-height:220px;font-size:0.9375rem}
 .cg-adm-acts{margin-top:2px}
 .cg-assign{margin:4px 0 8px}
 
+/* ================= Community Groups: the old leaders app's tab bar and look (Dec 11) ================= */
+/* Values copied from docs/cg-reference/cg-leaders-index.html; every rule is scoped to Community Groups (.cg screens,
+   .cg-* classes, #cgTabbar), so the rest of the hub is not restyled. The tokens (colours, radii, shadows, easing) are
+   the hub's, which already match the old app's. */
+
+/* tab bar: shown instead of the hub bar on Community Groups screens; the glow slides under the current tab */
+.cg-tabbar a{position:relative;z-index:1}
+.cg-tabbar a[aria-current=page]{background:transparent}
+.cg-glow{position:absolute;left:0;top:8px;bottom:8px;width:0;border-radius:999px;background:var(--sage2);opacity:0;pointer-events:none;z-index:0;transition:transform .35s var(--ease-out),width .35s var(--ease-out)}
+.cg-glow.still{transition:none}
+.cg-badge{position:absolute;top:4px;left:calc(50% + 6px);min-width:18px;height:18px;border-radius:9px;background:var(--danger);color:var(--card);font:700 0.6875rem/18px var(--sans);padding:0 5px;text-align:center;font-variant-numeric:tabular-nums}
+
+/* lift-in (old app): cards rise as they enter the screen */
+.cg-lift{opacity:0;transform:translateY(14px);transition:opacity .5s var(--ease-out),transform .6s var(--ease-out)}
+.cg-lift.in{opacity:1;transform:none}
+
+/* Home: welcome, your group, from the Guide, new this week, admin */
+.cg-home>*+*{margin-top:16px}
+.cg-exit{display:inline-flex;align-items:center;gap:10px;min-height:44px;color:var(--ink);text-decoration:none}
+.cg-exit:active .icon-btn{transform:scale(.94)}
+.card.cg-welcome{padding:32px 24px}
+.cg-welcome h1{font-size:clamp(2.125rem,9vw,2.75rem);line-height:1.05;margin-top:8px;overflow-wrap:anywhere}
+.cg-welcome h1 em{font-style:normal;color:var(--accent)}
+.cg-welcome .muted{margin-top:12px}
+.card.cg-card,.card.cg-guidecard,.card.cg-feature{padding:24px}
+.cg-card-top{align-items:flex-start}
+.cg-card-title{font-size:1.5rem;line-height:1.2;margin-top:4px;overflow-wrap:anywhere}
+.cg-card-sub{margin-top:8px}
+.tile.cg-tile{width:48px;height:48px;border-radius:14px}
+.tile.cg-tile .ico{width:24px;height:24px}
+.cg .card.brand .tile{background:rgba(255,255,255,.16);color:#fff}
+.cg .card.brand .muted{color:var(--on-brand)}
+.cg-guide-top{align-items:flex-start}
+.cg-guide-title{font-size:1.625rem;line-height:1.2;margin-top:4px;overflow-wrap:anywhere}
+.cg-guide-sub{margin-top:4px}
+.cg-guide-foot{margin-top:24px;flex-wrap:wrap}
+.btn.white{background:#fff;color:#1d4a3f}
+a.card.cg-feature{display:block}
+.cg-feature-title{font-size:1.375rem;line-height:1.25;margin-top:8px;overflow-wrap:anywhere}
+.cg-feature-note{margin-top:8px}
+.cg-feature-go{margin-top:16px}
+.cg-rowcard{display:flex;align-items:center;gap:12px;color:var(--ink);text-decoration:none;transition:transform .18s var(--ease)}
+a.cg-rowcard:active{transform:scale(.98)}
+
+/* stat blocks (Committed / Reached out / New guests) */
+.cg-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:16px}
+.cg-stat{background:var(--sage2);border-radius:16px;padding:12px;min-width:0}
+.cg-stat b{display:block;font:600 1.75rem/1.1 var(--serif);font-variant-numeric:tabular-nums}
+.cg-stat span{display:block;font-size:0.8125rem;line-height:1.3;color:var(--muted)}
+
+/* group header: team by role */
+.cg-grhead h2{margin:6px 0 4px;font-size:2rem;line-height:1.1;overflow-wrap:anywhere}
+.cg-grhead .cg-team{display:grid;gap:12px;margin:16px 0 12px}
+.cg-role .eyebrow{margin-bottom:8px}
+.cg-who{display:flex;flex-wrap:wrap;gap:8px}
+.cg-none{color:var(--on-brand)}
+.card.brand.cg-grhead .chip .ini{background:#fff;color:#1d4a3f}
+
+/* list items (families, guests, guide, materials, admin groups) */
+.label.amber{color:var(--amber-label)}
+.cg-item{display:block;background:var(--card);border-radius:20px;box-shadow:var(--sh-1);overflow:hidden;color:var(--ink);text-decoration:none;transition:box-shadow .25s var(--ease),transform .18s var(--ease)}
+.cg-item.open{box-shadow:var(--sh-2)}
+.cg-item-head{width:100%;border:0;background:none;text-align:left;display:flex;align-items:center;gap:12px;padding:12px 16px;min-height:64px;color:var(--ink);font:inherit;text-decoration:none}
+a.cg-item:active,button.cg-item-head:active{transform:scale(.99)}
+.cg-item-head.cg-static{cursor:default;align-items:flex-start}
+.cg-item-head .name{overflow-wrap:anywhere}
+.cg-item .chev{flex:none;transition:transform .25s var(--ease)}
+button.cg-item-head .chev{transform:rotate(90deg)}
+.cg-item.open button.cg-item-head .chev{transform:rotate(-90deg)}
+.cg-item-body{padding:0 16px 16px}
+.cg-item.open .cg-item-body{animation:cgfade .25s var(--ease)}
+@keyframes cgfade{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+.cg-item-foot{margin-top:8px;gap:8px}
+.cg-item-edit{display:flex;justify-content:flex-end;padding:0 16px 12px}
+.cg-item .cg-people{margin:0 0 16px}
+.cg-kid{font-weight:500}
+.cg-empty-line{background:var(--card);border-radius:20px;padding:16px 24px;text-align:center;color:var(--muted);font-size:0.9375rem;box-shadow:var(--sh-1)}
+.cg-section{display:block;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--brand-ink)}
+.cg-guest-note{display:block;margin-top:4px;overflow-wrap:anywhere}
+.cg-item .cg-guest-contact{display:block;margin-top:4px;font-size:0.9375rem}
+.cg-guest-contact a{display:inline-flex;align-items:center;min-height:32px}
+.cg-mat .btn{flex:none;align-self:center}
+.cg-mat .pill{margin-top:4px}
+.cg-needs{display:inline-flex}
+.cg-adm-btns{display:grid;gap:4px;flex:none}
+.cg-adm-line{display:block;margin-top:2px}
+
+/* status segment: the pressed option takes the status colour (committed / came = brand, reached = amber) */
+.ini.cg-st-committed{background:var(--brand);color:#fff}
+.ini.cg-st-reached{background:var(--amber-bg);color:var(--amber)}
+.ini.cg-st-none{background:var(--grey-bg);color:var(--grey)}
+.cg-seg-status button{min-height:44px;font-size:0.875rem;padding:0 6px;line-height:1.2}
+.cg-seg-status button[aria-pressed=true][data-v=committed],.cg-seg-status button[aria-pressed=true][data-v=came]{background:var(--brand);color:#fff}
+.cg-seg-status button[aria-pressed=true][data-v=reached]{background:var(--amber-bg);color:var(--amber)}
+.cg-seg-status.busy{opacity:.7}
+
+/* guide page: reading layout (old app), no card */
+.cg-page{padding:8px 4px 0;overflow-wrap:anywhere}
+.cg-page .cg-page-title{font-size:2.25rem;line-height:1.1;margin-top:8px}
+.cg-page .cg-md{font-size:1.0625rem;line-height:1.65;margin-top:20px}
+.cg-page .cg-md h3{font-size:1.5rem;line-height:1.2;margin-top:28px}
+.cg-page .cg-md blockquote{border-left:0;background:var(--sage2);border-radius:18px;padding:16px 20px;font-style:italic}
+.cg-page-foot{margin-top:32px}
+:root[data-theme=dark] .cg-seg-status button[aria-pressed=true][data-v=committed],:root[data-theme=dark] .cg-seg-status button[aria-pressed=true][data-v=came]{background:var(--accent);color:#0d2a22}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .cg-seg-status button[aria-pressed=true][data-v=committed],:root:not([data-theme=light]) .cg-seg-status button[aria-pressed=true][data-v=came]{background:var(--accent);color:#0d2a22}}
+@media (prefers-reduced-motion:reduce){.cg-lift{opacity:1;transform:none}}
+@media (prefers-contrast:more){.cg-item,.cg-empty-line{box-shadow:0 0 0 1px var(--line)}.cg-stat{box-shadow:inset 0 0 0 1px var(--line)}}
+
+/* ================= Journey Class (#journey/{tab}): existing tokens and card styles only ================= */
+
+/* brand hero: eyebrow, big serif headline with one mint word, on-brand lede (same scale as the CG welcome) */
+.card.jc-hero{padding:28px 24px}
+.jc-hero h1{font-size:clamp(2rem,8.5vw,2.625rem);line-height:1.08;margin-top:8px;overflow-wrap:anywhere}
+.jc-hero h1 em{font-style:normal;color:var(--mint)}
+.jc-lede{margin-top:12px;font-size:0.9375rem;line-height:1.45;color:var(--on-brand)}
+/* internal tab pills: one sideways-scrolling row */
+.jc-tabs{display:flex;gap:6px;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;margin:0 -16px;padding:2px 16px 4px}
+.jc-tabs::-webkit-scrollbar{display:none}
+.jc-tab{flex:none;display:inline-flex;align-items:center;min-height:44px;padding:0 16px;border-radius:999px;background:var(--card);color:var(--ink2);font-weight:600;font-size:0.9375rem;text-decoration:none;box-shadow:var(--sh-1);transition:background-color .2s var(--ease),color .2s var(--ease)}
+.jc-tab[aria-current=page]{background:var(--brand);color:#fff}
+.pill.danger{background:var(--danger-bg);color:var(--danger)}
+.jc-actions{flex-wrap:wrap;gap:8px}
+.jc-seg{flex-wrap:wrap}
+.jc-seg button{font-size:0.875rem}
+.jc-row .pills{margin-top:4px;gap:4px}
+.jc-row .sub{overflow-wrap:anywhere}
+.jc-note{margin:0}
+/* stat cards that tap through to a tab */
+a.cg-stat{color:var(--ink);text-decoration:none;transition:transform .18s var(--ease)}
+a.cg-stat:active{transform:scale(.97)}
+.jc-stats{margin-top:0}
+.jc-links{padding:4px 0}
+.jc-links .linkrow+.linkrow{border-top:1px solid var(--line)}
+.jc-attn .pill{min-width:24px;justify-content:center;padding:2px 8px}
+/* week rows (Schedule, Childcare): chapter number up front */
+.jc-week{width:100%;display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:12px 0;min-height:64px;border:0;border-bottom:1px solid var(--line);background:none;text-align:left;color:var(--ink);font:inherit}
+.jc-week:last-child{border-bottom:0}
+.jc-week.now{box-shadow:inset 3px 0 0 var(--accent);padding-left:12px}
+.jc-week .pills{margin-top:2px;gap:4px}
+.jc-week .pill{white-space:normal;text-align:left}
+.jc-week-top{font:600 1.125rem/1.3 var(--serif);overflow-wrap:anywhere}
+.jc-chno{color:var(--brand-ink);font-variant-numeric:tabular-nums}
+.jc-chtitle{color:var(--ink)}
+.jc-announce{font-size:0.875rem;line-height:1.45;color:var(--ink2);white-space:pre-line;overflow-wrap:anywhere}
+.jc-term .row{margin-top:12px}
+.jc-term .small{margin-top:4px}
+/* week picker: round buttons, the current week ringed */
+.jc-weekpick{display:flex;gap:8px;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;margin:0 -16px;padding:2px 16px 4px}
+.jc-weekpick::-webkit-scrollbar{display:none}
+.jc-weekpick button{flex:none;width:44px;height:44px;border-radius:50%;border:0;background:var(--card);color:var(--ink2);font:600 1rem/1 var(--sans);font-variant-numeric:tabular-nums;box-shadow:var(--sh-1)}
+.jc-weekpick button.now{box-shadow:inset 0 0 0 2px var(--accent),var(--sh-1)}
+.jc-weekpick button[aria-pressed=true]{background:var(--brand);color:#fff}
+/* big round attendance toggle */
+.jc-att{flex:none;width:52px;height:52px;border-radius:50%;border:2px solid var(--line);background:var(--card);color:transparent;display:grid;place-items:center;padding:0;transition:background-color .2s var(--ease),border-color .2s var(--ease),transform .15s var(--ease)}
+.jc-att .ico{width:26px;height:26px;stroke:currentColor;stroke-width:2.6}
+.jc-att[aria-pressed=true]{background:var(--brand);border-color:var(--brand);color:#fff}
+.jc-att:active{transform:scale(.92)}
+.jc-att.busy{opacity:.8}
+.jc-att:disabled{opacity:.5}
+.jc-kids-head{margin-top:8px}
+.jc-block{margin:16px 0}
+.jc-block .person{min-height:56px}
+.jc-block>.btn{margin-top:4px}
+.jc-assign{margin-top:12px}
+.jc-assign .input{flex:1;min-width:0;min-height:44px;padding-top:8px;padding-bottom:8px;border-radius:999px;font-size:0.9375rem}
+.jc-notes{color:var(--ink2);white-space:pre-line;overflow-wrap:anywhere;margin-top:8px}
+.jc-contacts{margin-top:0}
+.jc-remove{margin-top:8px}
+:root[data-theme=dark] .jc-att[aria-pressed=true],:root[data-theme=dark] .jc-tab[aria-current=page],:root[data-theme=dark] .jc-weekpick button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#0d2a22}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .jc-att[aria-pressed=true],:root:not([data-theme=light]) .jc-tab[aria-current=page],:root:not([data-theme=light]) .jc-weekpick button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#0d2a22}}
+@media (prefers-contrast:more){.jc-tab,.jc-weekpick button{box-shadow:0 0 0 1px var(--line)}.jc-att{border-color:var(--ink2)}}
+
 /* ================= Step 4: polish (offline banner, dark-mode fixes, 390 px fixes) ================= */
 
 /* offline / can't-reach banner: stays in view while scrolling, under sheets (40+) and above the tab bar (20) */
