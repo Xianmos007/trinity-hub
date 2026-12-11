@@ -1,6 +1,6 @@
 /* Trinity Hub — front end (Step 1: sign-in; Step 2: Home, Me, People and roles, tab bar; Part 4: Design requests,
    Calendar; Step 3: Projects list + detail, tasks/subtasks, Updates, This week tasks; Step 4: offline banner,
-   service worker registration).
+   service worker registration; Part 2: Community Groups — groups, My group, people picker, new guests, guide, admin).
    API shapes: docs/api.md. All user-supplied text is rendered with textContent only. */
 (function () {
   "use strict";
@@ -90,8 +90,9 @@
 
   /* ---------------- ?mock=1 fixtures (no backend) ---------------- */
 
-  // Placeholder people only (example.org). Extra switches: &as=elder|design|calendar|member picks who you are
-  // (&as=pastor is an old alias for elder),
+  // Placeholder people only (example.org). Extra switches: &as=elder|elder2|leader|design|calendar|member picks who you
+  // are (&as=pastor is an old alias for elder; see MOCK_AS for the Community Groups personas),
+  // &screen=groups|group|guide|guidepage|groups-admin opens a Community Groups screen (&group=<id>, &page=<id>),
   // &empty=1 shows the empty This week / design / calendar states, &quota=ok hides the low-quota banner, &fail=prefs makes the
   // Assignment emails toggle fail (to see the revert + toast), &view=week opens the Calendar in Week view,
   // &fail=network makes every call after Home "can't reach the hub" until the offline banner's Retry is tapped (Step 4).
@@ -103,7 +104,7 @@
     { key: "projects", title: "Projects", roles: ["elder"], invite: true, state: "built" },
     { key: "updates", title: "Updates", roles: ["elder"], invite: true, state: "built" },
     { key: "shepherding", title: "Shepherding", roles: ["elder"], state: "soon" },
-    { key: "community_groups", title: "Community Groups", roles: ["elder", "group_leader"], state: "soon" },
+    { key: "community_groups", title: "Community Groups", roles: ["elder", "group_leader"], state: "built" },
     { key: "design_requests", title: "Design requests", roles: ["elder", "design"], state: "built" },
     { key: "calendar", title: "Calendar", roles: ["elder", "calendar"], state: "built" },
     { key: "journey_class", title: "Journey Class", roles: ["elder"], state: "soon" }
@@ -128,12 +129,17 @@
     { id: "mock-person-5", name: "Team Member", email: "member@example.org", roles: [],
       devices: [mockDevice("mock-dev-6", "iPhone · browser", 3, 3)] },
     { id: "mock-person-6", name: "Former Volunteer", email: "former@example.org", roles: ["design"], active: false,
-      devices: [mockDevice("mock-dev-7", "iPhone · Home Screen app", 90, 70, true)] }
+      devices: [mockDevice("mock-dev-7", "iPhone · Home Screen app", 90, 70, true)] },
+    // Part 2: leads the "Northside" placeholder group (Community Groups membership is separate from roles).
+    { id: "mock-person-7", name: "Group Leader", email: "leader@example.org", roles: ["group_leader"],
+      devices: [mockDevice("mock-dev-8", "iPhone · Home Screen app", 15, 1)] }
   ].map(function (p) {
     return Object.assign({ active: true, assignmentEmails: true, createdAt: mockIso(100), updatedAt: mockIso(5) }, p);
   });
+  // Community Groups personas: elder = elder in NO group (admin view only); elder2 = elder who leads a group;
+  // leader = group leader of one group; calendar = has the group_leader role but no group yet.
   const MOCK_AS = { elder: "mock-person-1", pastor: "mock-person-1", design: "mock-person-3", calendar: "mock-person-4",
-    member: "mock-person-5" };
+    member: "mock-person-5", leader: "mock-person-7", elder2: "mock-person-2" };
   const mockMeId = MOCK_AS[params.get("as")] || MOCK_AS.elder;
   let mockNetDown = MOCK && params.get("fail") === "network"; // Step 4: see apiCall()
   let mockSeq = 100;
@@ -678,6 +684,7 @@
       case "getUpdates":
         return mockProjects_(body);
       default:
+        if (/^cg[A-Z]/.test(String(body.action || ""))) return mockCg(body);
         return { ok: false, error: "validation-error", message: "Unknown action." };
     }
   }
@@ -836,8 +843,348 @@
     return withDetail(p, { deleted: n });
   }
 
+  /* ---- Part 2: Community Groups fixtures (placeholder groups and families only; same rules as gas/Code.gs) ---- */
+  // Membership is explicit (mockCgMembers) and never follows from roles: Lead Elder (default persona) is in no group.
+  const mockCgGroups = (MOCK_EMPTY ? [] : [
+    ["mock-group-1", "Northside", "Tuesdays, 7 pm", "North end"],
+    ["mock-group-2", "Riverside", "Wednesdays, 6:30 pm", "Downtown"],
+    ["mock-group-3", "Hillcrest", "Thursdays, 7 pm", "East side"]
+  ]).map(function (g, i) { return { id: g[0], name: g[1], meets: g[2], area: g[3], order: i + 1, archivedAt: "" }; });
+  const mockCgMembers = (MOCK_EMPTY ? [] : [
+    ["mock-cgm-1", "mock-group-1", "mock-person-7", "leader"],
+    ["mock-cgm-2", "mock-group-1", "mock-person-5", "connector"],
+    ["mock-cgm-3", "mock-group-2", "mock-person-2", "leader"]
+  ]).map(function (m) { return { id: m[0], groupId: m[1], personId: m[2], teamRole: m[3], removedAt: "" }; });
+  const mockCgHouseholds = [
+    { id: "mock-hh-1", kind: "family", lastName: "Sample", people: [
+      { name: "Alex Sample", phone: "555-0101", email: "alex.sample@example.org" },
+      { name: "Jordan Sample", phone: "555-0102", email: "" }, { name: "Casey Sample", child: true, age: "8" }] },
+    { id: "mock-hh-2", kind: "family", lastName: "Example", people: [
+      { name: "Riley Example", phone: "555-0103", email: "riley@example.org" }, { name: "Sky Example", child: true, age: "5" },
+      { name: "Lee Example", child: true, age: "3" }] },
+    { id: "mock-hh-3", kind: "person", status: "visitor", people: [{ name: "Pat Placeholder", phone: "", email: "pat@example.org" }] },
+    { id: "mock-hh-4", kind: "family", lastName: "Demo", people: [
+      { name: "Drew Demo", phone: "555-0104", email: "" }, { name: "Quinn Demo", phone: "555-0105", email: "" }] },
+    { id: "mock-hh-5", kind: "person", status: "member", people: [{ name: "Robin Mockup", phone: "555-0106", email: "" }] },
+    { id: "mock-hh-6", kind: "family", lastName: "Model", people: [
+      { name: "Avery Model", phone: "", email: "avery@example.org" }, { name: "Blake Model", child: true, age: "11" }] }
+  ];
+  const mockCgPlacements = (MOCK_EMPTY ? [] : [
+    ["mock-pl-1", "mock-hh-1", "mock-group-1", "committed"], ["mock-pl-2", "mock-hh-2", "mock-group-1", "reached"],
+    ["mock-pl-3", "mock-hh-3", "mock-group-1", "notnow"], ["mock-pl-4", "mock-hh-4", "mock-group-2", "committed"]
+  ]).map(function (p, i) { return { id: p[0], householdId: p[1], groupId: p[2], status: p[3], addedBy: "mock-person-7", createdAt: mockIso(20 - i), removedAt: "" }; });
+  const mockCgGuests = (MOCK_EMPTY ? [] : [
+    { id: "mock-gu-1", groupId: "mock-group-1", name: "Taylor Guest", contact: "555-0107", area: "North end", sunday: mockYmd(-3),
+      usher: "Sam", note: "Has two kids. Asked about a group near the school.", status: "new" },
+    { id: "mock-gu-2", groupId: "mock-group-1", name: "Morgan Visitor", contact: "morgan@example.org", area: "", sunday: mockYmd(-10),
+      usher: "", note: "", status: "reached" },
+    { id: "mock-gu-3", groupId: "mock-group-2", name: "Jamie Newcomer", contact: "", area: "Downtown", sunday: mockYmd(-3),
+      usher: "Kim", note: "", status: "new" }
+  ]).map(function (x, i) { return Object.assign({ loggedBy: "mock-person-1", createdAt: mockIso(3 + i), updatedAt: mockIso(1), deletedAt: "" }, x); });
+  const mockCgGuide = [
+    { id: "mock-guide-1", kind: "page", title: "Starting a group", subtitle: "Read this first", order: 1,
+      body: "## Why groups\nGroups are where the church becomes a **family**. Keep it simple: eat, read, pray.\n\n" +
+        "## Your first night\n- Start and end on time\n- Learn every name\n- Ask one good question\n\n" +
+        "> Hospitality is the work. Everything else follows.\n\n! Text new people within two days.\n\n" +
+        "More help: [leader handbook](https://drive.google.com/file/d/example-handbook/view)" },
+    { id: "mock-guide-2", kind: "page", title: "Hosting well", subtitle: "Space, food and time", order: 2,
+      body: "## The room\nChairs in a circle. Kids’ space nearby.\n\n| Time | What |\n|---|---|\n| 7:00 | Food |\n| 7:45 | Discussion |\n| 8:30 | Prayer |" },
+    { id: "mock-guide-3", kind: "page", title: "Following up with guests", subtitle: "", order: 3,
+      body: "When a guest is handed to your group:\n\n1. Reach out within two days\n2. Invite them personally\n3. Mark them *Reached out* in the app" },
+    { id: "mock-guide-4", kind: "link", title: "Leader handbook", note: "PDF in the shared Drive", featured: true,
+      url: "https://drive.google.com/file/d/example-handbook/view" },
+    { id: "mock-guide-5", kind: "link", title: "Sign-up sheet template", note: "", featured: false,
+      url: "https://docs.google.com/spreadsheets/d/example-signup/edit" },
+    { id: "mock-guide-6", kind: "link", title: "Welcome night slides", note: "Uploaded file in the old app", featured: false, url: "" }
+  ].map(function (r, i) { return Object.assign({ createdAt: mockIso(30 - i), updatedAt: mockIso(10 - i), deletedAt: "" }, r); });
+  const MOCK_CG_RANK = { leader: 0, support: 1, connector: 2, member: 3 };
+
+  function mockCg(body) {
+    const me = mockAuth(body);
+    if (!me) return { ok: false, error: "signed-out", message: "Please sign in again." };
+    if (!mockHas(me.roles, ["elder", "group_leader"])) {
+      return { ok: false, error: "forbidden", message: "Community Groups is for elders and group leaders." };
+    }
+    const elder = mockHas(me.roles, ["elder"]);
+    const now = new Date().toISOString();
+    const bad = function (message, field) { return { ok: false, error: "validation-error", message: message, field: field }; };
+    const ADMIN_ONLY = { ok: false, error: "forbidden", message: "Only elders can do that in Community Groups." };
+    const NOT_YOURS = { ok: false, error: "forbidden", message: "You can only open the groups you belong to." };
+    const GROUP_GONE = { ok: false, error: "not-found", message: "That group was not found. It may have been removed." };
+    const live = function (id) { return mockCgGroups.filter(function (g) { return g.id === id && !g.archivedAt; })[0] || null; };
+    const liveGroups = function () { return mockCgGroups.filter(function (g) { return !g.archivedAt; }).sort(function (a, b) { return a.order - b.order; }); };
+    const members = function () { return mockCgMembers.filter(function (m) { return !m.removedAt && !!live(m.groupId); }); };
+    const mine = {};
+    members().forEach(function (m) {
+      if (m.personId === me.id && (!mine[m.groupId] || MOCK_CG_RANK[m.teamRole] < MOCK_CG_RANK[mine[m.groupId]])) mine[m.groupId] = m.teamRole;
+    });
+    const canSee = function (gid) { return elder || !!mine[gid]; };
+    const placements = function () { return mockCgPlacements.filter(function (p) { return !p.removedAt && !!live(p.groupId); }); };
+    const guests = function () { return mockCgGuests.filter(function (x) { return !x.deletedAt && !!live(x.groupId); }); };
+    const areaRole = function (p) { return !!p && mockHas(p.roles, ["elder", "group_leader"]); };
+    function summary(g) {
+      const counts = { committed: 0, reached: 0, notnow: 0, newGuests: 0 };
+      placements().forEach(function (p) { if (p.groupId === g.id) counts[p.status]++; });
+      guests().forEach(function (x) { if (x.groupId === g.id && x.status === "new") counts.newGuests++; });
+      const isMine = !g.archivedAt && !!mine[g.id];
+      const team = g.archivedAt ? [] : members().filter(function (m) { return m.groupId === g.id; }).map(function (m) {
+        const r = mockRef(m.personId);
+        return { id: m.id, personId: m.personId, name: r.name, active: r.active, teamRole: m.teamRole };
+      }).sort(function (a, b) { return (MOCK_CG_RANK[a.teamRole] - MOCK_CG_RANK[b.teamRole]) || a.name.localeCompare(b.name); });
+      return { id: g.id, name: g.name, meets: g.meets, area: g.area, order: g.order, archived: !!g.archivedAt, archivedAt: g.archivedAt,
+        team: team, counts: counts, mine: isMine, myTeamRole: isMine ? mine[g.id] : "",
+        canEditDetails: !g.archivedAt && (elder || mine[g.id] === "leader"), label: isMine ? "My group" : g.name };
+    }
+    function household(h, withContact) {
+      const people = h.people.map(function (x) {
+        const o = { name: x.name, child: !!x.child, age: x.age || "" };
+        if (withContact) { o.phone = x.phone || ""; o.email = x.email || ""; }
+        return o;
+      });
+      let sub;
+      if (h.kind === "family") {
+        const adults = people.filter(function (x) { return !x.child; }).map(function (x) { return x.name.split(" ")[0]; });
+        const kids = people.filter(function (x) { return x.child; }).length;
+        sub = adults.join(" & ") + (kids ? " · " + kids + (kids > 1 ? " kids" : " kid") : "");
+      } else sub = h.status === "member" ? "Member" : h.status === "visitor" ? "Visitor" : "Attender";
+      return { id: h.id, kind: h.kind, name: h.kind === "family" ? h.lastName + " family" : people[0].name, sub: sub, people: people };
+    }
+    function guest(x) {
+      const g = live(x.groupId);
+      return Object.assign(mockClone(x), { groupName: g ? g.name : "", loggedByName: mockRef(x.loggedBy).name });
+    }
+    function detail(g, extra) {
+      const pls = placements().filter(function (p) { return p.groupId === g.id; }).map(function (p) {
+        const h = mockCgHouseholds.filter(function (x) { return x.id === p.householdId; })[0];
+        return { id: p.id, householdId: p.householdId, status: p.status, addedByName: mockRef(p.addedBy).name, addedAt: p.createdAt,
+          household: household(h, true) };
+      }).sort(function (a, b) { return a.household.name.localeCompare(b.household.name); });
+      const gs = guests().filter(function (x) { return x.groupId === g.id; }).map(guest)
+        .sort(function (a, b) { return a.sunday < b.sunday ? 1 : a.sunday > b.sunday ? -1 : 0; });
+      return Object.assign({ ok: true, group: summary(g), placements: pls, guests: gs, isAdmin: elder }, extra || {});
+    }
+    function publicGuide(r) {
+      const o = { id: r.id, kind: r.kind, title: r.title, subtitle: r.subtitle || "", note: r.note || "", order: r.order || 0,
+        featured: r.kind === "link" && !!r.featured, createdAt: r.createdAt, updatedAt: r.updatedAt };
+      if (r.kind === "page") o.body = r.body;
+      else { o.url = r.url; o.needsLink = !r.url; }
+      return o;
+    }
+    const liveGuide = function () { return mockCgGuide.filter(function (r) { return !r.deletedAt; }); };
+    const txt = function (v, max) { return String(v == null ? "" : v).replace(/[<>]/g, " ").replace(/\s+/g, " ").trim().slice(0, max); };
+
+    switch (body.action) {
+      case "cgOverview": {
+        const all = liveGroups().map(summary);
+        const my = all.filter(function (g) { return g.mine; });
+        const featured = liveGuide().filter(function (r) { return r.kind === "link" && r.featured && r.url; })[0];
+        return { ok: true, isAdmin: elder, myGroups: my, groups: elder ? all : my, featured: featured ? publicGuide(featured) : null,
+          guidePages: liveGuide().filter(function (r) { return r.kind === "page"; }).length };
+      }
+      case "cgGetGroup": {
+        const g = live(body.groupId);
+        if (!g) return GROUP_GONE;
+        if (!canSee(g.id)) return NOT_YOURS;
+        return detail(g);
+      }
+      case "cgListHouseholds": {
+        const g = live(body.groupId);
+        if (!g) return GROUP_GONE;
+        if (!canSee(g.id)) return NOT_YOURS;
+        const placed = {};
+        placements().forEach(function (p) { placed[p.householdId] = p; });
+        const list = mockCgHouseholds.map(function (h) {
+          const o = household(h, false);
+          const p = placed[h.id];
+          o.placement = p ? { placementId: p.groupId === g.id ? p.id : "", groupId: p.groupId, groupName: live(p.groupId).name,
+            here: p.groupId === g.id, status: p.status } : null;
+          return o;
+        }).sort(function (a, b) { return (!!a.placement - !!b.placement) || a.name.localeCompare(b.name); });
+        return { ok: true, groupId: g.id, groupName: g.name, households: list, total: list.length,
+          available: list.filter(function (x) { return !x.placement; }).length };
+      }
+      case "cgPlace": {
+        const g = live(body.groupId);
+        if (!g) return GROUP_GONE;
+        if (!canSee(g.id)) return NOT_YOURS;
+        const cur = placements().filter(function (p) { return p.householdId === body.householdId; })[0];
+        if (cur && cur.groupId !== g.id) return bad("Already in " + live(cur.groupId).name + ".", "householdId");
+        let id = cur ? cur.id : "";
+        if (!cur) {
+          id = "mock-pl-" + (++mockSeq);
+          mockCgPlacements.push({ id: id, householdId: body.householdId, groupId: g.id, status: "reached", addedBy: me.id, createdAt: now, removedAt: "" });
+        }
+        return detail(g, { placementId: id });
+      }
+      case "cgUpdatePlacement": {
+        const p = placements().filter(function (x) { return x.id === body.id; })[0];
+        if (!p) return { ok: false, error: "not-found", message: "That person or family is no longer in this group." };
+        if (!canSee(p.groupId)) return NOT_YOURS;
+        if (body.remove === true) p.removedAt = now;
+        else if (["committed", "reached", "notnow"].indexOf(body.status) === -1) return bad("Status must be committed, reached or notnow.", "status");
+        else p.status = body.status;
+        return detail(live(p.groupId));
+      }
+      case "cgSaveGuest": {
+        const name = txt(body.name, 80);
+        if (!name) return bad("Add their name.", "name");
+        if (body.sunday && !MOCK_YMD_RE.test(body.sunday)) return bad("Pick the Sunday they visited, or leave it blank.", "sunday");
+        const fields = { name: name, contact: txt(body.contact, 120), area: txt(body.area, 80), usher: txt(body.usher, 80),
+          note: String(body.note || "").trim().slice(0, 500), sunday: body.sunday || "", updatedAt: now };
+        if (body.status) fields.status = body.status;
+        let x;
+        if (!body.id) {
+          const g = live(body.groupId);
+          if (!g) return GROUP_GONE;
+          if (!canSee(g.id)) return NOT_YOURS;
+          x = Object.assign({ id: "mock-gu-" + (++mockSeq), groupId: g.id, status: "new", loggedBy: me.id, createdAt: now, deletedAt: "" }, fields);
+          mockCgGuests.push(x);
+        } else {
+          x = guests().filter(function (y) { return y.id === body.id; })[0];
+          if (!x) return { ok: false, error: "not-found", message: "That guest was not found. They may have been deleted." };
+          if (!canSee(x.groupId)) return NOT_YOURS;
+          const target = body.groupId || x.groupId;
+          if (!live(target)) return GROUP_GONE;
+          if (target !== x.groupId && !elder) return { ok: false, error: "forbidden", message: "Only elders can hand a guest to another group." };
+          Object.assign(x, fields, { groupId: target });
+        }
+        return detail(live(x.groupId), { guest: guest(x) });
+      }
+      case "cgDeleteGuest": {
+        const x = guests().filter(function (y) { return y.id === body.id; })[0];
+        if (!x) return { ok: false, error: "not-found", message: "That guest was not found. They may have been deleted." };
+        if (!canSee(x.groupId)) return NOT_YOURS;
+        x.deletedAt = now;
+        return detail(live(x.groupId), { id: x.id });
+      }
+      case "cgSaveGroup": {
+        if (!body.id && !elder) return { ok: false, error: "forbidden", message: "Only elders can add groups." };
+        const name = txt(body.name, 60);
+        if (!name) return bad("Give the group a name.", "name");
+        if (liveGroups().some(function (g) { return g.id !== body.id && g.name.toLowerCase() === name.toLowerCase(); })) {
+          return bad("Another group already has that name.", "name");
+        }
+        let g;
+        if (!body.id) {
+          g = { id: "mock-group-" + (++mockSeq), name: name, meets: txt(body.meets, 80), area: txt(body.area, 80),
+            order: mockCgGroups.reduce(function (m, x) { return Math.max(m, x.order); }, 0) + 1, archivedAt: "" };
+          mockCgGroups.push(g);   // starts empty: no membership for the creator
+        } else {
+          g = live(body.id);
+          if (!g) return GROUP_GONE;
+          if (!(elder || mine[g.id] === "leader")) return { ok: false, error: "forbidden", message: "Only elders and the group’s leader can change the group’s name and meeting details." };
+          Object.assign(g, { name: name, meets: txt(body.meets, 80), area: txt(body.area, 80) });
+        }
+        return { ok: true, group: summary(g) };
+      }
+      case "cgArchiveGroup": {
+        if (!elder) return ADMIN_ONLY;
+        const g = mockCgGroups.filter(function (x) { return x.id === body.id; })[0];
+        if (!g) return GROUP_GONE;
+        let released = 0;
+        if (body.archived === true) g.archivedAt = g.archivedAt || now;
+        else if (g.archivedAt) {
+          if (liveGroups().some(function (x) { return x.name.toLowerCase() === g.name.toLowerCase(); })) {
+            return bad("A live group already has this name. Rename that group first.", "name");
+          }
+          g.archivedAt = "";
+          const elsewhere = {};
+          placements().forEach(function (p) { if (p.groupId !== g.id) elsewhere[p.householdId] = true; });
+          placements().forEach(function (p) { if (p.groupId === g.id && elsewhere[p.householdId]) { p.removedAt = now; released++; } });
+        }
+        return { ok: true, group: summary(g), released: released };
+      }
+      case "cgSaveMember": {
+        if (!elder) return ADMIN_ONLY;
+        const g = live(body.groupId);
+        if (!g) return GROUP_GONE;
+        const p = mockPerson(body.personId);
+        if (!p || !p.active) return bad("Pick someone who is active on the hub.", "personId");
+        if (!MOCK_CG_RANK.hasOwnProperty(body.teamRole)) return bad("Team role must be leader, support, connector or member.", "teamRole");
+        let m = members().filter(function (x) { return x.groupId === g.id && x.personId === p.id; })[0];
+        if (m) m.teamRole = body.teamRole;
+        else {
+          m = { id: "mock-cgm-" + (++mockSeq), groupId: g.id, personId: p.id, teamRole: body.teamRole, removedAt: "" };
+          mockCgMembers.push(m);
+        }
+        return { ok: true, member: { id: m.id, groupId: g.id, groupName: g.name, personId: p.id, name: p.name, active: p.active,
+          teamRole: m.teamRole, hasAreaRole: areaRole(p) }, hasAreaRole: areaRole(p) };
+      }
+      case "cgRemoveMember": {
+        if (!elder) return ADMIN_ONLY;
+        const m = mockCgMembers.filter(function (x) { return x.id === body.id && !x.removedAt; })[0];
+        if (!m) return { ok: false, error: "not-found", message: "That assignment was not found. It may have been removed." };
+        m.removedAt = now;
+        return { ok: true, id: m.id };
+      }
+      case "cgListGuide": {
+        const rows = liveGuide().map(publicGuide);
+        return { ok: true, canEdit: elder,
+          pages: rows.filter(function (r) { return r.kind === "page"; }).sort(function (a, b) { return a.order - b.order; }),
+          links: rows.filter(function (r) { return r.kind === "link" && (elder || !r.needsLink); })
+            .sort(function (a, b) { return a.createdAt < b.createdAt ? 1 : -1; }) };
+      }
+      case "cgSaveGuide": {
+        if (!elder) return ADMIN_ONLY;
+        const row = body.id ? liveGuide().filter(function (r) { return r.id === body.id; })[0] : null;
+        if (body.id && !row) return { ok: false, error: "not-found", message: "That guide item was not found. It may have been deleted." };
+        const kind = row ? row.kind : body.kind;
+        if (kind !== "page" && kind !== "link") return bad("kind must be page or link.", "kind");
+        const title = txt(body.title, 120);
+        if (!title) return bad("Add a title.", "title");
+        const fields = { title: title, updatedAt: now };
+        if (kind === "page") {
+          const b = String(body.body || "").trim();
+          if (!b) return bad("Add the page text.", "body");
+          Object.assign(fields, { subtitle: txt(body.subtitle, 200), body: b.slice(0, 20000) });
+          if (body.order) fields.order = Number(body.order);
+        } else {
+          const url = String(body.url || "").trim();
+          if (!/^https:\/\/[^\s<>"'`]+$/i.test(url)) return bad("Paste a link that starts with https:// (for a file, share it from Google Drive and paste that link).", "url");
+          Object.assign(fields, { url: url, note: txt(body.note, 200), featured: body.featured === true });
+        }
+        let r = row;
+        if (!r) {
+          r = Object.assign({ id: "mock-guide-" + (++mockSeq), kind: kind, createdAt: now, deletedAt: "",
+            order: liveGuide().filter(function (x) { return x.kind === "page"; }).length + 1 }, fields);
+          mockCgGuide.push(r);
+        } else Object.assign(r, fields);
+        return { ok: true, item: publicGuide(r) };
+      }
+      case "cgDeleteGuide": {
+        if (!elder) return ADMIN_ONLY;
+        const r = liveGuide().filter(function (x) { return x.id === body.id; })[0];
+        if (!r) return { ok: false, error: "not-found", message: "That guide item was not found. It may have been deleted." };
+        r.deletedAt = now;
+        return { ok: true, id: r.id };
+      }
+      case "cgAdmin": {
+        if (!elder) return ADMIN_ONLY;
+        const all = liveGroups().map(summary).concat(mockCgGroups.filter(function (g) { return !!g.archivedAt; }).map(summary));
+        const assigned = {};
+        members().forEach(function (m) { assigned[m.personId] = true; });
+        const people = mockPeople.filter(function (p) { return p.active; }).map(function (p) {
+          return { id: p.id, name: p.name, groupLeader: p.roles.indexOf("group_leader") !== -1, elder: p.roles.indexOf("elder") !== -1 };
+        }).sort(function (a, b) { return a.name.localeCompare(b.name); });
+        const placedIds = {};
+        placements().forEach(function (p) { placedIds[p.householdId] = true; });
+        return { ok: true, groups: all,
+          members: members().map(function (m) {
+            const p = mockPerson(m.personId);
+            return { id: m.id, groupId: m.groupId, groupName: live(m.groupId).name, personId: m.personId, name: p ? p.name : "Unknown",
+              active: !!(p && p.active), teamRole: m.teamRole, hasAreaRole: areaRole(p) };
+          }),
+          people: people, unassignedLeaders: people.filter(function (x) { return x.groupLeader && !assigned[x.id]; }),
+          guests: guests().map(guest).sort(function (a, b) { return a.sunday < b.sunday ? 1 : -1; }),
+          households: { total: mockCgHouseholds.length, unplaced: mockCgHouseholds.filter(function (h) { return !placedIds[h.id]; }).length } };
+      }
+      default:
+        return { ok: false, error: "validation-error", message: "Unknown action." };
+    }
+  }
+
   function mockApi(body) {
-    const delay = /^(getHome|listPeopleAdmin|listDesignRequests|listEvents|listProjects|getProject|getUpdates)$/.test(body.action) ? 700 : 450;
+    const delay = /^(getHome|listPeopleAdmin|listDesignRequests|listEvents|listProjects|getProject|getUpdates|cgOverview|cgGetGroup|cgListGuide|cgAdmin|cgListHouseholds)$/.test(body.action) ? 700 : 450;
     return new Promise(function (resolve) {
       setTimeout(function () { resolve(mockHandle(body)); }, delay);
     });
@@ -847,10 +1194,11 @@
 
   const $ = function (id) { return document.getElementById(id); };
   const views = ["viewLoading", "viewError", "viewSignIn", "viewHome", "viewProjects", "viewProject", "viewUpdates", "viewMe",
-    "viewPeople", "viewDesign", "viewCalendar"];
+    "viewPeople", "viewDesign", "viewCalendar", "viewGroups", "viewGroup", "viewGuide", "viewGuidePage", "viewGroupsAdmin"];
   // Views that belong to the signed-in app: they get the bottom tab bar. Only Home keeps the brand top bar.
   const TAB_VIEWS = { viewHome: true, viewProjects: true, viewProject: true, viewUpdates: true, viewMe: true, viewPeople: true,
-    viewDesign: true, viewCalendar: true };
+    viewDesign: true, viewCalendar: true, viewGroups: true, viewGroup: true, viewGuide: true, viewGuidePage: true,
+    viewGroupsAdmin: true };
 
   function show(viewId) {
     views.forEach(function (v) { $(v).hidden = v !== viewId; });
@@ -1219,7 +1567,10 @@
     calView: MOCK && params.get("view") === "week" ? "week" : "month", calDay: null,
     // Step 3: listProjects result, Mine/All/Done filter, open project (getProject result), expanded task ids,
     // the owner picker directory for new projects, and the getUpdates result.
-    projects: null, projFilter: "mine", project: null, expanded: {}, directory: null, updates: null };
+    projects: null, projFilter: "mine", project: null, expanded: {}, directory: null, updates: null,
+    // Part 2: Community Groups — cgOverview, the open group (cgGetGroup), its People/New guests filter, the guide
+    // (cgListGuide), the elder admin (cgAdmin) and its Groups/Leaders/Guests filter, and the "Add people" picker list.
+    cg: null, cgGroup: null, cgFilter: "people", cgGuide: null, cgAdmin: null, cgAdmFilter: "groups", cgPick: null };
   const HOME_STALE_MS = 60 * 1000;
   let projSeq = 0;
   let projDetailSeq = 0;
@@ -1228,6 +1579,7 @@
   let peopleSeq = 0;
   let designSeq = 0;
   let calSeq = 0;
+  let cgSeq = 0;      // every Community Groups load (overview, group, guide, admin, picker) shares one counter
   let calPending = {}; // "from|to" windows being fetched by ensureCalRange()
 
   function token() { return store.get(TOKEN_KEY) || ""; }
@@ -1268,6 +1620,14 @@
     state.expanded = {};
     state.directory = null;
     state.updates = null;
+    state.cg = null;
+    state.cgGroup = null;
+    state.cgFilter = "people";
+    state.cgGuide = null;
+    state.cgAdmin = null;
+    state.cgAdmFilter = "groups";
+    state.cgPick = null;
+    cgSeq++;
     calPending = {};
     projSeq++;
     projDetailSeq++;
@@ -1297,29 +1657,42 @@
     state.project = null;
     state.directory = null;
     state.updates = null;
+    state.cg = null;
+    state.cgGroup = null;
+    state.cgGuide = null;
+    state.cgAdmin = null;
+    state.cgPick = null;
     applySession(res);
     route();
   }
 
   /* ---------------- router (#home, #projects, #project/{id}, #updates, #me, #people, #design, #calendar) ---------------- */
 
+  // Part 2 adds #groups, #group/{id}, #guide, #guide/{id} (route "guidepage") and #groups-admin.
   const ROUTES = { home: "viewHome", projects: "viewProjects", project: "viewProject", updates: "viewUpdates", me: "viewMe",
-    people: "viewPeople", design: "viewDesign", calendar: "viewCalendar" };
+    people: "viewPeople", design: "viewDesign", calendar: "viewCalendar", groups: "viewGroups", group: "viewGroup",
+    guide: "viewGuide", guidepage: "viewGuidePage", "groups-admin": "viewGroupsAdmin" };
   // Routes that need an area from the server's list (the server refuses the data anyway).
-  const ROUTE_AREAS = { projects: "projects", project: "projects", updates: "updates", design: "design_requests", calendar: "calendar" };
+  const ROUTE_AREAS = { projects: "projects", project: "projects", updates: "updates", design: "design_requests", calendar: "calendar",
+    groups: "community_groups", group: "community_groups", guide: "community_groups", guidepage: "community_groups",
+    "groups-admin": "community_groups" };
   // Which tab is highlighted for each route (area screens are reached from Home).
-  const ROUTE_TABS = { people: "me", design: "home", calendar: "home", project: "projects" };
+  const ROUTE_TABS = { people: "me", design: "home", calendar: "home", project: "projects", groups: "home", group: "home",
+    guide: "home", guidepage: "home", "groups-admin": "home" };
 
   function currentRoute() {
     const h = location.hash.replace(/^#\/?/, "").split("/")[0];
     if (h === "project" && !routeParam()) return "projects";
+    if (h === "group" && !routeParam("group")) return "groups";
+    if (h === "guide" && routeParam("guide")) return "guidepage";
+    if (h === "guidepage") return "guide";
     return ROUTES[h] ? h : "home";
   }
 
-  /** The {id} in #project/{id} ("" if none or malformed). The hash survives sign-in, so email links deep-link. */
-  function routeParam() {
+  /** The {id} in #project/{id} (or #<kind>/{id}); "" if none or malformed. The hash survives sign-in, so links deep-link. */
+  function routeParam(kind) {
     const parts = location.hash.replace(/^#\/?/, "").split("/");
-    if (parts[0] !== "project" || !parts[1]) return "";
+    if (parts[0] !== (kind || "project") || !parts[1]) return "";
     try { return decodeURIComponent(parts[1]).slice(0, 100); } catch (e) { return ""; }
   }
 
@@ -1332,6 +1705,7 @@
     let name = currentRoute();
     if (name === "people" && !isElder()) { setHash("me"); name = "me"; } // route guard (server refuses too)
     if (ROUTE_AREAS[name] && !hasArea(ROUTE_AREAS[name])) { setHash("home"); name = "home"; }
+    if (name === "groups-admin" && !isElder()) { setHash("groups"); name = "groups"; } // elders only (server too)
     closeAllSheets();
     show(ROUTES[name]);
     const tab = ROUTE_TABS[name] || name;
@@ -1347,6 +1721,11 @@
     else if (name === "projects") loadProjects();
     else if (name === "project") loadProject(routeParam());
     else if (name === "updates") loadUpdates();
+    else if (name === "groups") loadGroups();
+    else if (name === "group") loadGroup(routeParam("group"));
+    else if (name === "guide") loadGuide();
+    else if (name === "guidepage") loadGuidePage(routeParam("guide"));
+    else if (name === "groups-admin") loadCgAdmin();
   }
 
   window.addEventListener("hashchange", route);
@@ -1363,8 +1742,8 @@
   /* ---------------- Home ---------------- */
 
   const AREA_ICONS = { projects: 1, shepherding: 1, community_groups: 1, design_requests: 1, calendar: 1, journey_class: 1 };
-  const AREA_ROUTES = { projects: "#projects", design_requests: "#design", calendar: "#calendar" };
-  const AREA_SUBS = { design_requests: "Requests and files", calendar: "What’s coming up" };
+  const AREA_ROUTES = { projects: "#projects", design_requests: "#design", calendar: "#calendar", community_groups: "#groups" };
+  const AREA_SUBS = { design_requests: "Requests and files", calendar: "What’s coming up", community_groups: "Groups, guests and guide" };
   // Area keys that are tabs, not Home tiles.
   const NON_TILE_AREAS = { updates: true };
 
@@ -3394,13 +3773,1228 @@
     }
   }
 
+  /* ---------------- Part 2: Community Groups (#groups, #group/{id}, #guide, #guide/{id}, #groups-admin) ---------------- */
+  // Every value from the server is drawn with textContent / createElement (never innerHTML), including guide pages,
+  // which go through the small safe Markdown subset in cgMarkdown(). "My group" comes only from the server's
+  // explicit membership flags (group.mine); an elder browsing another group sees "Admin view" and the group's name.
+
+  const CG_ROLE_LABELS = { leader: "Leader", support: "Support", connector: "Connector", member: "Member" };
+  const CG_STATUS = {
+    committed: { label: "Committed", cls: "pill ok" },
+    reached: { label: "Reached out", cls: "pill amber" },
+    notnow: { label: "Not now", cls: "pill" }
+  };
+  const CG_GUEST_STATUS = {
+    new: { label: "New", cls: "pill amber" },
+    reached: { label: "Reached out", cls: "pill" },
+    came: { label: "Came to group", cls: "pill ok" }
+  };
+  const HTTPS_RE = /^https:\/\/[^\s<>"'`]+$/i;
+  const MAILTO_RE = /^[^\s@?&#<>"']+@[^\s@?&#<>"']+\.[^\s@?&#<>"']+$/;
+  let cgPickSeq = 0;
+  let cgGroupEditing = null;   // group in cgGroupSheet (null = new)
+  let cgMemberEditing = null;  // assignment in cgMemberSheet (null = new)
+  let cgGuestEditing = null;   // guest in cgGuestSheet (null = new)
+  let cgGuestGroupId = "";     // group a new guest is logged for (from the group screen)
+  let cgGuideEditing = null;   // guide item in cgGuideSheet (null = new)
+  let cgGuideKind = "page";
+
+  function cgWhere(g) { return [g.meets, g.area].filter(Boolean).join(" · "); }
+
+  function cgCountLine(c) {
+    c = c || {};
+    const parts = [];
+    if (c.committed) parts.push(c.committed + " committed");
+    if (c.reached) parts.push(c.reached + " reached out");
+    if (c.notnow) parts.push(c.notnow + " not now");
+    if (c.newGuests) parts.push(plural(c.newGuests, "new guest", "new guests"));
+    return parts.length ? parts.join(" · ") : "No one added yet";
+  }
+
+  function cgRoleLine(role) { return role && role !== "member" ? " · " + (CG_ROLE_LABELS[role] || "") : ""; }
+
+  function cgLeaders(g) {
+    const names = (g.team || []).filter(function (m) { return m.teamRole === "leader"; }).map(function (m) { return m.name; });
+    return names.length ? "Led by " + names.join(" & ") : "No leader assigned yet";
+  }
+
+  function cgHint(text, warn) {
+    const box = el("div", "hintcard" + (warn ? " warn" : ""));
+    box.appendChild(icon(warn ? "warn" : "info"));
+    box.appendChild(el("span", "", text));
+    return box;
+  }
+
+  function cgLiveGroups() {
+    const src = state.cgAdmin && Array.isArray(state.cgAdmin.groups) ? state.cgAdmin.groups
+      : state.cg && Array.isArray(state.cg.groups) ? state.cg.groups : [];
+    return src.filter(function (g) { return !g.archived; });
+  }
+
+  /* ---- overview (#groups) ---- */
+
+  async function loadGroups() {
+    const seq = ++cgSeq;
+    if (state.cg) renderGroups();
+    else {
+      $("cgOvSkel").hidden = false;
+      $("cgOvBody").hidden = true;
+      $("cgAdminLink").hidden = !isElder();
+    }
+    const res = await api("cgOverview", { token: token() });
+    if (seq !== cgSeq) return;
+    if (res.ok) {
+      state.cg = res;
+      if (!$("viewGroups").hidden) renderGroups();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (res.error === "forbidden") { leaveArea(res); return; }
+    if (!state.cg) showListError($("cgOvSkel"), $("cgOvBody"), res, loadGroups);
+    else toast(messageFor(res));
+  }
+
+  function renderGroups() {
+    const d = state.cg || {};
+    const body = $("cgOvBody");
+    body.textContent = "";
+    $("cgAdminLink").hidden = !d.isAdmin;
+    const mine = Array.isArray(d.myGroups) ? d.myGroups : [];
+    mine.forEach(function (g) { body.appendChild(cgMyCard(g)); });
+    if (!mine.length) {
+      body.appendChild(cgHint(d.isAdmin
+        ? "You’re not in a group, so there’s no My group. As an elder you can open every group below (admin view)."
+        : "You haven’t been assigned to a group yet. An elder can assign you in Groups admin.", false));
+    }
+
+    const guide = el("a", "card linkrow");
+    guide.href = "#guide";
+    const tile = el("span", "tile sm");
+    tile.appendChild(icon("info"));
+    guide.appendChild(tile);
+    const gt = el("span", "grow");
+    gt.appendChild(el("span", "name", "Guide"));
+    gt.appendChild(el("span", "sub", d.guidePages ? plural(d.guidePages, "page", "pages") + " and materials" : "Materials and how-tos"));
+    guide.appendChild(gt);
+    guide.appendChild(icon("chev", "chev"));
+    body.appendChild(guide);
+
+    const f = d.featured;
+    if (f && HTTPS_RE.test(String(f.url || ""))) {
+      const card = el("div", "card cg-featured");
+      card.appendChild(el("p", "eyebrow accent", "Featured"));
+      const a = el("a", "linkchip");
+      a.href = f.url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.appendChild(icon("link"));
+      a.appendChild(el("span", "ellip", f.title));
+      card.appendChild(a);
+      if (f.note) card.appendChild(el("p", "small muted", f.note));
+      body.appendChild(card);
+    }
+
+    if (d.isAdmin) {
+      body.appendChild(el("p", "label", "All groups"));
+      const list = el("div", "stack-sm");
+      const groups = Array.isArray(d.groups) ? d.groups : [];
+      if (!groups.length) list.appendChild(emptyState("community_groups", "No groups yet", "Tap Admin, then + to add the first group."));
+      groups.forEach(function (g) { list.appendChild(cgGroupCard(g)); });
+      body.appendChild(list);
+    }
+    $("cgOvSkel").hidden = true;
+    body.hidden = false;
+  }
+
+  /** Dark card for a group the caller belongs to (explicit membership only). */
+  function cgMyCard(g) {
+    const a = el("a", "card brand cg-mine");
+    a.href = "#group/" + encodeURIComponent(g.id);
+    const top = el("div", "row between ph-top");
+    top.appendChild(el("p", "eyebrow", "My group" + cgRoleLine(g.myTeamRole)));
+    top.appendChild(icon("chev", "chev"));
+    a.appendChild(top);
+    a.appendChild(el("h2", "", g.name));
+    a.appendChild(el("p", "ph-sub", cgWhere(g) || "No meeting details yet"));
+    a.appendChild(el("p", "week-sub", cgCountLine(g.counts)));
+    return a;
+  }
+
+  function cgGroupCard(g) {
+    const a = el("a", "proj");
+    a.href = "#group/" + encodeURIComponent(g.id);
+    const top = el("div", "proj-top");
+    const t = el("span", "grow");
+    t.appendChild(el("span", "proj-title", g.name));
+    t.appendChild(el("span", "proj-sub", cgWhere(g) || "No meeting details yet"));
+    top.appendChild(t);
+    if (g.mine) top.appendChild(el("span", "pill ok sm", "My group"));
+    a.appendChild(top);
+    const foot = el("div", "proj-foot");
+    foot.appendChild(el("span", "proj-sub ellip", cgLeaders(g)));
+    foot.appendChild(el("span", "proj-count", cgCountLine(g.counts)));
+    a.appendChild(foot);
+    return a;
+  }
+
+  /* ---- one group (#group/{id}) ---- */
+
+  async function loadGroup(id) {
+    const seq = ++cgSeq;
+    const cur = state.cgGroup && state.cgGroup.group && state.cgGroup.group.id === id ? state.cgGroup : null;
+    $("cgGrMsg").hidden = true;
+    if (cur) renderGroup();
+    else {
+      state.cgGroup = null;
+      state.cgFilter = "people";
+      $("cgGrTitle").textContent = "Group";
+      $("cgGrSkel").hidden = false;
+      $("cgGrBody").hidden = true;
+    }
+    if (!id) { cgGroupMsg({ error: "not-found", message: "That group was not found." }); return; }
+    const res = await api("cgGetGroup", { token: token(), groupId: id });
+    if (seq !== cgSeq) return;
+    if (res.ok) {
+      state.cgGroup = res;
+      if (!$("viewGroup").hidden) renderGroup();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (cur && res.error !== "not-found" && res.error !== "forbidden") { toast(messageFor(res)); return; }
+    state.cgGroup = null;
+    cgGroupMsg(res);
+  }
+
+  function cgGroupMsg(res) {
+    $("cgGrSkel").hidden = true;
+    $("cgGrBody").hidden = true;
+    const box = $("cgGrMsg");
+    box.textContent = "";
+    const gone = res.error === "not-found" || res.error === "forbidden";
+    const title = res.error === "forbidden" ? "Not one of your groups" : res.error === "not-found" ? "Group not found" : "Couldn’t load the group";
+    const empty = emptyState("community_groups", title, messageFor(res));
+    if (gone) {
+      const a = el("a", "btn sage sm", "Back to Community Groups");
+      a.href = "#groups";
+      empty.appendChild(a);
+    } else {
+      const b = el("button", "btn ghost sm", "Try again");
+      b.type = "button";
+      b.addEventListener("click", function () { loadGroup(routeParam("group")); });
+      empty.appendChild(b);
+    }
+    box.appendChild(empty);
+    box.hidden = false;
+  }
+
+  function renderGroup() {
+    const d = state.cgGroup;
+    if (!d || !d.group) return;
+    const g = d.group;
+    $("cgGrTitle").textContent = g.name;
+    $("cgGrEyebrow").textContent = g.mine ? "My group" + cgRoleLine(g.myTeamRole) : "Admin view";
+    $("cgGrName").textContent = g.name;
+    $("cgGrSub").textContent = cgWhere(g) || "No meeting details yet";
+    $("cgGrEdit").hidden = !g.canEditDetails;
+    const team = $("cgGrTeam");
+    team.textContent = "";
+    (g.team || []).forEach(function (m) {
+      const chip = el("span", "chip");
+      const ini = el("span", "ini", initials(m.name));
+      ini.setAttribute("aria-hidden", "true");
+      chip.appendChild(ini);
+      chip.appendChild(el("span", "ellip", (state.me && m.personId === state.me.id ? "You" : m.name) + " · " +
+        (CG_ROLE_LABELS[m.teamRole] || "Member") + (m.active ? "" : " (inactive)")));
+      team.appendChild(chip);
+    });
+    if (!(g.team || []).length) team.appendChild(el("p", "week-sub", "No leaders assigned yet."));
+    $("cgGrCounts").textContent = cgCountLine(g.counts);
+
+    const placements = Array.isArray(d.placements) ? d.placements : [];
+    const guests = Array.isArray(d.guests) ? d.guests : [];
+    Array.prototype.forEach.call($("cgGrSeg").querySelectorAll("button"), function (b) {
+      const v = b.dataset.v;
+      b.setAttribute("aria-pressed", v === state.cgFilter ? "true" : "false");
+      const n = v === "people" ? placements.length : guests.length;
+      b.textContent = (v === "people" ? "People" : "New guests") + (n ? " · " + n : "");
+    });
+    const list = $("cgGrList");
+    list.textContent = "";
+    if (state.cgFilter === "guests") {
+      if (!guests.length) list.appendChild(emptyState("community_groups", "No new guests", "When a visitor is handed to this group, log them here so someone reaches out."));
+      guests.forEach(function (x) { list.appendChild(cgGuestCard(x, false)); });
+    } else {
+      if (!placements.length) list.appendChild(emptyState("community_groups", "No one in this group yet", "Tap Add people to add families from the church list."));
+      ["committed", "reached", "notnow"].forEach(function (st) {
+        const rows = placements.filter(function (p) { return p.status === st; });
+        if (!rows.length) return;
+        list.appendChild(el("p", "label" + (st === "notnow" ? " grey" : ""), CG_STATUS[st].label + " · " + rows.length));
+        const box = el("div", "stack-sm");
+        rows.forEach(function (p) { box.appendChild(cgPlacementCard(p)); });
+        list.appendChild(box);
+      });
+    }
+    $("cgGrAdd").querySelector(".btn-label").textContent = state.cgFilter === "guests" ? "Add guest" : "Add people";
+    $("cgGrSkel").hidden = true;
+    $("cgGrMsg").hidden = true;
+    $("cgGrBody").hidden = false;
+  }
+
+  function cgContact(x) {
+    const box = el("span", "cg-contact");
+    if (x.phone) {
+      const a = el("a", "", x.phone);
+      a.href = "tel:" + String(x.phone).replace(/[^\d+]/g, "");
+      box.appendChild(a);
+    }
+    if (x.email && MAILTO_RE.test(x.email)) {
+      const a = el("a", "", x.email);
+      a.href = "mailto:" + x.email;
+      box.appendChild(a);
+    }
+    return box.childNodes.length ? box : null;
+  }
+
+  function cgPlacementCard(p) {
+    const h = p.household || { name: "Unknown", people: [] };
+    const st = CG_STATUS[p.status] || CG_STATUS.reached;
+    const card = el("article", "card req cg-hh");
+    const top = el("div", "row between req-top");
+    top.appendChild(el("span", st.cls, st.label));
+    top.appendChild(el("span", "req-due", h.kind === "family" ? "Family" : "Person"));
+    card.appendChild(top);
+    card.appendChild(el("h3", "", h.name));
+    if (h.sub) card.appendChild(el("p", "req-sub", h.sub));
+    const ul = el("ul", "cg-people");
+    (h.people || []).forEach(function (x) {
+      const li = el("li");
+      li.appendChild(el("span", "name", x.name + (x.child ? (x.age ? " (" + x.age + ")" : " (child)") : "")));
+      const c = cgContact(x);
+      if (c) li.appendChild(c);
+      ul.appendChild(li);
+    });
+    card.appendChild(ul);
+    if (p.addedByName) card.appendChild(el("p", "tiny muted cg-added", "Added by " + p.addedByName + (p.addedAt ? " · " + fmtDate(p.addedAt) : "")));
+    const acts = el("div", "req-actions cg-acts");
+    const sel = el("select", "input cg-status");
+    sel.setAttribute("aria-label", "Status for " + h.name);
+    Object.keys(CG_STATUS).forEach(function (k) {
+      const o = el("option", "", CG_STATUS[k].label);
+      o.value = k;
+      sel.appendChild(o);
+    });
+    sel.value = p.status;
+    sel.addEventListener("change", async function () {
+      sel.disabled = true;
+      const err = await cgPlacementCall(p, { status: sel.value }, "Status saved.");
+      sel.disabled = false;
+      if (err) { sel.value = p.status; toast(err); }
+    });
+    acts.appendChild(sel);
+    acts.appendChild(actionBtn("btn ghost sm", "Remove", function () {
+      openConfirm({
+        title: "Remove " + h.name + " from this group?",
+        text: "They go back to the list of people not in a group. Nothing else is deleted.",
+        okLabel: "Remove",
+        run: function () { return cgPlacementCall(p, { remove: true }, h.name + " removed from the group."); }
+      });
+    }));
+    card.appendChild(acts);
+    return card;
+  }
+
+  /** cgUpdatePlacement; returns null on success (state + screen updated) or an error message. */
+  async function cgPlacementCall(p, patch, okMsg) {
+    const res = await api("cgUpdatePlacement", Object.assign({ token: token(), id: p.id }, patch));
+    if (res.ok) {
+      state.cgGroup = res;
+      if (!$("viewGroup").hidden) renderGroup();
+      toast(okMsg);
+      return null;
+    }
+    if (handleSignedOut(res)) return null;
+    if (res.error === "not-found") { closeAllSheets(); toast(messageFor(res)); loadGroup(routeParam("group")); return null; }
+    return messageFor(res);
+  }
+
+  function cgGuestCard(x, showGroup) {
+    const st = CG_GUEST_STATUS[x.status] || CG_GUEST_STATUS.new;
+    const card = el("article", "card req cg-guest");
+    const top = el("div", "row between req-top");
+    top.appendChild(el("span", st.cls, st.label));
+    if (x.sunday) top.appendChild(el("span", "req-due", "Visited " + fmtDay(x.sunday)));
+    card.appendChild(top);
+    card.appendChild(el("h3", "", x.name));
+    const sub = [showGroup ? x.groupName : "", x.usher ? "Usher: " + x.usher : "", x.area].filter(Boolean).join(" · ");
+    if (sub) card.appendChild(el("p", "req-sub", sub));
+    if (x.contact) card.appendChild(el("p", "cg-guest-contact", x.contact));
+    if (x.note) card.appendChild(el("p", "req-details", x.note));
+    if (x.loggedByName) card.appendChild(el("p", "tiny muted cg-added", "Logged by " + x.loggedByName + " · " + fmtDate(x.createdAt)));
+    const acts = el("div", "req-actions");
+    if (x.status === "new") acts.appendChild(actionBtn("btn primary sm", "Reached out", function (b) { cgGuestQuick(x, "reached", b); }));
+    if (x.status === "reached") acts.appendChild(actionBtn("btn sage sm", "Came to group", function (b) { cgGuestQuick(x, "came", b); }));
+    acts.appendChild(actionBtn("btn ghost sm", "Edit", function () { openGuestSheet(x, x.groupId); }));
+    card.appendChild(acts);
+    return card;
+  }
+
+  function cgGuestPayload(x) {
+    return { token: token(), id: x.id, groupId: x.groupId, name: x.name, contact: x.contact || "", area: x.area || "",
+      sunday: x.sunday || "", usher: x.usher || "", note: x.note || "", status: x.status };
+  }
+
+  async function cgGuestQuick(x, status, btn) {
+    setBusy(btn, true);
+    const res = await api("cgSaveGuest", Object.assign(cgGuestPayload(x), { status: status }));
+    setBusy(btn, false);
+    if (res.ok) { cgAfterGuest(res); toast(status === "came" ? "Marked as came to group." : "Marked as reached out."); return; }
+    if (handleSignedOut(res)) return;
+    toast(messageFor(res));
+    if (res.error === "not-found") cgRefreshGuestViews();
+  }
+
+  /** After a guest save/delete: the response is the guest's group detail. */
+  function cgAfterGuest(res) {
+    if (!$("viewGroup").hidden && state.cgGroup && state.cgGroup.group) {
+      if (res.group && res.group.id === state.cgGroup.group.id) { state.cgGroup = res; renderGroup(); }
+      else loadGroup(state.cgGroup.group.id);   // the guest moved to another group
+    }
+    if (!$("viewGroupsAdmin").hidden) loadCgAdmin();
+  }
+
+  function cgRefreshGuestViews() {
+    if (!$("viewGroup").hidden) loadGroup(routeParam("group"));
+    if (!$("viewGroupsAdmin").hidden) loadCgAdmin();
+  }
+
+  $("cgGrSeg").addEventListener("click", function (ev) {
+    const b = ev.target.closest("button[data-v]");
+    if (!b) return;
+    state.cgFilter = b.dataset.v;
+    renderGroup();
+  });
+
+  $("cgGrAdd").addEventListener("click", function () {
+    const d = state.cgGroup;
+    if (!d || !d.group) return;
+    if (state.cgFilter === "guests") openGuestSheet(null, d.group.id);
+    else openPicker();
+  });
+
+  $("cgGrEdit").addEventListener("click", function () {
+    if (state.cgGroup && state.cgGroup.group) openGroupSheet(state.cgGroup.group);
+  });
+
+  /* ---- "Add people" picker: families / people from the church list (names only, grouped by household) ---- */
+
+  async function openPicker() {
+    const d = state.cgGroup;
+    if (!d || !d.group) return;
+    $("cgpContext").textContent = "Adding to " + d.group.name + ". A family can be in one group at a time.";
+    $("cgpSearch").value = "";
+    const list = $("cgpList");
+    list.textContent = "";
+    list.appendChild(el("p", "list-empty", "Loading…"));
+    state.cgPick = null;
+    openSheet($("cgPickerSheet"), $("cgpSearch"));
+    const seq = ++cgPickSeq;
+    const res = await api("cgListHouseholds", { token: token(), groupId: d.group.id });
+    if (seq !== cgPickSeq || $("cgPickerSheet").hidden) return;
+    if (res.ok) { state.cgPick = res; renderPicker(); return; }
+    if (handleSignedOut(res)) return;
+    list.textContent = "";
+    list.appendChild(el("p", "list-empty", messageFor(res)));
+  }
+
+  function renderPicker() {
+    const p = state.cgPick;
+    const list = $("cgpList");
+    list.textContent = "";
+    if (!p) return;
+    const q = $("cgpSearch").value.trim().toLowerCase();
+    const rows = (p.households || []).filter(function (h) {
+      if (!q) return true;
+      const hay = [h.name, h.sub].concat((h.people || []).map(function (x) { return x.name; })).join(" ").toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+    if (!(p.households || []).length) {
+      list.appendChild(el("p", "list-empty", "The church list is empty. An elder runs the import to fill it (see the handoff notes)."));
+      return;
+    }
+    if (!rows.length) { list.appendChild(el("p", "list-empty", "No one matches “" + $("cgpSearch").value.trim() + "”.")); return; }
+    rows.slice(0, 200).forEach(function (h) {
+      const row = el("div", "person cg-pick-row");
+      const ini = el("span", "ini", initials(h.name));
+      ini.setAttribute("aria-hidden", "true");
+      row.appendChild(ini);
+      const t = el("span", "grow");
+      t.appendChild(el("span", "name", h.name));
+      t.appendChild(el("span", "sub", h.sub || ""));
+      row.appendChild(t);
+      if (!h.placement) {
+        row.appendChild(actionBtn("btn sage sm", "Add", function (b) { cgPlace(h, b); }));
+      } else if (h.placement.here) {
+        row.appendChild(el("span", "pill ok sm", "In this group"));
+      } else {
+        row.appendChild(el("span", "pill sm cg-taken", "In " + h.placement.groupName));
+      }
+      list.appendChild(row);
+    });
+    if (rows.length > 200) list.appendChild(el("p", "list-empty", "Showing 200 of " + rows.length + ". Search to narrow it down."));
+  }
+
+  $("cgpSearch").addEventListener("input", renderPicker);
+
+  async function cgPlace(h, btn) {
+    const p = state.cgPick;
+    if (!p) return;
+    setBusy(btn, true);
+    const res = await api("cgPlace", { token: token(), groupId: p.groupId, householdId: h.id });
+    setBusy(btn, false);
+    if (res.ok) {
+      state.cgGroup = res;
+      state.cgFilter = "people";
+      if (!$("viewGroup").hidden) renderGroup();
+      h.placement = { placementId: res.placementId || "", groupId: p.groupId, groupName: p.groupName, here: true, status: "reached" };
+      renderPicker();
+      toast(h.name + " added.");
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    toast(messageFor(res));
+  }
+
+  /* ---- group sheet (elders add / edit / remove; a group's own leader edits details) ---- */
+
+  function openGroupSheet(g) {
+    cgGroupEditing = g || null;
+    $("cgGroupSheetTitle").textContent = g ? "Edit group" : "New group";
+    $("cgfName").value = g ? g.name : "";
+    $("cgfMeets").value = g ? g.meets : "";
+    $("cgfArea").value = g ? g.area : "";
+    $("cgfNewHint").hidden = !!g;
+    $("cgfSave").querySelector(".btn-label").textContent = g ? "Save changes" : "Add group";
+    $("cgfArchiveWrap").hidden = !(g && isElder());
+    setError($("cgfErr"), "");
+    openSheet($("cgGroupSheet"), g ? $("cgGroupSheet") : $("cgfName"));
+  }
+
+  $("cgGroupForm").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    const name = $("cgfName").value.replace(/\s+/g, " ").trim();
+    if (!name) { setError($("cgfErr"), "Give the group a name."); $("cgfName").focus(); return; }
+    const was = cgGroupEditing;
+    const payload = { token: token(), name: name, meets: $("cgfMeets").value, area: $("cgfArea").value };
+    if (was) payload.id = was.id;
+    const btn = $("cgfSave");
+    setBusy(btn, true);
+    setError($("cgfErr"), "");
+    const res = await api("cgSaveGroup", payload);
+    setBusy(btn, false);
+    if (res.ok && res.group) {
+      closeAllSheets();
+      toast(was ? "Saved." : "Group added. Assign its leaders under Leaders.");
+      if (!$("viewGroup").hidden && state.cgGroup && state.cgGroup.group && state.cgGroup.group.id === res.group.id) {
+        state.cgGroup.group = res.group;
+        renderGroup();
+      }
+      if (!$("viewGroupsAdmin").hidden) loadCgAdmin();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (res.error === "not-found") { closeAllSheets(); toast(messageFor(res)); location.hash = "#groups"; return; }
+    setError($("cgfErr"), messageFor(res));
+    const focus = { name: "cgfName", meets: "cgfMeets", area: "cgfArea" }[res.field];
+    if (focus) $(focus).focus();
+  });
+
+  $("cgfArchive").addEventListener("click", function () {
+    const g = cgGroupEditing;
+    if (!g) return;
+    const c = g.counts || {};
+    const people = (Number(c.committed) || 0) + (Number(c.reached) || 0) + (Number(c.notnow) || 0);
+    const items = [];
+    if ((g.team || []).length) items.push(plural(g.team.length, "team assignment is", "team assignments are") + " kept but hidden");
+    if (people) items.push(plural(people, "family or person becomes", "families and people become") + " free to add to another group");
+    openConfirm({
+      title: "Remove " + g.name + "?",
+      text: "The group is archived: it leaves every list and stops being anyone’s My group. Nobody is deleted, and you can restore it from Groups admin.",
+      items: items,
+      okLabel: "Remove group",
+      run: async function () {
+        const res = await api("cgArchiveGroup", { token: token(), id: g.id, archived: true });
+        if (res.ok) {
+          closeAllSheets();
+          toast(g.name + " removed. Restore it from Groups admin.");
+          state.cgGroup = null;
+          if (!$("viewGroupsAdmin").hidden) loadCgAdmin();
+          else location.hash = "#groups-admin";
+          return null;
+        }
+        if (handleSignedOut(res)) return null;
+        return messageFor(res);
+      }
+    });
+  });
+
+  /* ---- guest sheet (log / edit a new guest; elders can hand a guest to another group) ---- */
+
+  function openGuestSheet(x, groupId) {
+    cgGuestEditing = x || null;
+    cgGuestGroupId = x ? x.groupId : (groupId || "");
+    $("cgGuestSheetTitle").textContent = x ? "Edit guest" : "New guest";
+    $("cggName").value = x ? x.name : "";
+    $("cggContact").value = x ? x.contact : "";
+    $("cggSunday").value = x && x.sunday ? x.sunday : "";
+    $("cggUsher").value = x ? x.usher : "";
+    $("cggArea").value = x ? x.area : "";
+    $("cggNote").value = x ? x.note : "";
+    const groups = cgLiveGroups();
+    const pickGroup = isElder() && (!!x || !groupId) && groups.length > 0;
+    const sel = $("cggGroup");
+    sel.textContent = "";
+    groups.forEach(function (g) {
+      const o = el("option", "", g.name);
+      o.value = g.id;
+      sel.appendChild(o);
+    });
+    if (pickGroup) sel.value = groups.some(function (g) { return g.id === cgGuestGroupId; }) ? cgGuestGroupId : groups[0].id;
+    $("cggGroupField").hidden = !pickGroup;
+    $("cggStatusField").hidden = !x;
+    $("cggStatus").value = x ? x.status : "new";
+    $("cggSave").querySelector(".btn-label").textContent = x ? "Save changes" : "Add guest";
+    $("cggDeleteWrap").hidden = !x;
+    setError($("cggErr"), "");
+    openSheet($("cgGuestSheet"), x ? $("cgGuestSheet") : $("cggName"));
+  }
+
+  $("cgGuestForm").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    const name = $("cggName").value.replace(/\s+/g, " ").trim();
+    if (!name) { setError($("cggErr"), "Add their name."); $("cggName").focus(); return; }
+    const sunday = $("cggSunday").value.trim();
+    if (sunday && !YMD_RE.test(sunday)) { setError($("cggErr"), "Pick the Sunday they visited, or leave it blank."); $("cggSunday").focus(); return; }
+    const was = cgGuestEditing;
+    const groupId = $("cggGroupField").hidden ? cgGuestGroupId : $("cggGroup").value;
+    if (!groupId) { setError($("cggErr"), "Add a group first."); return; }
+    const payload = { token: token(), groupId: groupId, name: name, contact: $("cggContact").value, area: $("cggArea").value,
+      sunday: sunday, usher: $("cggUsher").value, note: $("cggNote").value };
+    if (was) { payload.id = was.id; payload.status = $("cggStatus").value; }
+    const btn = $("cggSave");
+    setBusy(btn, true);
+    setError($("cggErr"), "");
+    const res = await api("cgSaveGuest", payload);
+    setBusy(btn, false);
+    if (res.ok) {
+      closeAllSheets();
+      state.cgFilter = "guests";
+      cgAfterGuest(res);
+      toast(was ? "Saved." : "Guest added.");
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (res.error === "not-found") { closeAllSheets(); toast(messageFor(res)); cgRefreshGuestViews(); return; }
+    setError($("cggErr"), messageFor(res));
+    const focus = { name: "cggName", contact: "cggContact", sunday: "cggSunday", usher: "cggUsher", area: "cggArea",
+      note: "cggNote", groupId: "cggGroup", status: "cggStatus" }[res.field];
+    if (focus && !$(focus).closest("[hidden]")) $(focus).focus();
+  });
+
+  $("cggDelete").addEventListener("click", function () {
+    const x = cgGuestEditing;
+    if (!x) return;
+    openConfirm({
+      title: "Delete " + x.name + "?",
+      text: "They disappear from the new-guests list for everyone.",
+      okLabel: "Delete guest",
+      run: async function () {
+        const res = await api("cgDeleteGuest", { token: token(), id: x.id });
+        if (res.ok) { closeAllSheets(); cgAfterGuest(res); toast("Guest deleted."); return null; }
+        if (handleSignedOut(res)) return null;
+        if (res.error === "not-found") { closeAllSheets(); toast(messageFor(res)); cgRefreshGuestViews(); return null; }
+        return messageFor(res);
+      }
+    });
+  });
+
+  /* ---- guide library + materials (#guide, #guide/{id}): read-only for leaders, elders edit ---- */
+
+  async function fetchGuide(onDone) {
+    const seq = ++cgSeq;
+    const res = await api("cgListGuide", { token: token() });
+    if (seq !== cgSeq) return;
+    if (res.ok) { state.cgGuide = res; onDone(); return; }
+    if (handleSignedOut(res)) return;
+    if (res.error === "forbidden") { leaveArea(res); return; }
+    onDone(res);
+  }
+
+  function loadGuide() {
+    if (state.cgGuide) renderGuide();
+    else { $("cgGuideSkel").hidden = false; $("cgGuideBody").hidden = true; }
+    fetchGuide(function (err) {
+      if (!err) { if (!$("viewGuide").hidden) renderGuide(); return; }
+      if (!state.cgGuide) showListError($("cgGuideSkel"), $("cgGuideBody"), err, loadGuide);
+      else toast(messageFor(err));
+    });
+  }
+
+  function renderGuide() {
+    const d = state.cgGuide || {};
+    const body = $("cgGuideBody");
+    body.textContent = "";
+    if (d.canEdit) {
+      const row = el("div", "row cg-guide-add");
+      row.appendChild(actionBtn("btn sage sm", "Add page", function () { openGuideSheet(null, "page"); }));
+      row.appendChild(actionBtn("btn sage sm", "Add material", function () { openGuideSheet(null, "link"); }));
+      body.appendChild(row);
+    }
+    const pages = Array.isArray(d.pages) ? d.pages : [];
+    body.appendChild(el("p", "label", "Guide pages"));
+    const pl = el("div", "card list-card");
+    if (!pages.length) pl.appendChild(el("p", "list-empty", d.canEdit ? "No guide pages yet. Tap Add page." : "No guide pages yet."));
+    pages.forEach(function (p, i) {
+      const a = el("a", "person");
+      a.href = "#guide/" + encodeURIComponent(p.id);
+      const n = el("span", "ini", String(i + 1));
+      n.setAttribute("aria-hidden", "true");
+      a.appendChild(n);
+      const t = el("span", "grow");
+      t.appendChild(el("span", "name", p.title));
+      if (p.subtitle) t.appendChild(el("span", "sub", p.subtitle));
+      a.appendChild(t);
+      a.appendChild(icon("chev", "chev"));
+      pl.appendChild(a);
+    });
+    body.appendChild(pl);
+
+    const links = Array.isArray(d.links) ? d.links : [];
+    body.appendChild(el("p", "label", "Materials"));
+    const ml = el("div", "card list-card");
+    if (!links.length) ml.appendChild(el("p", "list-empty", d.canEdit ? "No materials yet. Tap Add material." : "No materials yet."));
+    links.forEach(function (m) {
+      const row = el("div", "person cg-mat");
+      const t = el("span", "grow");
+      t.appendChild(el("span", "name", m.title));
+      if (m.note) t.appendChild(el("span", "sub", m.note));
+      const chips = el("span", "cg-mat-chips");
+      if (m.url && HTTPS_RE.test(m.url)) {
+        const a = el("a", "linkchip");
+        a.href = m.url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.appendChild(icon("link"));
+        a.appendChild(el("span", "ellip", linkLabel(m.url)));
+        a.setAttribute("aria-label", "Open " + m.title);
+        chips.appendChild(a);
+      } else {
+        chips.appendChild(el("span", "pill amber sm", "Needs a link"));
+      }
+      if (m.featured) chips.appendChild(el("span", "pill ok sm", "Featured"));
+      t.appendChild(chips);
+      row.appendChild(t);
+      if (d.canEdit) row.appendChild(actionBtn("btn ghost sm", "Edit", function () { openGuideSheet(m, "link"); }));
+      ml.appendChild(row);
+    });
+    body.appendChild(ml);
+    if (d.canEdit && links.some(function (m) { return m.needsLink; })) {
+      body.appendChild(cgHint("“Needs a link” items were uploaded files in the old app. Share each file from Google Drive, then tap Edit and paste the link. Only elders see these until then.", true));
+    }
+    $("cgGuideSkel").hidden = true;
+    body.hidden = false;
+  }
+
+  function loadGuidePage(id) {
+    const draw = function () { if (!$("viewGuidePage").hidden) renderGuidePage(id); };
+    if (state.cgGuide) draw();
+    else { $("cgPageTitle").textContent = "Guide"; $("cgPageEdit").hidden = true; $("cgPageSkel").hidden = false; $("cgPageBody").hidden = true; }
+    fetchGuide(function (err) {
+      if (!err) { draw(); return; }
+      if (state.cgGuide) { toast(messageFor(err)); return; }
+      const body = $("cgPageBody");
+      body.textContent = "";
+      body.appendChild(el("p", "list-empty", messageFor(err)));
+      $("cgPageSkel").hidden = true;
+      body.hidden = false;
+    });
+  }
+
+  function renderGuidePage(id) {
+    const d = state.cgGuide || {};
+    const page = (Array.isArray(d.pages) ? d.pages : []).filter(function (p) { return p.id === id; })[0];
+    const body = $("cgPageBody");
+    body.textContent = "";
+    $("cgPageSkel").hidden = true;
+    body.hidden = false;
+    if (!page) {
+      $("cgPageTitle").textContent = "Guide";
+      $("cgPageEdit").hidden = true;
+      body.appendChild(el("p", "empty-title", "Page not found"));
+      body.appendChild(el("p", "small muted", "It may have been deleted."));
+      const a = el("a", "btn sage sm cg-back", "Back to the Guide");
+      a.href = "#guide";
+      body.appendChild(a);
+      return;
+    }
+    $("cgPageTitle").textContent = page.title;
+    $("cgPageEdit").hidden = !d.canEdit;
+    body.appendChild(el("h1", "cg-page-title", page.title));
+    if (page.subtitle) body.appendChild(el("p", "cg-page-sub", page.subtitle));
+    const content = el("div", "cg-md");
+    content.appendChild(cgMarkdown(page.body));
+    body.appendChild(content);
+  }
+
+  $("cgPageEdit").addEventListener("click", function () {
+    const id = routeParam("guide");
+    const page = state.cgGuide && (state.cgGuide.pages || []).filter(function (p) { return p.id === id; })[0];
+    if (page) openGuideSheet(page, "page");
+  });
+
+  /** **bold**, *italic* and [text](https://link) inside one line, as DOM nodes. */
+  function cgInline(parent, text) {
+    const re = /\*\*([^*]+)\*\*|\*([^*\s][^*]*)\*|\[([^\]]+)\]\((https:\/\/[^\s)<>"'`]+)\)/g;
+    let last = 0;
+    let m;
+    while ((m = re.exec(text))) {
+      if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+      if (m[1] !== undefined) parent.appendChild(el("strong", "", m[1]));
+      else if (m[2] !== undefined) parent.appendChild(el("em", "", m[2]));
+      else {
+        const a = el("a", "", m[3]);
+        a.href = m[4];
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        parent.appendChild(a);
+      }
+      last = re.lastIndex;
+    }
+    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+  }
+
+  const CG_BLOCK_RE = /^(#{1,3}\s|[-*]\s|\d+[.)]\s|>|!\s|\|)/;
+
+  /** Small, safe Markdown subset for guide pages: # / ## / ### headings, - lists, 1. lists, > quotes, ! tips,
+      | tables |, paragraphs, and the inline marks above. Built with createElement only (no HTML is ever parsed). */
+  function cgMarkdown(src) {
+    const frag = document.createDocumentFragment();
+    const lines = String(src || "").replace(/\r\n?/g, "\n").split("\n");
+    let i = 0;
+    const take = function (re) {
+      const out = [];
+      while (i < lines.length && re.test(lines[i].trim())) { out.push(lines[i].trim()); i++; }
+      return out;
+    };
+    while (i < lines.length) {
+      const t = lines[i].trim();
+      let m;
+      if (!t) { i++; continue; }
+      if ((m = /^(#{1,3})\s+(.*)$/.exec(t))) {
+        const h = el(m[1].length === 3 ? "h4" : "h3");
+        cgInline(h, m[2]);
+        frag.appendChild(h);
+        i++;
+      } else if (/^[-*]\s+/.test(t)) {
+        const ul = el("ul");
+        take(/^[-*]\s+/).forEach(function (s) { const li = el("li"); cgInline(li, s.replace(/^[-*]\s+/, "")); ul.appendChild(li); });
+        frag.appendChild(ul);
+      } else if (/^\d+[.)]\s+/.test(t)) {
+        const ol = el("ol");
+        take(/^\d+[.)]\s+/).forEach(function (s) { const li = el("li"); cgInline(li, s.replace(/^\d+[.)]\s+/, "")); ol.appendChild(li); });
+        frag.appendChild(ol);
+      } else if (/^>/.test(t)) {
+        const q = el("blockquote");
+        const p = el("p");
+        cgInline(p, take(/^>/).map(function (s) { return s.replace(/^>\s?/, ""); }).join(" "));
+        q.appendChild(p);
+        frag.appendChild(q);
+      } else if (/^!\s+/.test(t)) {
+        const box = el("div", "hintcard cg-tip");
+        box.appendChild(icon("info"));
+        const s = el("span");
+        cgInline(s, t.replace(/^!\s+/, ""));
+        box.appendChild(s);
+        frag.appendChild(box);
+        i++;
+      } else if (/^\|.*\|$/.test(t)) {
+        const rows = take(/^\|.*\|$/).filter(function (s) { return !/^\|[\s:|-]+\|$/.test(s); }).map(function (s) {
+          return s.replace(/^\|/, "").replace(/\|$/, "").split("|").map(function (c) { return c.trim(); });
+        });
+        const wrap = el("div", "cg-table");
+        const table = el("table");
+        rows.forEach(function (cells, r) {
+          const tr = el("tr");
+          cells.forEach(function (c) { const td = el(r === 0 ? "th" : "td"); cgInline(td, c); tr.appendChild(td); });
+          if (r === 0) { const th = el("thead"); th.appendChild(tr); table.appendChild(th); }
+          else {
+            let tb = table.querySelector("tbody");
+            if (!tb) { tb = el("tbody"); table.appendChild(tb); }
+            tb.appendChild(tr);
+          }
+        });
+        wrap.appendChild(table);
+        frag.appendChild(wrap);
+      } else {
+        const parts = [t];
+        i++;
+        while (i < lines.length && lines[i].trim() && !CG_BLOCK_RE.test(lines[i].trim())) { parts.push(lines[i].trim()); i++; }
+        const p = el("p");
+        cgInline(p, parts.join(" "));
+        frag.appendChild(p);
+      }
+    }
+    return frag;
+  }
+
+  function openGuideSheet(item, kind) {
+    cgGuideEditing = item || null;
+    cgGuideKind = item ? item.kind : kind;
+    const page = cgGuideKind === "page";
+    $("cgGuideSheetTitle").textContent = item ? (page ? "Edit guide page" : "Edit material") : (page ? "New guide page" : "New material");
+    $("cgdPageFields").hidden = !page;
+    $("cgdLinkFields").hidden = page;
+    $("cgdTitle").value = item ? item.title : "";
+    $("cgdSub").value = item && page ? item.subtitle : "";
+    $("cgdBody").value = item && page ? item.body : "";
+    $("cgdOrder").value = item && page && item.order ? String(item.order) : "";
+    $("cgdUrl").value = item && !page ? item.url : "";
+    $("cgdNote").value = item && !page ? item.note : "";
+    $("cgdFeatured").checked = !!(item && !page && item.featured);
+    $("cgdSave").querySelector(".btn-label").textContent = item ? "Save changes" : (page ? "Add page" : "Add material");
+    $("cgdDelete").querySelector(".btn-label").textContent = page ? "Delete page" : "Delete material";
+    $("cgdDeleteWrap").hidden = !item;
+    setError($("cgdErr"), "");
+    openSheet($("cgGuideSheet"), item ? $("cgGuideSheet") : $("cgdTitle"));
+  }
+
+  function cgGuideRefresh() {
+    if (!$("viewGuide").hidden) renderGuide();
+    if (!$("viewGuidePage").hidden) renderGuidePage(routeParam("guide"));
+  }
+
+  $("cgGuideForm").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    const page = cgGuideKind === "page";
+    const title = $("cgdTitle").value.replace(/\s+/g, " ").trim();
+    if (!title) { setError($("cgdErr"), "Add a title."); $("cgdTitle").focus(); return; }
+    const payload = { token: token(), title: title };
+    if (page) {
+      if (!$("cgdBody").value.trim()) { setError($("cgdErr"), "Add the page text."); $("cgdBody").focus(); return; }
+      payload.subtitle = $("cgdSub").value;
+      payload.body = $("cgdBody").value;
+      const order = $("cgdOrder").value.trim();
+      if (order) {
+        if (!/^\d{1,4}$/.test(order) || Number(order) < 1) { setError($("cgdErr"), "Order must be a whole number from 1 to 9999."); $("cgdOrder").focus(); return; }
+        payload.order = Number(order);
+      }
+    } else {
+      const url = $("cgdUrl").value.trim();
+      if (!HTTPS_RE.test(url)) { setError($("cgdErr"), "Paste a link that starts with https:// (share files from Google Drive)."); $("cgdUrl").focus(); return; }
+      payload.url = url;
+      payload.note = $("cgdNote").value;
+      payload.featured = $("cgdFeatured").checked;
+    }
+    const was = cgGuideEditing;
+    if (was) payload.id = was.id;
+    else payload.kind = cgGuideKind;
+    const btn = $("cgdSave");
+    setBusy(btn, true);
+    setError($("cgdErr"), "");
+    const res = await api("cgSaveGuide", payload);
+    setBusy(btn, false);
+    if (res.ok && res.item) {
+      const d = state.cgGuide;
+      if (d) {
+        const key = res.item.kind === "page" ? "pages" : "links";
+        const list = (d[key] || []).filter(function (x) { return x.id !== res.item.id; });
+        list.push(res.item);
+        if (key === "pages") list.sort(function (a, b) { return (a.order - b.order) || a.title.localeCompare(b.title); });
+        else if (!was) { list.pop(); list.unshift(res.item); }
+        else list.sort(function (a, b) { return String(a.createdAt) < String(b.createdAt) ? 1 : -1; });
+        d[key] = list;
+      }
+      closeAllSheets();
+      cgGuideRefresh();
+      toast(was ? "Saved." : "Added to the guide.");
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (res.error === "not-found") { closeAllSheets(); toast(messageFor(res)); state.cgGuide = null; location.hash = "#guide"; loadGuide(); return; }
+    setError($("cgdErr"), messageFor(res));
+    const focus = { title: "cgdTitle", subtitle: "cgdSub", body: "cgdBody", order: "cgdOrder", url: "cgdUrl", note: "cgdNote" }[res.field];
+    if (focus && !$(focus).closest("[hidden]")) $(focus).focus();
+  });
+
+  $("cgdDelete").addEventListener("click", function () {
+    const item = cgGuideEditing;
+    if (!item) return;
+    openConfirm({
+      title: "Delete “" + item.title + "”?",
+      text: "It disappears from the guide for everyone.",
+      okLabel: "Delete",
+      run: async function () {
+        const res = await api("cgDeleteGuide", { token: token(), id: item.id });
+        if (res.ok || res.error === "not-found") {
+          if (state.cgGuide) {
+            state.cgGuide.pages = (state.cgGuide.pages || []).filter(function (x) { return x.id !== item.id; });
+            state.cgGuide.links = (state.cgGuide.links || []).filter(function (x) { return x.id !== item.id; });
+          }
+          closeAllSheets();
+          toast(res.ok ? "Deleted." : messageFor(res));
+          if (!$("viewGuidePage").hidden) location.hash = "#guide";
+          else cgGuideRefresh();
+          return null;
+        }
+        if (handleSignedOut(res)) return null;
+        return messageFor(res);
+      }
+    });
+  });
+
+  /* ---- elder admin (#groups-admin): groups, team assignments, all new guests ---- */
+
+  async function loadCgAdmin() {
+    const seq = ++cgSeq;
+    if (state.cgAdmin) renderCgAdmin();
+    else { $("cgAdmSkel").hidden = false; $("cgAdmBody").hidden = true; }
+    const res = await api("cgAdmin", { token: token() });
+    if (seq !== cgSeq) return;
+    if (res.ok) {
+      state.cgAdmin = res;
+      if (!$("viewGroupsAdmin").hidden) renderCgAdmin();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (res.error === "forbidden") { state.cgAdmin = null; toast(messageFor(res)); location.hash = "#groups"; return; }
+    if (!state.cgAdmin) showListError($("cgAdmSkel"), $("cgAdmBody"), res, loadCgAdmin);
+    else toast(messageFor(res));
+  }
+
+  function renderCgAdmin() {
+    const d = state.cgAdmin || {};
+    const f = state.cgAdmFilter;
+    const groups = Array.isArray(d.groups) ? d.groups : [];
+    const live = groups.filter(function (g) { return !g.archived; });
+    const members = Array.isArray(d.members) ? d.members : [];
+    const guests = Array.isArray(d.guests) ? d.guests : [];
+    const labels = { groups: ["Groups", live.length], team: ["Leaders", members.length], guests: ["Guests", guests.length] };
+    Array.prototype.forEach.call($("cgAdmSeg").querySelectorAll("button"), function (b) {
+      const v = b.dataset.v;
+      b.setAttribute("aria-pressed", v === f ? "true" : "false");
+      b.textContent = labels[v][0] + (labels[v][1] ? " · " + labels[v][1] : "");
+    });
+    $("cgAdmAdd").setAttribute("aria-label", f === "groups" ? "Add group" : f === "team" ? "Assign someone to a group" : "Add guest");
+    $("cgAdmAdd").hidden = f !== "groups" && !live.length;
+    const body = $("cgAdmBody");
+    body.textContent = "";
+
+    if (f === "groups") {
+      const hh = d.households || {};
+      body.appendChild(el("p", "small muted", plural(hh.total, "family or person", "families and people") + " in the church list · " +
+        (Number(hh.unplaced) || 0) + " not in a group yet."));
+      const list = el("div", "stack-sm");
+      if (!live.length) list.appendChild(emptyState("community_groups", "No groups yet", "Tap + to add the first group. New groups start empty."));
+      live.forEach(function (g) {
+        const card = el("div", "proj");
+        const top = el("div", "proj-top");
+        const t = el("span", "grow");
+        t.appendChild(el("span", "proj-title", g.name));
+        t.appendChild(el("span", "proj-sub", cgWhere(g) || "No meeting details yet"));
+        top.appendChild(t);
+        card.appendChild(top);
+        const foot = el("div", "proj-foot");
+        foot.appendChild(el("span", "proj-sub ellip", cgLeaders(g)));
+        foot.appendChild(el("span", "proj-count", cgCountLine(g.counts)));
+        card.appendChild(foot);
+        const acts = el("div", "req-actions cg-adm-acts");
+        const open = el("a", "btn sage sm", "Open");
+        open.href = "#group/" + encodeURIComponent(g.id);
+        acts.appendChild(open);
+        acts.appendChild(actionBtn("btn ghost sm", "Edit", function () { openGroupSheet(g); }));
+        card.appendChild(acts);
+        list.appendChild(card);
+      });
+      body.appendChild(list);
+      const archived = groups.filter(function (g) { return g.archived; });
+      if (archived.length) {
+        body.appendChild(el("p", "label grey", "Removed groups"));
+        const box = el("div", "card list-card");
+        archived.forEach(function (g) {
+          const row = el("div", "person");
+          const t = el("span", "grow");
+          t.appendChild(el("span", "name", g.name));
+          t.appendChild(el("span", "sub", "Removed " + fmtDate(g.archivedAt)));
+          row.appendChild(t);
+          row.appendChild(actionBtn("btn sage sm", "Restore", function (b) { cgRestore(g, b); }));
+          box.appendChild(row);
+        });
+        body.appendChild(box);
+      }
+    } else if (f === "team") {
+      const lonely = Array.isArray(d.unassignedLeaders) ? d.unassignedLeaders : [];
+      if (lonely.length) {
+        body.appendChild(cgHint("Group leaders with no group yet: " + lonely.map(function (p) { return p.name; }).join(", ") +
+          ". Tap + to assign them.", true));
+      }
+      body.appendChild(el("p", "tiny muted", "Roles open the area; only these assignments put someone in a group. Being an elder or group leader never makes a group someone’s My group."));
+      if (!live.length) body.appendChild(emptyState("community_groups", "No groups yet", "Add a group under Groups first."));
+      live.forEach(function (g) {
+        body.appendChild(el("p", "label", g.name));
+        const box = el("div", "card list-card");
+        const mine = members.filter(function (m) { return m.groupId === g.id; });
+        if (!mine.length) box.appendChild(el("p", "list-empty", "No one assigned yet."));
+        mine.forEach(function (m) {
+          const row = el("button", "person");
+          row.type = "button";
+          const ini = el("span", "ini", initials(m.name));
+          ini.setAttribute("aria-hidden", "true");
+          row.appendChild(ini);
+          const t = el("span", "grow");
+          t.appendChild(el("span", "name", m.name + (m.active ? "" : " (inactive)")));
+          t.appendChild(el("span", "sub", CG_ROLE_LABELS[m.teamRole] || "Member"));
+          row.appendChild(t);
+          if (!m.hasAreaRole) row.appendChild(el("span", "pill amber sm", "No area role"));
+          row.appendChild(icon("chev", "chev"));
+          row.addEventListener("click", function () { openMemberSheet(m, m.groupId); });
+          box.appendChild(row);
+        });
+        const add = actionBtn("btn ghost sm cg-assign", "Assign to " + g.name, function () { openMemberSheet(null, g.id); });
+        box.appendChild(add);
+        body.appendChild(box);
+      });
+    } else {
+      if (!guests.length) body.appendChild(emptyState("community_groups", "No new guests", "Guests logged for any group show up here."));
+      guests.forEach(function (x) { body.appendChild(cgGuestCard(x, true)); });
+    }
+    $("cgAdmSkel").hidden = true;
+    body.hidden = false;
+  }
+
+  async function cgRestore(g, btn) {
+    setBusy(btn, true);
+    const res = await api("cgArchiveGroup", { token: token(), id: g.id, archived: false });
+    setBusy(btn, false);
+    if (res.ok) {
+      const n = Number(res.released) || 0;
+      toast(g.name + " restored." + (n ? " " + plural(n, "family was", "families were") + " placed in another group meanwhile and stay there." : ""));
+      loadCgAdmin();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    toast(messageFor(res));
+  }
+
+  $("cgAdmSeg").addEventListener("click", function (ev) {
+    const b = ev.target.closest("button[data-v]");
+    if (!b) return;
+    state.cgAdmFilter = b.dataset.v;
+    renderCgAdmin();
+  });
+
+  $("cgAdmAdd").addEventListener("click", function () {
+    if (state.cgAdmFilter === "team") openMemberSheet(null, "");
+    else if (state.cgAdmFilter === "guests") openGuestSheet(null, "");
+    else openGroupSheet(null);
+  });
+
+  /* ---- assignment sheet (elders: who is in which group, with which team role) ---- */
+
+  function openMemberSheet(m, groupId) {
+    const d = state.cgAdmin;
+    if (!d) return;
+    const live = cgLiveGroups();
+    if (!live.length) { toast("Add a group first."); return; }
+    cgMemberEditing = m || null;
+    $("cgMemberSheetTitle").textContent = m ? "Change role" : "Assign to a group";
+    const ps = $("cgmPerson");
+    ps.textContent = "";
+    const people = Array.isArray(d.people) ? d.people : [];
+    if (m) {
+      const o = el("option", "", m.name);
+      o.value = m.personId;
+      ps.appendChild(o);
+    } else {
+      [["Group leaders", people.filter(function (p) { return p.groupLeader; })],
+       ["Elders", people.filter(function (p) { return p.elder && !p.groupLeader; })],
+       ["Everyone else (no area role)", people.filter(function (p) { return !p.elder && !p.groupLeader; })]].forEach(function (grp) {
+        if (!grp[1].length) return;
+        const og = document.createElement("optgroup");
+        og.label = grp[0];
+        grp[1].forEach(function (p) {
+          const o = el("option", "", p.name + (state.me && p.id === state.me.id ? " (you)" : ""));
+          o.value = p.id;
+          og.appendChild(o);
+        });
+        ps.appendChild(og);
+      });
+    }
+    ps.disabled = !!m;
+    const gs = $("cgmGroup");
+    gs.textContent = "";
+    live.forEach(function (g) {
+      const o = el("option", "", g.name);
+      o.value = g.id;
+      gs.appendChild(o);
+    });
+    gs.value = live.some(function (g) { return g.id === groupId; }) ? groupId : live[0].id;
+    gs.disabled = !!m;
+    $("cgmRole").value = m ? m.teamRole : "leader";
+    $("cgmSave").querySelector(".btn-label").textContent = m ? "Save" : "Assign";
+    $("cgmRemoveWrap").hidden = !m;
+    setError($("cgmErr"), "");
+    openSheet($("cgMemberSheet"), m ? $("cgMemberSheet") : ps);
+  }
+
+  $("cgMemberForm").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    const personId = $("cgmPerson").value;
+    if (!personId) { setError($("cgmErr"), "Pick a person."); return; }
+    const btn = $("cgmSave");
+    setBusy(btn, true);
+    setError($("cgmErr"), "");
+    const res = await api("cgSaveMember", { token: token(), groupId: $("cgmGroup").value, personId: personId, teamRole: $("cgmRole").value });
+    setBusy(btn, false);
+    if (res.ok) {
+      closeAllSheets();
+      const name = res.member ? res.member.name : "They";
+      toast(res.hasAreaRole ? "Saved." : "Saved. " + name + " has no Group leader or Elder role, so they can’t open Community Groups yet. Add the role in Me › People and roles.");
+      loadCgAdmin();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (res.error === "forbidden") { closeAllSheets(); leaveArea(res); return; }
+    setError($("cgmErr"), messageFor(res));
+  });
+
+  $("cgmRemove").addEventListener("click", function () {
+    const m = cgMemberEditing;
+    if (!m) return;
+    openConfirm({
+      title: "Remove " + m.name + " from " + m.groupName + "?",
+      text: "Their roles and account stay as they are. The group is no longer their My group.",
+      okLabel: "Remove",
+      run: async function () {
+        const res = await api("cgRemoveMember", { token: token(), id: m.id });
+        if (res.ok || res.error === "not-found") {
+          closeAllSheets();
+          toast(res.ok ? m.name + " removed from " + m.groupName + "." : messageFor(res));
+          loadCgAdmin();
+          return null;
+        }
+        if (handleSignedOut(res)) return null;
+        return messageFor(res);
+      }
+    });
+  });
+
   /* ---------------- bottom sheets ---------------- */
 
   const sheetFocusStack = [];
   let confirmRun = null;
   let confirmBusy = false;
   // Content sheets (one at a time) + the confirm sheet that can stack on top of them.
-  const CONTENT_SHEETS = ["personSheet", "designSheet", "eventSheet", "projectSheet", "taskSheet"];
+  const CONTENT_SHEETS = ["personSheet", "designSheet", "eventSheet", "projectSheet", "taskSheet",
+    "cgGroupSheet", "cgMemberSheet", "cgGuestSheet", "cgGuideSheet", "cgPickerSheet"];
 
   CONTENT_SHEETS.concat(["confirmSheet"]).forEach(function (id) { $(id).tabIndex = -1; });
 
@@ -3544,12 +5138,17 @@
   if (typeof APP_NAME === "string" && APP_NAME) document.title = APP_NAME;
 
   async function boot() {
-    // ?mock=1&screen=code|home|projects|project|updates|me|people|design|calendar jumps straight to a screen for visual
-    // checks (&screen=project opens the "Christmas Eve service" fixture; &project=<id> picks another).
+    // ?mock=1&screen=code|home|projects|project|updates|me|people|design|calendar|groups|group|guide|guidepage|groups-admin
+    // jumps straight to a screen for visual checks (&screen=project opens the "Christmas Eve service" fixture; &project=<id>
+    // picks another; &screen=group opens "Northside" (&group=<id>); &screen=guidepage opens the first guide page (&page=<id>)).
     const screen = MOCK ? params.get("screen") : null;
     if (screen && ROUTES[screen]) {
       store.set(TOKEN_KEY, MOCK_TOKEN);
-      setHash(screen === "project" ? "project/" + encodeURIComponent(params.get("project") || "mock-project-1") : screen);
+      let hash = screen;
+      if (screen === "project") hash = "project/" + encodeURIComponent(params.get("project") || "mock-project-1");
+      else if (screen === "group") hash = "group/" + encodeURIComponent(params.get("group") || "mock-group-1");
+      else if (screen === "guidepage") hash = "guide/" + encodeURIComponent(params.get("page") || "mock-guide-1");
+      setHash(hash);
     }
     if (screen === "code") {
       store.del(TOKEN_KEY);
