@@ -850,6 +850,31 @@
   <div class="card list-card cg-pick" id="cgpList"></div>
 </section>
 
+<!-- Community Groups: role + hub-account link for one adult on the church list (contents built by app.js with createElement) -->
+<section class="sheet" id="cgRoleSheet" role="dialog" aria-modal="true" aria-labelledby="cgRoleSheetTitle" hidden>
+  <div class="grab" aria-hidden="true"></div>
+  <div class="row between sheet-head">
+    <h2 id="cgRoleSheetTitle">Role in the group</h2>
+    <button class="btn ghost sm" type="button" data-close>Close</button>
+  </div>
+  <p class="small muted sheet-context" id="cgrContext"></p>
+  <div id="cgrRoles"></div>
+  <p class="small muted cg-role-note" id="cgrNote"></p>
+  <p class="err" id="cgrErr" role="alert"></p>
+  <div id="cgrLinkWrap" hidden>
+    <hr class="soft">
+    <p class="small muted" id="cgrLinkState"></p>
+    <button class="btn ghost block" type="button" id="cgrLinkBtn"><span class="btn-label">Link to hub account</span></button>
+    <button class="btn ghost block" type="button" id="cgrUnlinkBtn" hidden><span class="btn-label">Unlink hub account</span></button>
+    <div id="cgrPicker" hidden>
+      <label class="field"><span class="sr">Search hub accounts</span>
+        <input class="input" id="cgrSearch" type="search" autocomplete="off" placeholder="Search people on the hub">
+      </label>
+      <div class="card list-card cg-pick" id="cgrList"></div>
+    </div>
+  </div>
+</section>
+
 <!-- Journey Class: one sheet for every Journey form and detail view (contents built by app.js with createElement) -->
 <section class="sheet" id="jcSheet" role="dialog" aria-modal="true" aria-labelledby="jcSheetTitle" hidden>
   <div class="grab" aria-hidden="true"></div>

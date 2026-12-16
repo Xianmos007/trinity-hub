@@ -7,7 +7,9 @@ Read docs/spec.md before any work. Build strictly in the order of Part 8 and sto
 ## Repo Layout
 Root (/): index.html, styles.css, app.js, config.js, manifest.webmanifest, sw.js, icons/
 Backend: gas/Code.gs
-Docs & references: docs/spec.md, docs/api.md (maintain as single source of truth), docs/design-reference/ (7 screen HTML files unpacked from Cristian's design canvas export), docs/reference-styles.css, docs/cg-reference/ (the old Community Groups app, reference only; never copy its innerHTML or name+code sign-in), docs/*-handoff.md (stop-point handoffs; Part 2 = docs/cg-handoff.md)
+Docs & references: docs/spec.md, docs/api.md (maintain as single source of truth), docs/design-reference/ (7 screen HTML files unpacked from Cristian's design canvas export; scripts stripped and sample names made neutral in security batch 1, layout unchanged), docs/reference-styles.css, docs/cg-reference/ (retired: the old Community Groups app was replaced with a plain retirement note in security batch 1; never restore it), docs/*-handoff.md (stop-point handoffs; Part 2 = docs/cg-handoff.md; security batch 1 = docs/security-batch1-handoff.md; Journey Class = docs/journey-handoff.md; people linking = docs/cg-people-link-handoff.md)
+Journey Class (Dec 11, 2026): elder-only, demo data only (made-up "Demo …" people, demo = TRUE) until the hub is on the church subdomain; no real names, phones, emails or notes in code, seed data, tests or docs. Capabilities live in JC_CAPS (widen there, server-side).
+GitHub Pages publishes the whole branch, docs/ included: never add scripts, endpoints, real names or other PII to anything under docs/.
 
 ## Non-Negotiable Rules
 - Static files never hold people, emails, roles, or project data (config.js with API and APP_NAME is safe to commit).
@@ -17,8 +19,15 @@ Docs & references: docs/spec.md, docs/api.md (maintain as single source of truth
 - Escape every Sheet write through safeCell_() (formula injection protection) and call SpreadsheetApp.flush() before lock.releaseLock().
 - Never use innerHTML with user-supplied data; use textContent / createElement. Keep sw.js shell-only (network-only for API).
 - Match docs/design-reference/ and docs/reference-styles.css exactly. Support ?mock=1 to verify every screen at 390px in light & dark mode.
-- No file uploads (share Drive / https links instead) and no shepherding or private care data anywhere. Planning Center: only the read-only Calendar feed that already shipped (docs/api.md); Community Groups' church list comes from the one-time import, not a live Planning Center sync.
-- Community Groups (Part 2): roles open the area, but group membership is only an explicit CgMembers row created by an elder. Never derive membership from roles or create it on group creation or import. No lessons or quizzes; groups are added and archived in the app, never hardcoded.
+- No file uploads (share Drive / https links instead) and no shepherding or private care data anywhere. Planning Center: only the read-only Calendar feed that already shipped (docs/api.md), plus the Journey Class sync, which is built but OFF until Cristian enables it after the subdomain move (JOURNEY_PC_SYNC_ENABLED; never turn it on or seed real people yourself); Community Groups' church list is what the finished one-time import left in CgHouseholds, not a live Planning Center sync. importCommunityGroups() was removed in security batch 1 (Cristian approved): do not bring back any code that opens another spreadsheet (SpreadsheetApp.openById / openByUrl), since the project now runs on the spreadsheets.currentonly scope.
+- Community Groups (Part 2): roles open the area, but group membership is only an explicit CgMembers row created by an elder, or (Cristian approved, Dec 16, 2026) by the group's own leader for support / connector / member (never leader) from an adult on the church list placed in that group (cgSetFamilyRole; CG_ASSIGN_TEAM_ROLES). Never derive membership from roles or from a personId link, and never create it on group creation or import. A leader never changes a leader's, their own or an elder's row, never reactivates an account, and is capped at CG_MEMBER_MAX_PER_HOUR; the account email always comes from the church list on the server, never from the browser. No lessons or quizzes; groups are added and archived in the app, never hardcoded. Only elders and a group's leader / support / connector may manage it (picker, place, status, remove, guests; cgCanManage_); a plain team "member" views it without phones, emails, guest contact or notes.
+
+## Security Batch 1 Rules (Dec 11, 2026; docs/security-batch1-handoff.md)
+- runTests() refuses to run unless the Script Property ALLOW_TESTS is "true"; tell Cristian to set it only for his test round and delete it after. Test cleanup deletes exactly the ids the run created (never a __test__ prefix sweep), and the save actions refuse names / emails / titles starting with __test__.
+- Links stored by the hub are https:// only.
+- Sign-in: requestCode writes Codes rows only for active people (unknown emails use the CacheService counters); keep the per-email (60 s / 3 per hour / 10 per day) and global (60 per 10 min) limits and the identical generic reply. Elder devices last 30 days sliding / 90 absolute.
+- updateRow_ writes a row in one setValues call; keep every value going through safeCell_.
+- Any new Apps Script service must also be added to the explicit oauthScopes in the project manifest (appsscript.json), or it will fail with an authorization error.
 - Step 4 only (added by Ron at Cristian's app checklist): self-host Source Serif 4 and DM Sans font files in the repo instead of loading them from Google Fonts at runtime.
 
 ## Stop-Point Handoff (Required at End of Each Step)

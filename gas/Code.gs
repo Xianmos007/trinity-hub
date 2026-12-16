@@ -17,9 +17,15 @@
  * Planning Center feed (Dec 10, 2026): syncPlanningCenter (hourly trigger; run setupPlanningCenterSync once) copies the
  *   church's Planning Center calendar into Events (source "planningcenter"). Missing trailing columns (Events.source,
  *   Events.externalId) are appended to an existing tab on first use — again, no initHub re-run.
- * Part 2, Community Groups (Dec 10, 2026): cg* actions (see ACTIONS) over the Cg* tabs. Run setupCommunityGroups() once,
- *   set the Script Property CG_IMPORT_SHEET_ID to the old Community Groups Sheet's ID, then run importCommunityGroups()
- *   (safe to re-run). Roles grant access; group membership is only ever an explicit CgMembers row. No lessons/quizzes.
+ * Part 2, Community Groups (Dec 10, 2026): cg* actions (see ACTIONS) over the Cg* tabs. setupCommunityGroups() creates
+ *   the tabs. The one-time import from the old app is done and was removed (security batch 1, Dec 11 2026), so this
+ *   script never opens any other spreadsheet. Roles grant access; group membership is only ever an explicit CgMembers
+ *   row; plain team "member"s can view their group but not manage it. No lessons/quizzes.
+ * Security batch 1 (Dec 11, 2026): docs/security-batch1-handoff.md. runTests() refuses to run unless the Script
+ *   Property ALLOW_TESTS is "true".
+ * Journey Class (Dec 11, 2026; docs/journey-handoff.md): journeyGet + jc* actions over the Jc* tabs. setupJourney()
+ *   creates the tabs; seedJourneyDemo() / purgeJourneyDemo() add / remove made-up demo rows (demo = TRUE). The
+ *   Planning Center sync (syncJourneyPlanningCenter) is built but does nothing unless JOURNEY_PC_SYNC_ENABLED is "true".
  */
 
 /* ------------------------------------------------------------------ */
@@ -32,12 +38,21 @@ var MAX_PAYLOAD_BYTES = 32 * 1024;
 var CODE_TTL_MS = 10 * 60 * 1000;          // code valid 10 minutes
 var CODE_MAX_TRIES = 5;                     // 5 tries per code
 var CODE_MAX_PER_HOUR = 3;                  // 3 codes / email / hour
+var CODE_MAX_PER_DAY = 10;                  // 10 codes / email / 24 hours (security batch 1)
 var CODE_RESEND_COOLDOWN_MS = 60 * 1000;    // 60-second resend cooldown
-var CODE_PRUNE_AFTER_MS = 60 * 60 * 1000;   // prune Codes rows older than 1 hour
+var CODE_HOUR_MS = 60 * 60 * 1000;          // hourly window; verifyCode only looks at codes from the last hour
+var CODE_GLOBAL_WINDOW_MS = 10 * 60 * 1000; // global cap: at most CODE_GLOBAL_MAX codes in any 10 minutes …
+var CODE_GLOBAL_MAX = 60;                   // … across every email (known emails' Codes rows + unknown-email counters)
 
 var DAY_MS = 24 * 60 * 60 * 1000;
+var CODE_KEEP_MS = DAY_MS;                  // Codes rows are kept 24 h (the daily cap counts them), then pruned
 var TOKEN_SLIDING_MS = 90 * DAY_MS;         // 90-day sliding lifetime
 var TOKEN_ABSOLUTE_MS = 180 * DAY_MS;       // 180-day absolute lifetime
+var ELDER_TOKEN_SLIDING_MS = 30 * DAY_MS;   // elders (they hold every permission): 30-day sliding …
+var ELDER_TOKEN_ABSOLUTE_MS = 90 * DAY_MS;  // … and 90-day absolute lifetime
+/* Unknown emails never get a Codes row; their rate limit lives in CacheService under this prefix (bounded, ≤ 6 h). */
+var RC_CACHE_PREFIX = 'th_rc_';
+var RC_CACHE_TTL_S = 21600;                 // CacheService maximum (6 hours)
 var TOKEN_TOUCH_MS = DAY_MS;                // lastSeenAt/expiresAt updated at most once per 24h
 var LOCK_WAIT_MS = 10000;
 var LABEL_MAX = 60;
@@ -73,14 +88,32 @@ var TABS = {
   CgHouseholds:      ['id', 'kind', 'lastName', 'status', 'ownHousehold', 'adultChild', 'fromHousehold',
                       'createdAt', 'updatedAt', 'removedAt', 'legacyId'],
   CgHouseholdPeople: ['id', 'householdId', 'name', 'isChild', 'age', 'phone', 'email', 'order',
-                      'createdAt', 'updatedAt', 'removedAt', 'legacyId'],
+                      'createdAt', 'updatedAt', 'removedAt', 'legacyId', 'personId'],   // personId = People.id or "" (link, Dec 16 2026)
   CgPlacements:      ['id', 'householdId', 'groupId', 'status', 'addedBy', 'addedByName', 'createdAt', 'updatedAt',
                       'removedAt', 'legacyId'],
   CgGuests:          ['id', 'groupId', 'name', 'contact', 'area', 'sunday', 'usher', 'note', 'status', 'loggedBy',
                       'loggedByName', 'createdAt', 'updatedAt', 'deletedAt', 'legacyId'],
   CgGuide:           ['id', 'kind', 'title', 'subtitle', 'body', 'url', 'note', 'featured', 'order', 'createdBy',
                       'createdAt', 'updatedAt', 'deletedAt', 'legacyId'],
-  CgLegacyLeaders:   ['legacyId', 'name', 'groupId', 'groupName', 'teamRole', 'wasAdmin', 'note', 'importedAt']
+  CgLegacyLeaders:   ['legacyId', 'name', 'groupId', 'groupName', 'teamRole', 'wasAdmin', 'note', 'importedAt'],
+  // Journey Class (Dec 11, 2026; docs/journey-mini-spec.md). A term is a first-class record, so each cohort starts fresh
+  // without cloning a sheet. demo = TRUE marks rows written by seedJourneyDemo(); purgeJourneyDemo() removes exactly those.
+  JcTerms:      ['id', 'name', 'startDate', 'weeks', 'sessionsRequired', 'questionnaireDueWeek', 'classRoom',
+                 'childcareRoom', 'status', 'demo', 'createdBy', 'createdAt', 'updatedAt'],
+  JcWeeks:      ['id', 'termId', 'week', 'date', 'milestone', 'milestoneCore', 'milestoneOwner', 'teacherId', 'chapter',
+                 'chapterTitle', 'announcements', 'demo', 'createdAt', 'updatedAt'],
+  JcProspects:  ['id', 'name', 'phone', 'email', 'household', 'notes', 'firstSeen', 'source', 'externalId', 'status',
+                 'statusBy', 'statusAt', 'claimedBy', 'claimedByName', 'claimedAt', 'studentId', 'demo', 'createdBy',
+                 'createdAt', 'updatedAt', 'deletedAt'],
+  JcStudents:   ['id', 'termId', 'prospectId', 'name', 'phone', 'email', 'household', 'pcProfile', 'source', 'externalId',
+                 'questionnaireReceived', 'questionnaireDate', 'bgStatus', 'bgDate', 'interviewElderId',
+                 'interviewLocation', 'interviewDate', 'interviewTime', 'joining', 'notes', 'demo', 'createdBy',
+                 'createdAt', 'updatedAt', 'deletedAt'],
+  JcChildren:   ['id', 'studentId', 'name', 'age', 'demo', 'createdAt', 'updatedAt', 'deletedAt'],
+  JcAttendance: ['id', 'termId', 'week', 'personType', 'personId', 'present', 'markedBy', 'demo', 'createdAt', 'updatedAt'],
+  JcChildcare:  ['id', 'termId', 'week', 'room', 'volunteer1', 'volunteer2', 'volunteer3', 'confirmed', 'notes', 'demo',
+                 'createdAt', 'updatedAt'],
+  JcVolunteers: ['id', 'name', 'phone', 'email', 'bgStatus', 'bgDate', 'demo', 'createdAt', 'updatedAt', 'deletedAt']
 };
 // Events.source: "" = added in the hub (manual), "planningcenter" = copied by syncPlanningCenter (read-only in the hub).
 // Events.externalId: the Planning Center event instance id for synced rows, "" for manual rows.
@@ -90,7 +123,9 @@ var TABS = {
  * (Community Groups tabs are also created by setupCommunityGroups(), which Cristian runs once from the editor.)
  */
 var LAZY_TABS = { DesignRequests: true, Events: true, CgGroups: true, CgMembers: true, CgHouseholds: true,
-  CgHouseholdPeople: true, CgPlacements: true, CgGuests: true, CgGuide: true, CgLegacyLeaders: true };
+  CgHouseholdPeople: true, CgPlacements: true, CgGuests: true, CgGuide: true, CgLegacyLeaders: true,
+  JcTerms: true, JcWeeks: true, JcProspects: true, JcStudents: true, JcChildren: true, JcAttendance: true,
+  JcChildcare: true, JcVolunteers: true };
 
 /**
  * Per-column cell caps for safeCell_ (default 2000). Only Community Groups guide pages need more: a guide page body is
@@ -153,7 +188,7 @@ var AREAS = [
   { key: 'community_groups', title: 'Community Groups', roles: ['elder', 'group_leader'], state: 'built' },
   { key: 'design_requests',  title: 'Design requests',  roles: DESIGN_AREA_ROLES,         state: 'built' },
   { key: 'calendar',         title: 'Calendar',         roles: CALENDAR_AREA_ROLES,       state: 'built' },
-  { key: 'journey_class',    title: 'Journey Class',    roles: ['elder'],                 state: 'soon' }
+  { key: 'journey_class',    title: 'Journey Class',    roles: ['elder'],                 state: 'built' }
 ];
 
 /** Action allowlist. Only requestCode and verifyCode run without a token; every other action calls authenticate(). */
@@ -169,7 +204,8 @@ var ACTIONS = {
   listPeopleAdmin:   function (p) { return listPeopleAdmin_(p); },   // elder only
   savePerson:        function (p) { return savePerson_(p); },        // elder only
   deactivatePerson:  function (p) { return deactivatePerson_(p); },  // elder only
-  revokeDevice:      function (p) { return revokeDevice_(p); },      // elder only
+  revokeDevice:      function (p) { return revokeDevice_(p); },      // own devices; elders: anyone's
+  listMyDevices:     function (p) { return listMyDevices_(p); },     // the caller's own signed-in devices
   // Part 4 (pulled forward): Design requests + Calendar
   listDesignRequests:  function (p) { return listDesignRequests_(p); },   // elder, design
   saveDesignRequest:   function (p) { return saveDesignRequest_(p); },    // elder, design (edit: requester, assignee, elder)
@@ -200,10 +236,26 @@ var ACTIONS = {
   cgArchiveGroup:      function (p) { return cgArchiveGroup_(p); },       // elders: remove (archive) / restore
   cgSaveMember:        function (p) { return cgSaveMember_(p); },         // elders: explicit group assignment
   cgRemoveMember:      function (p) { return cgRemoveMember_(p); },       // elders (soft)
+  cgLinkHouseholdPerson: function (p) { return cgLinkHouseholdPerson_(p); }, // elders: link a church-list person to a hub account
+  cgSetFamilyRole:     function (p) { return cgSetFamilyRole_(p); },      // elders, or a group's leader (never leader seats): role from the family list
   cgListGuide:         function (p) { return cgListGuide_(p); },          // guide pages + materials (read-only)
   cgSaveGuide:         function (p) { return cgSaveGuide_(p); },          // elders
   cgDeleteGuide:       function (p) { return cgDeleteGuide_(p); },        // elders (soft)
-  cgAdmin:             function (p) { return cgAdmin_(p); }               // elders: groups, assignments, guests
+  cgAdmin:             function (p) { return cgAdmin_(p); },              // elders: groups, assignments, guests
+  // Journey Class (Dec 11, 2026). Every call: authenticate → JC_AREA_ROLES → the capability in JC_CAPS (all elder today).
+  journeyGet:          function (p) { return journeyGet_(p); },           // the whole term bundle (+ prospects)
+  jcSaveTerm:          function (p) { return jcSaveTerm_(p); },           // terms: add / edit / archive
+  jcSaveWeek:          function (p) { return jcSaveWeek_(p); },           // schedule: one week
+  jcSaveProspect:      function (p) { return jcSaveProspect_(p); },       // invite: add / edit a prospect
+  jcClaimProspect:     function (p) { return jcClaimProspect_(p); },      // invite: claim / unclaim / assign
+  jcSetProspectStatus: function (p) { return jcSetProspectStatus_(p); },  // invite: status marker (committed → student)
+  jcSaveStudent:       function (p) { return jcSaveStudent_(p); },        // students: add / edit
+  jcSaveInterview:     function (p) { return jcSaveInterview_(p); },      // interviews: membership pipeline fields
+  jcSaveChild:         function (p) { return jcSaveChild_(p); },          // students: a student's child (childcare)
+  jcSaveVolunteer:     function (p) { return jcSaveVolunteer_(p); },      // childcare: volunteer + background check
+  jcDelete:            function (p) { return jcDelete_(p); },             // soft delete (prospect, student, child, volunteer)
+  jcSetAttendance:     function (p) { return jcSetAttendance_(p); },      // attendance: one tap (student or child)
+  jcSaveChildcare:     function (p) { return jcSaveChildcare_(p); }       // childcare: one week's room / volunteers
 };
 
 /* Test hooks. TEST_MODE routes email into sentEmails[] instead of MailApp. */
@@ -217,9 +269,19 @@ var TEST_PC_CREDS = null;
 var TEST_PC_FETCHES = [];
 /* Step 3 test seam: in TEST_MODE mailQuota_() returns this instead of MailApp.getRemainingDailyQuota(). */
 var TEST_MAIL_QUOTA = 1500;
-/* Part 2 test seam: in TEST_MODE importCommunityGroups_() reads these fake legacy tabs ([{name, values}]) instead of
-   opening the old Community Groups Sheet. No other spreadsheet is ever opened by runTests. */
-var TEST_CG_SOURCE = null;
+/* Security batch 1 test seams.
+   TEST_CACHE_: in TEST_MODE the sign-in rate-limit cache is this in-memory map (never the live CacheService).
+   TEST_CREATED_: {tab: {id: true}} for every row appended while TEST_MODE is on; cleanupTestData_ deletes exactly these.
+   TEST_ALLOW_RESERVED_: runTests sets it so its own __test__ names pass the reserved-name check in the save actions. */
+var TEST_CACHE_ = {};
+var TEST_CREATED_ = null;
+var TEST_REGISTRY_DIRTY_ = false;
+var TEST_ALLOW_RESERVED_ = false;
+/* TEST_MODE only: called between authenticate's lock-free device check and its locked daily touch (race test for L2). */
+var TEST_AUTH_BEFORE_TOUCH_ = null;
+/* Journey Class Planning Center seam: in TEST_MODE jcPcSettings_() returns this instead of the Script Properties
+   ({enabled, registrationId, termId, memberValues}); null = switched off. */
+var TEST_JC_PC = null;
 
 /* ------------------------------------------------------------------ */
 /* Setup                                                                */
@@ -407,7 +469,13 @@ function fail_(error, message, extra) {
 /* Actions                                                              */
 /* ------------------------------------------------------------------ */
 
-/** requestCode {email} → always the same generic reply unless rate-limited/busy/invalid format. */
+/**
+ * requestCode {email} → always the same generic reply unless rate-limited/busy/invalid format.
+ * Security batch 1: a Codes row is written ONLY for an active person's email. Unknown (or inactive) emails are
+ * rate-limited from a bounded CacheService record instead (rcRecordGet_), with the same checks in the same order and
+ * the same replies, so the answer still never says whether an email is on the list. Limits per email: 60-second
+ * cooldown, 3 per hour, 10 per 24 hours. Global: at most CODE_GLOBAL_MAX codes in any 10 minutes across all emails.
+ */
 function requestCode_(p) {
   var email = normEmail_(p.email);
   if (!isEmail_(email)) return fail_('validation-error', 'Please enter a valid email address.');
@@ -417,47 +485,54 @@ function requestCode_(p) {
 
   var result = withLock_(function () {
     var nowMs = nowMs_();
-    var codes = readTable_('Codes');
-    var mine = codes.rows.filter(function (r) { return r.emailHash === emailHash; });
-
-    // Rate limit counted from Codes rows inside the lock (identical for known/unknown emails).
-    var recent = mine.filter(function (r) { return nowMs - parseMs_(r.createdAt) < CODE_PRUNE_AFTER_MS; });
-    var newest = 0;
-    recent.forEach(function (r) { newest = Math.max(newest, parseMs_(r.createdAt)); });
-    if (newest && nowMs - newest < CODE_RESEND_COOLDOWN_MS) {
-      return fail_('rate-limited', 'Please wait a minute before asking for another code.',
-        { retryAfterSec: Math.ceil((CODE_RESEND_COOLDOWN_MS - (nowMs - newest)) / 1000) });
-    }
-    if (recent.length >= CODE_MAX_PER_HOUR) {
-      var oldest = Infinity;
-      recent.forEach(function (r) { oldest = Math.min(oldest, parseMs_(r.createdAt)); });
-      return fail_('rate-limited', 'Too many codes requested. Please try again later.',
-        { retryAfterSec: Math.max(60, Math.ceil((oldest + CODE_PRUNE_AFTER_MS - nowMs) / 1000)) });
-    }
-
-    // Max 1 active code per email: invalidate any prior unused code.
     var nowIso = new Date(nowMs).toISOString();
-    mine.forEach(function (r) {
-      if (!r.usedAt) updateRow_(codes, r, { usedAt: nowIso });
-    });
-
-    // A Codes row is written for unknown emails too (code never sent), so the
-    // rate limit — and therefore the reply — is the same whether or not the email exists.
+    var codes = readTable_('Codes');
     var person = findActivePersonByEmail_(email);
+    var cache = rcCache_();
+    var mine = codes.rows.filter(function (r) { return r.emailHash === emailHash; });
+    var rec = person ? null : rcRecordGet_(cache, emailHash, nowMs);
+
+    // Per-email limits, from Codes rows (known email) or the cache record (unknown email). Both inside the lock.
+    var times = person ? mine.map(function (r) { return parseMs_(r.createdAt); }) : rec.t;
+    var limited = codeRateLimit_(times, nowMs);
+    if (limited) return limited;
+
+    // Global cap (identical for known and unknown emails): Codes rows + unknown-email requests in the last 10 minutes.
+    var globalTimes = codes.rows.map(function (r) { return parseMs_(r.createdAt); }).concat(rcGlobalGet_(cache, nowMs));
+    var inWindow = globalTimes.filter(function (t) { return t && t <= nowMs && nowMs - t < CODE_GLOBAL_WINDOW_MS; });
+    if (inWindow.length >= CODE_GLOBAL_MAX) {
+      var first = Math.min.apply(null, inWindow);
+      return fail_('rate-limited', 'Sign-in is very busy right now. Please try again in a few minutes.',
+        { retryAfterSec: Math.max(60, Math.ceil((first + CODE_GLOBAL_WINDOW_MS - nowMs) / 1000)) });
+    }
+
     var code = generateCode_();
-    var salt = randomHex_(); // hex so it never starts with a formula character
-    appendRow_('Codes', {
-      id: Utilities.getUuid(),
-      emailHash: emailHash,
-      codeHash: codeHash_(emailHash, salt, code),
-      salt: salt,
-      createdAt: nowIso,
-      expiresAt: new Date(nowMs + CODE_TTL_MS).toISOString(),
-      tries: 0,
-      usedAt: ''
-    });
+    if (person) {
+      // Max 1 active code per email: invalidate any prior unused code.
+      mine.forEach(function (r) {
+        if (!r.usedAt) updateRow_(codes, r, { usedAt: nowIso });
+      });
+      var salt = randomHex_(); // hex so it never starts with a formula character
+      appendRow_('Codes', {
+        id: Utilities.getUuid(),
+        emailHash: emailHash,
+        codeHash: codeHash_(emailHash, salt, code),
+        salt: salt,
+        createdAt: nowIso,
+        expiresAt: new Date(nowMs + CODE_TTL_MS).toISOString(),
+        tries: 0,
+        usedAt: ''
+      });
+      toSend = code;
+    } else {
+      // Unknown email: no Codes row and no email. The cache record stands in for the row, so the rate limit and
+      // verifyCode's tries / expiry answers match a known email's exactly. The generated code is thrown away.
+      rec.t.push(nowMs);
+      rec.c = { c: nowMs, x: nowMs + CODE_TTL_MS, n: 0, u: 0 };
+      rcRecordPut_(cache, emailHash, rec);
+      rcGlobalAdd_(cache, nowMs);
+    }
     pruneCodes_(nowMs);
-    if (person) toSend = code;
     return { ok: true, message: GENERIC_CODE_MESSAGE };
   });
 
@@ -485,49 +560,82 @@ function verifyCode_(p) {
   var label = sanitizeLabel_(p.label);
   var emailHash = hmac_('email:' + email);
 
-  return withLock_(function () {
+  var notice = null;
+  var result = withLock_(function () {
     var nowMs = nowMs_();
     var nowIso = new Date(nowMs).toISOString();
     var codes = readTable_('Codes');
+    // Only codes from the last hour count (rows are now kept 24 h for the daily cap; before, they were pruned at 1 h).
     var latest = null;
     codes.rows.forEach(function (r) {
       if (r.emailHash !== emailHash) return;
-      if (!latest || parseMs_(r.createdAt) >= parseMs_(latest.createdAt)) latest = r;
+      var created = parseMs_(r.createdAt);
+      if (!created || nowMs - created >= CODE_HOUR_MS) return;
+      if (!latest || created >= parseMs_(latest.createdAt)) latest = r;
     });
 
-    if (!latest) return fail_('invalid-code', 'That code didn\'t match. Check your email and try again.');
+    // One "code record" for both paths: a Codes row (known email), or the cache stand-in for an unknown email, which
+    // walks through exactly the same tries / expiry / used states and simply never matches.
+    var rec = null;
+    if (latest) {
+      rec = {
+        tries: toInt_(latest.tries), used: !!latest.usedAt, expiresMs: parseMs_(latest.expiresAt),
+        matches: function () { return safeEqual_(codeHash_(emailHash, latest.salt, code), latest.codeHash); },
+        save: function (tries, used) {
+          var patch = { tries: tries };
+          if (used) patch.usedAt = nowIso;
+          updateRow_(codes, latest, patch);
+        }
+      };
+    } else {
+      var cache = rcCache_();
+      var crec = rcRecordGet_(cache, emailHash, nowMs);
+      var pc = crec.c;
+      if (pc && nowMs - pc.c < CODE_HOUR_MS) {
+        rec = {
+          tries: toInt_(pc.n), used: !!pc.u, expiresMs: pc.x,
+          matches: function () { codeHash_(emailHash, 'none', code); return false; },   // same HMAC work, never a match
+          save: function (tries, used) {
+            pc.n = tries;
+            if (used) pc.u = nowMs;
+            rcRecordPut_(cache, emailHash, crec);
+          }
+        };
+      }
+    }
 
-    var tries = toInt_(latest.tries);
-    if (latest.usedAt) {
+    if (!rec) return fail_('invalid-code', 'That code didn\'t match. Check your email and try again.');
+
+    var tries = rec.tries;
+    if (rec.used) {
       if (tries >= CODE_MAX_TRIES) return fail_('too-many-tries', 'Too many tries. Ask for a new code.');
       return fail_('code-expired', 'That code is no longer active. Ask for a new code.');
     }
-    if (nowMs > parseMs_(latest.expiresAt)) {
-      updateRow_(codes, latest, { usedAt: nowIso });
+    if (nowMs > rec.expiresMs) {
+      rec.save(tries, true);
       pruneCodes_(nowMs);
       return fail_('code-expired', 'That code has expired. Ask for a new code.');
     }
     if (tries >= CODE_MAX_TRIES) {
-      updateRow_(codes, latest, { usedAt: nowIso });
+      rec.save(tries, true);
       pruneCodes_(nowMs);
       return fail_('too-many-tries', 'Too many tries. Ask for a new code.');
     }
 
     tries += 1;
-    var match = safeEqual_(codeHash_(emailHash, latest.salt, code), latest.codeHash);
-    if (!match) {
+    if (!rec.matches()) {
       if (tries >= CODE_MAX_TRIES) {
-        updateRow_(codes, latest, { tries: tries, usedAt: nowIso });
+        rec.save(tries, true);
         pruneCodes_(nowMs);
         return fail_('too-many-tries', 'Too many tries. Ask for a new code.');
       }
-      updateRow_(codes, latest, { tries: tries });
+      rec.save(tries, false);
       return fail_('invalid-code', 'That code didn\'t match. Check your email and try again.',
         { triesLeft: CODE_MAX_TRIES - tries });
     }
 
     // Correct code: one use only.
-    updateRow_(codes, latest, { tries: tries, usedAt: nowIso });
+    rec.save(tries, true);
     pruneCodes_(nowMs);
 
     var person = findActivePersonByEmail_(email);
@@ -537,18 +645,126 @@ function verifyCode_(p) {
     }
 
     var token = newToken_();
+    var deviceId = Utilities.getUuid();
+    var life = tokenLifetimes_(parseRoles_(person.roles));
     appendRow_('Devices', {
-      id: Utilities.getUuid(),
+      id: deviceId,
       tokenHash: hmac_('tok:' + token),
       personId: person.id,
       label: label,
       createdAt: nowIso,
       lastSeenAt: nowIso,
-      expiresAt: new Date(nowMs + TOKEN_SLIDING_MS).toISOString(),
+      expiresAt: new Date(nowMs + life.sliding).toISOString(),
       revoked: false
     });
+    // Log the device id and label only (never the code, token or email).
+    log_(person.id, 'auth.signin', 'device', deviceId, person.id, 'label=' + label);
+    pruneDevices_(nowMs);
+    notice = { to: normEmail_(person.email), name: person.name, label: label, atMs: nowMs };
     return { ok: true, token: token, me: publicMe_(person), areas: areasFor_(person) };
   });
+
+  // New-device email, outside the lock. It never fails the sign-in.
+  if (result.ok && notice) sendNewDeviceEmail_(notice);
+  return result;
+}
+
+/**
+ * "New sign-in" email: device label and time only (no code, token or link to act on). Skipped when the daily email
+ * quota is below QUOTA_WARN_BELOW, the same guard as assignment emails, so sign-in codes keep their share.
+ */
+function sendNewDeviceEmail_(n) {
+  try {
+    if (!isEmail_(n.to)) return 'failed';
+    var q = mailQuota_();
+    if (q === null || q < QUOTA_WARN_BELOW) {
+      console.log('New-device email skipped: daily email quota is low (' + q + ' left).');
+      return 'paused';
+    }
+    var appName = appName_();
+    var when = Utilities.formatDate(new Date(n.atMs), hubTimezone_(), 'EEE, MMM d, yyyy \'at\' h:mm a z');
+    sendEmail_(n.to, 'New sign-in to ' + appName, [
+      'Hi ' + (String(n.name || '').split(' ')[0] || 'there') + ',',
+      '',
+      'Your ' + appName + ' account was just signed in on a device.',
+      '',
+      'Device: ' + n.label,
+      'When: ' + when,
+      '',
+      'If this was you, there is nothing to do.',
+      'If it wasn\'t you, open ' + appName + ', go to Me › Your devices and sign that device out, then tell an elder.'
+    ].join('\n'));
+    return 'sent';
+  } catch (e) {
+    console.error('New-device email failed: ' + e);
+    return 'failed';
+  }
+}
+
+/** Per-email limits on a list of request times (ms): 60 s cooldown, 3 per hour, 10 per 24 h. Returns a fail or null. */
+function codeRateLimit_(times, nowMs) {
+  var day = times.filter(function (t) { return t && t <= nowMs && nowMs - t < DAY_MS; });
+  var hour = day.filter(function (t) { return nowMs - t < CODE_HOUR_MS; });
+  var newest = day.length ? Math.max.apply(null, day) : 0;
+  if (newest && nowMs - newest < CODE_RESEND_COOLDOWN_MS) {
+    return fail_('rate-limited', 'Please wait a minute before asking for another code.',
+      { retryAfterSec: Math.ceil((CODE_RESEND_COOLDOWN_MS - (nowMs - newest)) / 1000) });
+  }
+  if (hour.length >= CODE_MAX_PER_HOUR) {
+    return fail_('rate-limited', 'Too many codes requested. Please try again later.',
+      { retryAfterSec: Math.max(60, Math.ceil((Math.min.apply(null, hour) + CODE_HOUR_MS - nowMs) / 1000)) });
+  }
+  if (day.length >= CODE_MAX_PER_DAY) {
+    return fail_('rate-limited', 'Too many codes requested today. Please try again tomorrow.',
+      { retryAfterSec: Math.max(60, Math.ceil((Math.min.apply(null, day) + DAY_MS - nowMs) / 1000)) });
+  }
+  return null;
+}
+
+/* ---- Sign-in rate-limit cache (unknown emails only). Bounded: one small record per email, one global list. ---- */
+
+/** CacheService script cache; in TEST_MODE an in-memory map (runTests never touches the live counters). */
+function rcCache_() {
+  if (TEST_MODE) {
+    return {
+      get: function (k) { return Object.prototype.hasOwnProperty.call(TEST_CACHE_, k) ? TEST_CACHE_[k] : null; },
+      put: function (k, v) { TEST_CACHE_[k] = v; }
+    };
+  }
+  return CacheService.getScriptCache();
+}
+
+/**
+ * Unknown email's record {t: [request times in the last 24 h], c: {c: created, x: expires, n: tries, u: usedAt} | null}.
+ * Cache entries live at most 6 hours after the last request (CacheService limit), see docs/security-batch1-handoff.md.
+ */
+function rcRecordGet_(cache, emailHash, nowMs) {
+  var rec = null;
+  try { rec = JSON.parse(cache.get(RC_CACHE_PREFIX + 'e_' + emailHash) || 'null'); } catch (e) { rec = null; }
+  if (!rec || typeof rec !== 'object' || !Array.isArray(rec.t)) rec = { t: [], c: null };
+  rec.t = rec.t.filter(function (t) { return typeof t === 'number' && t <= nowMs && nowMs - t < DAY_MS; })
+    .slice(-(CODE_MAX_PER_DAY + 2));
+  if (!rec.c || typeof rec.c !== 'object') rec.c = null;
+  return rec;
+}
+
+function rcRecordPut_(cache, emailHash, rec) {
+  rec.t = rec.t.slice(-(CODE_MAX_PER_DAY + 2));
+  cache.put(RC_CACHE_PREFIX + 'e_' + emailHash, JSON.stringify(rec), RC_CACHE_TTL_S);
+}
+
+/** Times of unknown-email code requests in the last 10 minutes (at most CODE_GLOBAL_MAX kept). */
+function rcGlobalGet_(cache, nowMs) {
+  var list = null;
+  try { list = JSON.parse(cache.get(RC_CACHE_PREFIX + 'global') || 'null'); } catch (e) { list = null; }
+  if (!Array.isArray(list)) return [];
+  return list.filter(function (t) { return typeof t === 'number' && t <= nowMs && nowMs - t < CODE_GLOBAL_WINDOW_MS; });
+}
+
+function rcGlobalAdd_(cache, nowMs) {
+  var list = rcGlobalGet_(cache, nowMs);
+  list.push(nowMs);
+  cache.put(RC_CACHE_PREFIX + 'global', JSON.stringify(list.slice(-CODE_GLOBAL_MAX)), RC_CACHE_TTL_S);
 }
 
 /** me {token} → {me, areas}. */
@@ -567,6 +783,7 @@ function signOut_(p) {
     var row = null;
     devices.rows.forEach(function (r) { if (r.id === auth.device.id) row = r; });
     if (row) updateRow_(devices, row, { revoked: true });
+    log_(auth.person.id, 'auth.signout', 'device', auth.device.id, auth.person.id, 'label=' + (row ? row.label : ''));
     return { ok: true };
   });
 }
@@ -701,6 +918,48 @@ function listPeopleAdmin_(p) {
 }
 
 /**
+ * Name + email checks shared by every path that writes a People row: cleanName_, normEmail_, isEmail_ and the __test__
+ * reservation, in the same order and with the same replies savePerson always had. → {name, email} or {error}.
+ */
+function personIdentity_(nameIn, emailIn) {
+  var name = cleanName_(nameIn);
+  if (!name) return { error: fail_('validation-error', 'Please enter a name.', { field: 'name' }) };
+  var email = normEmail_(emailIn);
+  if (!isEmail_(email)) return { error: fail_('validation-error', 'Please enter a valid email address.', { field: 'email' }) };
+  if (reservedTestText_(name)) return { error: reservedFail_('name') };
+  if (reservedTestText_(email)) return { error: reservedFail_('email') };
+  return { name: name, email: email };
+}
+
+/** True when any People row (active or not) other than exceptId already uses email. */
+function emailTaken_(rows, email, exceptId) {
+  return rows.some(function (r) { return r.id !== exceptId && normEmail_(r.email) === email; });
+}
+
+function emailClashFail_() {
+  return fail_('validation-error', 'Someone already uses that email.', { field: 'email' });
+}
+
+/**
+ * The account-create path of savePerson, also used by cgSetFamilyRole. Call inside the lock with the People table read
+ * in that lock. ident = personIdentity_ result; roles = validated array. Uniqueness is checked across ALL rows, active
+ * and inactive. Logs person.add (roles only, never a name or email); via = "cg" adds "; via=cg".
+ * → {id, row} or {error}. The stored row is also pushed onto people.rows.
+ */
+function createPerson_(actorId, people, ident, roles, active, via) {
+  if (emailTaken_(people.rows, ident.email, '')) return { error: emailClashFail_() };
+  var now = isoNow_();
+  var id = Utilities.getUuid();
+  var obj = { id: id, name: ident.name, email: ident.email, roles: roles.join(','), active: active,
+    assignmentEmails: true, createdAt: now, updatedAt: now };
+  var rowNum = appendRow_('People', obj);
+  var row = asStored_('People', obj, rowNum);
+  people.rows.push(row);
+  log_(actorId, 'person.add', 'person', id, id, 'roles=' + (roles.join(',') || 'none') + (via ? '; via=' + via : ''));
+  return { id: id, row: row };
+}
+
+/**
  * savePerson {token, id?, name, email, roles[], active?} (elder only) → {person, revokedDevices}.
  * No id = add. Email is unique across ALL People rows. Editing an email invalidates the person's
  * pending codes and revokes their other devices. Last-elder guard applies. Roles are always written back
@@ -713,10 +972,10 @@ function savePerson_(p) {
   var actor = g.auth;
   var isNew = p.id === undefined || p.id === null || p.id === '';
   if (!isNew && typeof p.id !== 'string') return fail_('validation-error', 'Unknown person.');
-  var name = cleanName_(p.name);
-  if (!name) return fail_('validation-error', 'Please enter a name.', { field: 'name' });
-  var email = normEmail_(p.email);
-  if (!isEmail_(email)) return fail_('validation-error', 'Please enter a valid email address.', { field: 'email' });
+  var ident = personIdentity_(p.name, p.email);
+  if (ident.error) return ident.error;
+  var name = ident.name;
+  var email = ident.email;
   var roles = validateRoles_(p.roles);
   if (!roles) return fail_('validation-error', 'Roles must come from: ' + ROLES.join(', ') + '.', { field: 'roles' });
   if (p.active !== undefined && typeof p.active !== 'boolean') {
@@ -730,23 +989,15 @@ function savePerson_(p) {
       row = findById_(people.rows, p.id);
       if (!row) return fail_('not-found', 'That person was not found.');
     }
-    var clash = people.rows.some(function (r) {
-      return (!row || r.id !== row.id) && normEmail_(r.email) === email;
-    });
-    if (clash) return fail_('validation-error', 'Someone already uses that email.', { field: 'email' });
-
-    var now = isoNow_();
     if (isNew) {
-      var id = Utilities.getUuid();
-      var created = {
-        id: id, name: name, email: email, roles: roles.join(','),
-        active: p.active === undefined ? true : p.active, assignmentEmails: true, createdAt: now, updatedAt: now
-      };
-      appendRow_('People', created);
-      log_(actor.person.id, 'person.add', 'person', id, id, 'roles=' + (roles.join(',') || 'none'));
-      var fresh = findById_(readTable_('People').rows, id);
+      var made = createPerson_(actor.person.id, people, ident, roles, p.active === undefined ? true : p.active, '');
+      if (made.error) return made.error;
+      var fresh = findById_(readTable_('People').rows, made.id);
       return { ok: true, person: adminPerson_(fresh, [], actor.device.id), revokedDevices: 0 };
     }
+    if (emailTaken_(people.rows, email, row.id)) return emailClashFail_();
+
+    var now = isoNow_();
 
     var oldRoles = parseRoles_(row.roles);
     var wasActive = bool_(row.active);
@@ -825,15 +1076,22 @@ function deactivatePerson_(p) {
   return preview ? run() : withLock_(run);
 }
 
-/** revokeDevice {token, deviceId} (elder only) → {device, signedOutSelf}. */
+/**
+ * revokeDevice {token, deviceId} → {device, signedOutSelf}. Anyone may sign out their OWN devices (Me › Your devices);
+ * elders may sign out anyone's. For a non-elder, a device that isn't theirs and a device that doesn't exist get the
+ * same forbidden reply (no way to probe device ids).
+ */
 function revokeDevice_(p) {
-  var g = requireElder_(p);
-  if (g.error) return g.error;
-  var actor = g.auth;
+  var actor = authenticate(p.token);
+  if (!actor) return signedOut_();
+  var elder = actor.roles.indexOf(ADMIN_ROLE) !== -1;
   if (typeof p.deviceId !== 'string' || !p.deviceId) return fail_('validation-error', 'Unknown device.');
   return withLock_(function () {
     var devices = readTable_('Devices');
     var row = findById_(devices.rows, p.deviceId);
+    if (!elder && (!row || row.personId !== actor.person.id)) {
+      return fail_('forbidden', 'You can only sign out your own devices.');
+    }
     if (!row) return fail_('not-found', 'That device was not found.');
     var already = bool_(row.revoked);
     if (!already) updateRow_(devices, row, { revoked: true });
@@ -842,6 +1100,29 @@ function revokeDevice_(p) {
     out.current = row.id === actor.device.id;
     return { ok: true, device: out, signedOutSelf: row.id === actor.device.id };
   });
+}
+
+/**
+ * listMyDevices {token} → {devices}. The caller's own devices that can still sign in (not signed out, not expired),
+ * this device first, then by last seen. Never token hashes.
+ */
+function listMyDevices_(p) {
+  var auth = authenticate(p.token);
+  if (!auth) return signedOut_();
+  var nowMs = nowMs_();
+  var life = tokenLifetimes_(auth.roles);
+  var devices = readTable_('Devices').rows.filter(function (d) {
+    return d.id && d.personId === auth.person.id && !bool_(d.revoked) && !deviceExpired_(d, nowMs, life);
+  }).map(function (d) {
+    var o = publicDevice_(d);
+    o.current = d.id === auth.device.id;
+    return o;
+  });
+  devices.sort(function (a, b) {
+    if (a.current !== b.current) return a.current ? -1 : 1;
+    return parseMs_(b.lastSeenAt) - parseMs_(a.lastSeenAt);
+  });
+  return { ok: true, devices: devices };
 }
 
 /* ---- Step 2 helpers ---- */
@@ -883,6 +1164,19 @@ function isTestPerson_(r) {
   return String(r.id).indexOf(TEST_PREFIX) === 0 || normEmail_(r.email).indexOf(TEST_PREFIX) === 0;
 }
 
+/**
+ * Names, emails and titles starting with "__test__" are reserved for runTests() (security batch 1): the save actions
+ * refuse them, so real data can never look like test data. runTests itself sets TEST_ALLOW_RESERVED_.
+ */
+function reservedTestText_(v) {
+  if (TEST_MODE && TEST_ALLOW_RESERVED_) return false;
+  return String(v == null ? '' : v).replace(/^['\s]+/, '').toLowerCase().indexOf(TEST_PREFIX) === 0;
+}
+
+function reservedFail_(field) {
+  return fail_('validation-error', 'Names starting with ' + TEST_PREFIX + ' are reserved for automated tests.', { field: field });
+}
+
 /** Roles payload → deduped array in allowlist order, or null if not an array / unknown role (incl. legacy "pastor"). */
 function validateRoles_(v) {
   if (v === undefined || v === null) v = [];
@@ -915,18 +1209,33 @@ function publicDevice_(d) {
   };
 }
 
-function deviceExpired_(d, nowMs) {
+/** Device lifetimes for a role list: elders 30-day sliding / 90-day absolute; everyone else 90 / 180 days. */
+function tokenLifetimes_(roles) {
+  return hasAnyRole_(roles || [], [ADMIN_ROLE])
+    ? { sliding: ELDER_TOKEN_SLIDING_MS, absolute: ELDER_TOKEN_ABSOLUTE_MS }
+    : { sliding: TOKEN_SLIDING_MS, absolute: TOKEN_ABSOLUTE_MS };
+}
+
+/**
+ * True when a device can no longer sign in: past expiresAt, past createdAt + absolute, or idle (lastSeenAt) longer than
+ * the sliding lifetime. life defaults to the longest (non-elder) lifetimes.
+ */
+function deviceExpired_(d, nowMs, life) {
+  life = life || { sliding: TOKEN_SLIDING_MS, absolute: TOKEN_ABSOLUTE_MS };
   var created = parseMs_(d.createdAt);
   var expires = parseMs_(d.expiresAt);
-  return !created || !expires || nowMs >= expires || nowMs >= created + TOKEN_ABSOLUTE_MS;
+  var seen = parseMs_(d.lastSeenAt);
+  if (!created || !expires || nowMs >= expires || nowMs >= created + life.absolute) return true;
+  return !!seen && nowMs >= seen + life.sliding;
 }
 
 /** Admin view of a person (elders only): never includes token hashes. */
 function adminPerson_(r, deviceRows, currentDeviceId) {
   var nowMs = nowMs_();
+  var life = tokenLifetimes_(parseRoles_(r.roles));
   var devices = deviceRows.filter(function (d) { return d.personId === r.id; }).map(function (d) {
     var o = publicDevice_(d);
-    o.expired = deviceExpired_(d, nowMs);
+    o.expired = deviceExpired_(d, nowMs, life);
     o.current = d.id === currentDeviceId;
     return o;
   });
@@ -1112,7 +1421,8 @@ function cleanText_(v, max) {
 
 /**
  * fileLinks: a string (one link per line) or an array of strings. Blank lines dropped. Each link must be an
- * http(s) URL without spaces (≤ 500 chars), ≤ 20 links, ≤ 2000 chars total. Returns the newline-joined text or null.
+ * https:// URL without spaces (≤ 500 chars), ≤ 20 links, ≤ 2000 chars total. Returns the newline-joined text or null.
+ * (Security batch 1: https only; plain http:// is refused on save and no longer shown as a link.)
  */
 function cleanLinks_(v) {
   if (v === undefined || v === null) return '';
@@ -1124,7 +1434,7 @@ function cleanLinks_(v) {
   var lines = v.split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
   if (lines.length > LINKS_MAX_LINES) return null;
   for (var i = 0; i < lines.length; i++) {
-    if (lines[i].length > LINK_MAX || !/^https?:\/\/[^\s<>"'`]+$/i.test(lines[i])) return null;
+    if (lines[i].length > LINK_MAX || !/^https:\/\/[^\s<>"'`]+$/i.test(lines[i])) return null;
   }
   var out = lines.join('\n');
   return out.length > LINKS_MAX ? null : out;
@@ -1132,7 +1442,7 @@ function cleanLinks_(v) {
 
 function splitLinks_(v) {
   return String(v == null ? '' : v).split('\n').map(function (s) { return s.trim(); })
-    .filter(function (s) { return /^https?:\/\//i.test(s); });
+    .filter(function (s) { return /^https:\/\/[^\s<>"'`]+$/i.test(s); });
 }
 
 /** Strict calendar date YYYY-MM-DD (rejects 2026-02-30). */
@@ -1246,6 +1556,7 @@ function saveDesignRequest_(p) {
   if (!isNew && typeof p.id !== 'string') return invalid_('Unknown request.');
   var title = cleanLine_(p.title, TITLE_MAX);
   if (!title) return invalid_('Please give the request a title.', 'title');
+  if (reservedTestText_(title)) return reservedFail_('title');
   var detailsRaw = optStr_(p.details);
   if (detailsRaw === null) return invalid_('Details must be text.', 'details');
   var details = cleanText_(detailsRaw, TEXT_MAX);
@@ -1305,6 +1616,9 @@ function saveDesignRequest_(p) {
 /**
  * updateDesignStatus {token, id, take?: true, status?, assigneeId?} → {request}.
  * Field-whitelisted: only status and/or assigneeId change. take: true = assign to caller + status "taken".
+ * Security batch 1: the request's requester, its current assignee and elders may change status and (re)assign.
+ * Any other design-team member may only take (take: true, or assigneeId = themselves) a request that is open AND
+ * unassigned; everything else is forbidden for them.
  */
 function updateDesignStatus_(p) {
   var g = requireRoles_(p, DESIGN_AREA_ROLES, DESIGN_FORBIDDEN);
@@ -1341,6 +1655,18 @@ function updateDesignStatus_(p) {
     var table = readTable_('DesignRequests');
     var row = findById_(table.rows, p.id);
     if (!row || row.deletedAt) return fail_('not-found', 'That request was not found. It may have been deleted.');
+    var me = auth.person.id;
+    var involved = hasAnyRole_(auth.roles, DESIGN_EDIT_ROLES) || row.requesterId === me ||
+      (!!row.assigneeId && row.assigneeId === me);
+    if (!involved) {
+      var selfTake = patch.assigneeId === me && (patch.status === undefined || patch.status === 'taken');
+      if (!selfTake) {
+        return fail_('forbidden', 'Only the person who asked, the person it is assigned to, and elders can change this request. You can take an open request that nobody has yet.');
+      }
+      if (row.assigneeId || designStatus_(row.status) !== 'open') {
+        return fail_('forbidden', 'Someone already has this request, or it is not open. Only the person who asked, the person it is assigned to, and elders can reassign it.');
+      }
+    }
     var detail = ['title=' + row.title];
     if (patch.status !== undefined) detail.push('status=' + patch.status);
     if (patch.assigneeId !== undefined) detail.push(p.take === true ? 'taken' : patch.assigneeId ? 'assigned' : 'unassigned');
@@ -1451,6 +1777,7 @@ function saveEvent_(p) {
   if (!isNew && typeof p.id !== 'string') return invalid_('Unknown event.');
   var title = cleanLine_(p.title, TITLE_MAX);
   if (!title) return invalid_('Please give the event a title.', 'title');
+  if (reservedTestText_(title)) return reservedFail_('title');
   var date = typeof p.date === 'string' ? p.date.trim() : '';
   if (!validYmd_(date)) return invalid_('Please pick a date.', 'date');
   var start = optStr_(p.startTime);
@@ -1763,6 +2090,7 @@ function saveProject_(p) {
   if (isNew && !hasAnyRole_(auth.roles, PROJECT_CREATE_ROLES)) return fail_('forbidden', 'Only elders can create projects.');
   var title = cleanLine_(p.title, TITLE_MAX);
   if (!title) return invalid_('Please give the project a title.', 'title');
+  if (reservedTestText_(title)) return reservedFail_('title');
   var notesRaw = optStr_(p.notes);
   if (notesRaw === null) return invalid_('Notes must be text.', 'notes');
   var notes = cleanText_(notesRaw, TEXT_MAX);
@@ -1833,6 +2161,7 @@ function saveTask_(p) {
   if (isNew && (typeof p.projectId !== 'string' || !p.projectId)) return invalid_('Unknown project.', 'projectId');
   var title = cleanLine_(p.title, TITLE_MAX);
   if (!title) return invalid_('Please give the task a title.', 'title');
+  if (reservedTestText_(title)) return reservedFail_('title');
   var notesRaw = optStr_(p.notes);
   if (notesRaw === null) return invalid_('Notes must be text.', 'notes');
   var notes = cleanText_(notesRaw, TEXT_MAX);
@@ -1989,7 +2318,10 @@ function updateTaskStatus_(p) {
   });
 }
 
-/** deleteTask {token, id} → {project, tasks, deleted}. Owner or elder. Soft delete; cascades to the task's subtasks. */
+/**
+ * deleteTask {token, id} → {project, tasks, deleted}. Owner or elder. Soft delete; cascades to the task's subtasks.
+ * An archived project's tasks are frozen, exactly as in saveTask (security batch 1).
+ */
 function deleteTask_(p) {
   var auth = authenticate(p.token);
   if (!auth) return signedOut_();
@@ -2001,6 +2333,7 @@ function deleteTask_(p) {
     var pr = findById_(d.projects, row.projectId);
     if (!pr) return fail_('not-found', 'That project was not found.');
     if (!canOpenProject_(pr, auth, d.tasks)) return fail_('forbidden', PROJECT_NOT_YOURS);
+    if (projectStatus_(pr.status) === 'archived') return invalid_('This project is archived. Make it active to change its tasks.');
     if (!canEditProject_(pr, auth)) return fail_('forbidden', TASK_EDIT_FORBIDDEN);
     var now = isoNow_();
     var n = 0;
@@ -2412,6 +2745,11 @@ function fetchJson_(url, creds) {
 var CG_AREA_ROLES = ['elder', 'group_leader'];          // see the area at all (same as AREAS)
 var CG_ADMIN_ROLES = ['elder'];                         // every group + admin (groups, assignments, guide, guests)
 var CG_TEAM_ROLES = ['leader', 'support', 'connector', 'member'];   // member = plain participant, no team duties
+var CG_MANAGE_TEAM_ROLES = ['leader', 'support', 'connector'];     // may manage people + guests (security batch 1)
+var CG_ASSIGN_TEAM_ROLES = ['leader'];                              // non-elders who may assign team roles from the family list (widen here only)
+var CG_SET_ROLES = ['leader', 'support', 'connector', 'member', 'none'];   // cgSetFamilyRole teamRole allowlist ("none" = remove)
+var CG_PLACE_MAX_PER_HOUR = 15;                                     // cgPlace rate limit per non-elder (security batch 1)
+var CG_MEMBER_MAX_PER_HOUR = 10;                                    // cgSetFamilyRole: new CgMembers rows per non-elder per hour
 var CG_TEAM_RANK = { leader: 0, support: 1, connector: 2, member: 3 };
 var CG_PLACEMENT_STATUSES = ['committed', 'reached', 'notnow'];
 var CG_GUEST_STATUSES = ['new', 'reached', 'came'];
@@ -2431,7 +2769,18 @@ var CG_ADMIN_FORBIDDEN = 'Only elders can do that in Community Groups.';
 var CG_NOT_YOUR_GROUP = 'You can only open the groups you belong to.';
 var CG_GROUP_GONE = 'That group was not found. It may have been removed.';
 var CG_GROUP_EDIT_FORBIDDEN = 'Only elders and the group’s leader can change the group’s name and meeting details.';
-var CG_IMPORT_PROP = 'CG_IMPORT_SHEET_ID';              // Script Property: the OLD Community Groups Sheet's ID
+var CG_MANAGE_FORBIDDEN = 'Only the group’s leaders, support leaders and connectors (and elders) can change who is in the group or its guests.';
+var CG_ASSIGN_FORBIDDEN = 'Only elders and the group’s leader can give people a role in the group.';
+var CG_LEADER_SEAT_FORBIDDEN = 'Only elders can make someone a leader, or change a leader.';
+var CG_SELF_FORBIDDEN = 'You can’t change your own role. Ask an elder.';
+var CG_ELDER_ROW_FORBIDDEN = 'Elders’ roles can only be changed by an elder.';
+var CG_NO_EMAIL = 'There is no email for them on the church list. Ask an elder to link their hub account.';
+var CG_SHARED_EMAIL = 'That email is shared by more than one person on the church list. Ask an elder to link their hub account.';
+var CG_ACCOUNT_OFF = 'Their hub account is turned off. An elder can turn it back on in Admin.';
+var CG_DUPLICATE_NAME = 'There’s already a hub account with this name; ask an elder to link it.';
+var CG_CHILD_REFUSED = 'Children don’t get hub accounts or roles.';
+var CG_NOT_IN_GROUP_LIST = 'That person is not in this group’s family list.';
+var CG_MEMBER_RATE = 'You’ve given a lot of roles in the last hour. Please wait a little and try again.';
 
 /** Stored text as it was typed: strips the ' that safeCell_ adds in front of a formula-like value (display only). */
 function unq_(v) {
@@ -2498,7 +2847,8 @@ function cgLoad_(auth) {
   var d = { auth: auth, me: auth.person.id, elder: hasAnyRole_(auth.roles, CG_ADMIN_ROLES) };
   d.groupsT = readTable_('CgGroups');
   d.membersT = readTable_('CgMembers');
-  d.people = readTable_('People').rows;
+  d.peopleT = readTable_('People');      // kept so a write action can update a People row (cgSetFamilyRole)
+  d.people = d.peopleT.rows;
   d.peopleById = indexById_(d.people);
   cgDerive_(d);
   return d;
@@ -2564,6 +2914,29 @@ function cgCanEditDetails_(d, groupId) {
   return d.elder || d.mine[groupId] === 'leader';
 }
 
+/**
+ * Manage a group's people and guests (picker, place, status, remove, guests): elders, or the group's leader, support
+ * leader or connector. A plain team "member" can only view the group, without contact details or guest notes.
+ */
+function cgCanManage_(d, groupId) {
+  return d.elder || CG_MANAGE_TEAM_ROLES.indexOf(d.mine[groupId] || '') !== -1;
+}
+
+/**
+ * Give people a team role from the family list (cgSetFamilyRole): elders, or the group's own leader. Support leaders
+ * and connectors manage people and guests but never assign roles (CG_ASSIGN_TEAM_ROLES; widen it there).
+ */
+function cgCanAssign_(d, groupId) {
+  return d.elder || CG_ASSIGN_TEAM_ROLES.indexOf(d.mine[groupId] || '') !== -1;
+}
+
+/** null when the caller may manage groupId; otherwise the forbidden reply (not in the group vs only a member). */
+function cgManageError_(d, groupId) {
+  if (!cgCanSee_(d, groupId)) return fail_('forbidden', CG_NOT_YOUR_GROUP);
+  if (!cgCanManage_(d, groupId)) return fail_('forbidden', CG_MANAGE_FORBIDDEN);
+  return null;
+}
+
 function cgPersonName_(d, id, fallback) {
   var r = id ? d.peopleById[id] : null;
   return r ? r.name : (fallback || '');
@@ -2600,17 +2973,44 @@ function cgGroupSummary_(g, d) {
     mine: mine,
     myTeamRole: mine ? d.mine[g.id] : '',
     canEditDetails: !g.archivedAt && cgCanEditDetails_(d, g.id),
+    canManage: !g.archivedAt && cgCanManage_(d, g.id),
+    canAssignRoles: !g.archivedAt && cgCanAssign_(d, g.id),
     label: mine ? CG_MY_GROUP_LABEL : unq_(g.name)
   };
 }
 
+/**
+ * Team badge for one church-list person in one group: "" unless the person is linked to an ACTIVE account that has a
+ * LIVE CgMembers row in that group (roleOf = {personId: teamRole}). A link or a placement alone never makes a badge.
+ * Removed people / households never reach here (cgDerive_ drops them).
+ */
+function cgFamilyTeamRole_(x, d, roleOf) {
+  if (!x.personId) return '';
+  var acct = d.peopleById[x.personId];
+  if (!acct || !bool_(acct.active)) return '';
+  return roleOf[x.personId] || '';
+}
+
+/** {personId: best live team role} for one group. */
+function cgRoleMap_(d, groupId) {
+  var out = {};
+  d.members.forEach(function (m) {
+    if (m.groupId !== groupId) return;
+    var role = cgTeamRole_(m.teamRole);
+    if (!out[m.personId] || CG_TEAM_RANK[role] < CG_TEAM_RANK[out[m.personId]]) out[m.personId] = role;
+  });
+  return out;
+}
+
 /** "Smith family" / "Pat Lee" + a short line, like the old app's entryName / entrySub. Contact only when allowed. */
-function cgPublicHousehold_(hh, d, withContact) {
+function cgPublicHousehold_(hh, d, withContact, roleOf) {
   var ppl = d.hhPeople[hh.id] || [];
   var kind = status_(hh.kind) === 'family' ? 'family' : 'person';
   var people = ppl.map(function (x) {
     var o = { name: unq_(x.name), child: bool_(x.isChild), age: unq_(x.age) };
     if (withContact) { o.phone = unq_(x.phone); o.email = unq_(x.email); }
+    if (roleOf) o.teamRole = cgFamilyTeamRole_(x, d, roleOf);   // group screen only; picker passes no roleOf
+    if (withContact) { o.id = x.id; o.linked = !!(x.personId && d.peopleById[x.personId]); }   // managers only
     return o;
   });
   var last = unq_(hh.lastName);
@@ -2645,22 +3045,32 @@ function cgSortGuests_(a, b) {
   return parseMs_(b.createdAt) - parseMs_(a.createdAt);
 }
 
-/** Everything the group screen needs: header, team, placed families (with contact details) and new guests. */
+/**
+ * Everything the group screen needs: header, team, placed families and new guests. Contact details (phones, emails)
+ * and guest contact / notes go only to people who can manage the group (cgCanManage_); a plain team "member" gets
+ * names, statuses and counts only (security batch 1).
+ */
 function cgGroupDetail_(g, d) {
   cgLoadPlacements_(d);
   cgLoadGuests_(d);
   cgLoadHouseholds_(d);
+  var manage = cgCanManage_(d, g.id);
+  var roleOf = cgRoleMap_(d, g.id);
   var placements = d.placements.filter(function (p) { return p.groupId === g.id && !!d.householdById[p.householdId]; })
     .map(function (p) {
       return {
         id: p.id, householdId: p.householdId, status: cgPlacementStatus_(p.status),
         addedByName: cgPersonName_(d, p.addedBy, unq_(p.addedByName)), addedAt: p.createdAt, updatedAt: p.updatedAt,
-        household: cgPublicHousehold_(d.householdById[p.householdId], d, true)
+        household: cgPublicHousehold_(d.householdById[p.householdId], d, manage, roleOf)
       };
     }).sort(function (a, b) { return cgByName_(a.household, b.household); });
   var guests = d.guests.filter(function (x) { return x.groupId === g.id; })
-    .map(function (x) { return cgPublicGuest_(x, d); }).sort(cgSortGuests_);
-  return { group: cgGroupSummary_(g, d), placements: placements, guests: guests, isAdmin: d.elder };
+    .map(function (x) {
+      var o = cgPublicGuest_(x, d);
+      if (!manage) { o.contact = ''; o.note = ''; }
+      return o;
+    }).sort(cgSortGuests_);
+  return { group: cgGroupSummary_(g, d), placements: placements, guests: guests, isAdmin: d.elder, canManage: manage };
 }
 
 /** Write helper: append a row, mirror it into the loaded table, re-derive. Returns the stored row. */
@@ -2717,6 +3127,8 @@ function cgGetGroup_(p) {
 /**
  * cgListHouseholds {token, groupId} → {households, available, total}. The "Add people" picker for one group: every
  * family / person with whether they are already in a (live) group. Names only — no phone numbers or emails.
+ * Only people who can manage the group (cgCanManage_). A family placed in ANOTHER group shows only that group's name
+ * (no status, no placement id); the status is given only for this group's own placements (security batch 1).
  */
 function cgListHouseholds_(p) {
   var g = requireCg_(p);
@@ -2725,7 +3137,8 @@ function cgListHouseholds_(p) {
   var d = cgLoad_(g.auth);
   var gr = d.groupById[p.groupId];
   if (!gr) return fail_('not-found', CG_GROUP_GONE);
-  if (!cgCanSee_(d, gr.id)) return fail_('forbidden', CG_NOT_YOUR_GROUP);
+  var denied = cgManageError_(d, gr.id);
+  if (denied) return denied;
   cgLoadPlacements_(d);
   cgLoadHouseholds_(d);
   var placed = {};
@@ -2733,8 +3146,13 @@ function cgListHouseholds_(p) {
   var list = d.households.map(function (hh) {
     var o = cgPublicHousehold_(hh, d, false);
     var pl = placed[hh.id];
-    o.placement = pl ? { placementId: pl.groupId === gr.id ? pl.id : '', groupId: pl.groupId,
-      groupName: unq_(d.groupById[pl.groupId].name), here: pl.groupId === gr.id, status: cgPlacementStatus_(pl.status) } : null;
+    if (!pl) o.placement = null;
+    else if (pl.groupId === gr.id) {
+      o.placement = { placementId: pl.id, groupId: pl.groupId, groupName: unq_(gr.name), here: true,
+        status: cgPlacementStatus_(pl.status) };
+    } else {
+      o.placement = { placementId: '', groupId: pl.groupId, groupName: unq_(d.groupById[pl.groupId].name), here: false };
+    }
     return o;
   }).sort(function (a, b) { return (!!a.placement - !!b.placement) || cgByName_(a, b); });
   var available = list.filter(function (x) { return !x.placement; }).length;
@@ -2743,7 +3161,11 @@ function cgListHouseholds_(p) {
 
 /* ---- people in a group ---- */
 
-/** cgPlace {token, groupId, householdId} → group detail (+ placementId). A family can be in one live group at a time. */
+/**
+ * cgPlace {token, groupId, householdId} → group detail (+ placementId). A family can be in one live group at a time.
+ * Managers of the group only. Non-elders may add at most CG_PLACE_MAX_PER_HOUR families per hour (rate-limited).
+ * Log.detail carries the household id (an id, never a name or contact detail).
+ */
 function cgPlace_(p) {
   var g = requireCg_(p);
   if (g.error) return g.error;
@@ -2753,7 +3175,8 @@ function cgPlace_(p) {
     var d = cgLoad_(g.auth);
     var gr = d.groupById[p.groupId];
     if (!gr) return fail_('not-found', CG_GROUP_GONE);
-    if (!cgCanSee_(d, gr.id)) return fail_('forbidden', CG_NOT_YOUR_GROUP);
+    var denied = cgManageError_(d, gr.id);
+    if (denied) return denied;
     cgLoadPlacements_(d);
     cgLoadHouseholds_(d);
     var hh = d.householdById[p.householdId];
@@ -2765,11 +3188,23 @@ function cgPlace_(p) {
     } else if (cur) {
       return invalid_('Already in ' + unq_(d.groupById[cur.groupId].name) + '.', 'householdId');
     } else {
-      var now = isoNow_();
+      var nowMs = nowMs_();
+      if (!d.elder) {
+        // Rate limit (non-elders): placements this person created in the last hour, removed ones included.
+        var recent = d.placementsT.rows.filter(function (r) {
+          var t = parseMs_(r.createdAt);
+          return r.id && r.addedBy === d.me && t && t <= nowMs && nowMs - t < CODE_HOUR_MS;
+        }).map(function (r) { return parseMs_(r.createdAt); });
+        if (recent.length >= CG_PLACE_MAX_PER_HOUR) {
+          return fail_('rate-limited', 'You’ve added a lot of people in the last hour. Please wait a little and try again.',
+            { retryAfterSec: Math.max(60, Math.ceil((Math.min.apply(null, recent) + CODE_HOUR_MS - nowMs) / 1000)) });
+        }
+      }
+      var now = new Date(nowMs).toISOString();
       var row = cgAppend_(d, 'placementsT', 'CgPlacements', { id: Utilities.getUuid(), householdId: hh.id, groupId: gr.id,
         status: 'reached', addedBy: d.me, addedByName: '', createdAt: now, updatedAt: now, removedAt: '', legacyId: '' });
       placementId = row.id;
-      log_(d.me, 'cg.place', 'cg', row.id, '', 'group=' + unq_(gr.name) + '; status=reached');
+      log_(d.me, 'cg.place', 'cg', row.id, '', 'group=' + unq_(gr.name) + '; status=reached; householdId=' + hh.id);
     }
     var out = cgGroupDetail_(gr, d);
     out.ok = true;
@@ -2778,7 +3213,10 @@ function cgPlace_(p) {
   });
 }
 
-/** cgUpdatePlacement {token, id, status} or {token, id, remove: true} → group detail. Field-whitelisted. */
+/**
+ * cgUpdatePlacement {token, id, status} or {token, id, remove: true} → group detail. Field-whitelisted. Managers of
+ * the placement's group only; the remove Log row carries the household id.
+ */
 function cgUpdatePlacement_(p) {
   var g = requireCg_(p);
   if (g.error) return g.error;
@@ -2792,12 +3230,13 @@ function cgUpdatePlacement_(p) {
     cgLoadPlacements_(d);
     var row = findById_(d.placements, p.id);
     if (!row) return fail_('not-found', 'That person or family is no longer in this group.');
-    if (!cgCanSee_(d, row.groupId)) return fail_('forbidden', CG_NOT_YOUR_GROUP);
+    var denied = cgManageError_(d, row.groupId);
+    if (denied) return denied;
     var gr = d.groupById[row.groupId];
     var now = isoNow_();
     if (remove) {
       updateRow_(d.placementsT, row, { removedAt: now, updatedAt: now });
-      log_(d.me, 'cg.unplace', 'cg', row.id, '', 'group=' + unq_(gr.name));
+      log_(d.me, 'cg.unplace', 'cg', row.id, '', 'group=' + unq_(gr.name) + '; householdId=' + row.householdId);
     } else if (cgPlacementStatus_(row.status) !== p.status) {
       updateRow_(d.placementsT, row, { status: p.status, updatedAt: now });
       log_(d.me, 'cg.status', 'cg', row.id, '', 'group=' + unq_(gr.name) + '; status=' + p.status);
@@ -2813,7 +3252,7 @@ function cgUpdatePlacement_(p) {
 
 /**
  * cgSaveGuest {token, id?, groupId, name, contact?, area?, sunday?, usher?, note?, status?} → group detail + guest.
- * Members of the group (and elders) log and edit guests. Handing a guest to another group (groupId change) is elders only.
+ * The group's managers (leader / support / connector, cgCanManage_) and elders log and edit guests. Handing a guest to another group (groupId change) is elders only.
  */
 function cgSaveGuest_(p) {
   var g = requireCg_(p);
@@ -2830,6 +3269,7 @@ function cgSaveGuest_(p) {
     fields[spec[i][0]] = cleanLine_(raw, spec[i][1]);
   }
   if (!fields.name) return invalid_('Add their name.', 'name');
+  if (reservedTestText_(fields.name)) return reservedFail_('name');
   var noteRaw = optStr_(p.note);
   if (noteRaw === null) return invalid_('Note must be text.', 'note');
   fields.note = cleanText_(noteRaw, CG_NOTE_MAX);
@@ -2849,8 +3289,9 @@ function cgSaveGuest_(p) {
     if (isNew) {
       target = d.groupById[groupIn];
       if (!target) return fail_('not-found', CG_GROUP_GONE);
-      if (!cgCanSee_(d, target.id)) return fail_('forbidden', CG_NOT_YOUR_GROUP);
-      var obj = { id: Utilities.getUuid(), groupId: target.id, status: status || 'new', loggedBy: d.me, loggedByName: '',
+      var deniedNew = cgManageError_(d, target.id);
+      if (deniedNew) return deniedNew;
+      var obj ={ id: Utilities.getUuid(), groupId: target.id, status: status || 'new', loggedBy: d.me, loggedByName: '',
         createdAt: now, updatedAt: now, deletedAt: '', legacyId: '' };
       Object.keys(fields).forEach(function (k) { obj[k] = fields[k]; });
       row = cgAppend_(d, 'guestsT', 'CgGuests', obj);
@@ -2858,7 +3299,8 @@ function cgSaveGuest_(p) {
     } else {
       row = findById_(d.guests, p.id);
       if (!row) return fail_('not-found', 'That guest was not found. They may have been deleted.');
-      if (!cgCanSee_(d, row.groupId)) return fail_('forbidden', CG_NOT_YOUR_GROUP);
+      var deniedEdit = cgManageError_(d, row.groupId);
+      if (deniedEdit) return deniedEdit;
       target = d.groupById[groupIn || row.groupId];
       if (!target) return fail_('not-found', CG_GROUP_GONE);
       if (target.id !== row.groupId && !d.elder) return fail_('forbidden', 'Only elders can hand a guest to another group.');
@@ -2876,7 +3318,7 @@ function cgSaveGuest_(p) {
   });
 }
 
-/** cgDeleteGuest {token, id} → group detail. Soft delete (deletedAt). Members of the guest's group and elders. */
+/** cgDeleteGuest {token, id} → group detail. Soft delete (deletedAt). Managers of the guest's group and elders. */
 function cgDeleteGuest_(p) {
   var g = requireCg_(p);
   if (g.error) return g.error;
@@ -2886,7 +3328,8 @@ function cgDeleteGuest_(p) {
     cgLoadGuests_(d);
     var row = findById_(d.guests, p.id);
     if (!row) return fail_('not-found', 'That guest was not found. They may have been deleted.');
-    if (!cgCanSee_(d, row.groupId)) return fail_('forbidden', CG_NOT_YOUR_GROUP);
+    var denied = cgManageError_(d, row.groupId);
+    if (denied) return denied;
     var gr = d.groupById[row.groupId];
     var now = isoNow_();
     updateRow_(d.guestsT, row, { deletedAt: now, updatedAt: now });
@@ -2920,17 +3363,24 @@ function cgSaveGroup_(p) {
   if (areaRaw === null) return invalid_('Area must be text.', 'area');
   var name = cleanLine_(nameRaw, CG_GROUP_NAME_MAX);
   if (!name) return invalid_('Give the group a name.', 'name');
+  if (reservedTestText_(name)) return reservedFail_('name');
   var meets = cleanLine_(meetsRaw, CG_FIELD_MAX);
   var area = cleanLine_(areaRaw, CG_FIELD_MAX);
   return withLock_(function () {
     var d = cgLoad_(g.auth);
+    // Existence and permission first, so the name check can't be used to learn other groups' names (security batch 1).
+    var row = null;
+    if (!isNew) {
+      row = d.groupById[p.id];
+      if (!row) return fail_('not-found', CG_GROUP_GONE);
+      if (!cgCanEditDetails_(d, row.id)) return fail_('forbidden', CG_GROUP_EDIT_FORBIDDEN);
+    }
     var selfId = isNew ? '' : p.id;
     var clash = d.liveGroups.some(function (x) {
       return x.id !== selfId && unq_(x.name).toLowerCase() === name.toLowerCase();
     });
     if (clash) return invalid_('Another group already has that name.', 'name');
     var now = isoNow_();
-    var row;
     if (isNew) {
       var maxOrder = 0;
       d.groups.forEach(function (x) { maxOrder = Math.max(maxOrder, toInt_(x.order)); });
@@ -2939,9 +3389,6 @@ function cgSaveGroup_(p) {
       log_(d.me, 'cg.group.add', 'cg', row.id, '', 'name=' + name);
       // Deliberately no CgMembers row here: creating a group never makes anyone a member of it.
     } else {
-      row = d.groupById[p.id];
-      if (!row) return fail_('not-found', CG_GROUP_GONE);
-      if (!cgCanEditDetails_(d, row.id)) return fail_('forbidden', CG_GROUP_EDIT_FORBIDDEN);
       updateRow_(d.groupsT, row, { name: name, meets: meets, area: area, updatedAt: now });
       cgDerive_(d);
       log_(d.me, 'cg.group.update', 'cg', row.id, '', 'name=' + name);
@@ -3060,6 +3507,218 @@ function cgPublicMember_(m, d) {
     hasAreaRole: hasAnyRole_(roles, CG_AREA_ROLES) };
 }
 
+/* ---- people linking + team roles from the family list (Dec 16, 2026; docs/cg-people-link-handoff.md) ---- */
+
+/** A church-list person who is a child (isChild, or an age under 18). Children never get accounts, links or roles. */
+function cgIsChild_(hp) {
+  if (bool_(hp.isChild)) return true;
+  var age = parseInt(unq_(hp.age), 10);
+  return !isNaN(age) && age < 18;
+}
+
+/**
+ * cgLinkHouseholdPerson {token, householdPersonId, personId | ""} → {householdPersonId, linked}. Elders only. Links a
+ * church-list person to an existing hub account by hand (for emails that differ), or unlinks with "". The link is only a
+ * pointer on CgHouseholdPeople: it never changes People (email, roles, devices) and never creates a membership.
+ * Refused for children, removed people and inactive accounts. Logs cg.link / cg.unlink (ids only).
+ */
+function cgLinkHouseholdPerson_(p) {
+  var g = requireCgAdmin_(p);
+  if (g.error) return g.error;
+  if (!cgIdOk_(p.householdPersonId)) return invalid_('Unknown person.', 'householdPersonId');
+  var personId = p.personId === undefined || p.personId === null ? '' : p.personId;
+  if (typeof personId !== 'string' || (personId && !cgIdOk_(personId))) return invalid_('Unknown account.', 'personId');
+  return withLock_(function () {
+    var d = cgLoad_(g.auth);
+    cgLoadHouseholds_(d);
+    var hp = findById_(d.hhPeopleT.rows, p.householdPersonId);
+    if (!hp || hp.removedAt || !d.householdById[hp.householdId]) {
+      return fail_('not-found', 'That person was not found on the church list.');
+    }
+    var now = isoNow_();
+    if (!personId) {
+      if (hp.personId) {
+        var prev = hp.personId;
+        updateRow_(d.hhPeopleT, hp, { personId: '', updatedAt: now });
+        log_(d.me, 'cg.unlink', 'cg', hp.id, prev, 'via=elder');
+      }
+      return { ok: true, householdPersonId: hp.id, linked: false };
+    }
+    if (cgIsChild_(hp)) return invalid_(CG_CHILD_REFUSED, 'householdPersonId');
+    var acct = d.peopleById[personId];
+    if (!acct) return fail_('not-found', 'That hub account was not found.');
+    if (!bool_(acct.active)) return invalid_(CG_ACCOUNT_OFF, 'personId');
+    if (hp.personId !== acct.id) {
+      updateRow_(d.hhPeopleT, hp, { personId: acct.id, updatedAt: now });
+      log_(d.me, 'cg.link', 'cg', hp.id, acct.id, 'via=elder');
+    }
+    return { ok: true, householdPersonId: hp.id, linked: true };
+  });
+}
+
+/**
+ * cgSetFamilyRole {token, groupId, householdPersonId, teamRole: leader|support|connector|member|none}
+ *   → group detail + {account: "linked"|"existing"|"created"|"none", grantedAreaRole}.
+ * Elders (any role, any row) and the group's own leader (support / connector / member / none only; never a leader seat,
+ * never their own row or an elder's row). Everything is decided on the server from the church list: the payload carries
+ * NO email, so nobody can point a new account at their own inbox. The person must be an adult placed live in this group.
+ * Account: already linked → that account; else the church-list email (unique on the list) → the existing account, or a
+ * NEW account with only group_leader (area access, never elder; nothing is emailed, they sign in the normal way).
+ * Existing roles are only ever added to (group_leader), never removed. Inactive accounts are refused (an elder
+ * reactivates in Admin). Writes: People, then the link, then CgMembers. Non-elders: CG_MEMBER_MAX_PER_HOUR new rows/hour.
+ * Log rows carry ids and roles only, never names or emails.
+ */
+function cgSetFamilyRole_(p) {
+  var g = requireCg_(p);
+  if (g.error) return g.error;
+  if (!cgIdOk_(p.groupId)) return invalid_('Unknown group.', 'groupId');
+  if (!cgIdOk_(p.householdPersonId)) return invalid_('Unknown person.', 'householdPersonId');
+  if (typeof p.teamRole !== 'string' || CG_SET_ROLES.indexOf(p.teamRole) === -1) {
+    return invalid_('Role must be leader, support, connector, member or none.', 'teamRole');
+  }
+  var role = p.teamRole;
+  return withLock_(function () {
+    var d = cgLoad_(g.auth);
+    cgLoadPlacements_(d);
+    cgLoadHouseholds_(d);
+    var gr = d.groupById[p.groupId];
+    if (!gr) return fail_('not-found', CG_GROUP_GONE);
+    var denied = cgManageError_(d, gr.id);
+    if (denied) return denied;
+    if (!cgCanAssign_(d, gr.id)) return fail_('forbidden', CG_ASSIGN_FORBIDDEN);
+    if (!d.elder && role === 'leader') return fail_('forbidden', CG_LEADER_SEAT_FORBIDDEN);
+
+    // The church-list person: live, in a live household that is placed live in THIS group, and an adult.
+    var hp = findById_(d.hhPeopleT.rows, p.householdPersonId);
+    var placedHere = !!hp && !hp.removedAt && !!d.householdById[hp.householdId] && d.placements.some(function (pl) {
+      return pl.householdId === hp.householdId && pl.groupId === gr.id;
+    });
+    if (!placedHere) return invalid_(CG_NOT_IN_GROUP_LIST, 'householdPersonId');
+    if (cgIsChild_(hp)) return invalid_(CG_CHILD_REFUSED, 'householdPersonId');
+
+    // Find the account (read-only so far).
+    var acct = null;
+    var how = '';
+    var email = normEmail_(unq_(hp.email));
+    if (hp.personId) {
+      acct = d.peopleById[hp.personId] || null;
+      if (!acct) return invalid_('The hub account linked to this person no longer exists. Ask an elder.', 'householdPersonId');
+      how = 'linked';
+    } else if (!isEmail_(email)) {
+      if (role === 'none') return cgFamilyRoleDone_(gr, d, 'none', false);
+      return invalid_(CG_NO_EMAIL, 'householdPersonId');
+    } else {
+      var sharing = 0;
+      d.households.forEach(function (hh) {
+        (d.hhPeople[hh.id] || []).forEach(function (x) { if (normEmail_(unq_(x.email)) === email) sharing++; });
+      });
+      if (sharing > 1) {
+        if (role === 'none') return cgFamilyRoleDone_(gr, d, 'none', false);
+        return invalid_(CG_SHARED_EMAIL, 'householdPersonId');
+      }
+      acct = d.people.filter(function (r) { return r.id && normEmail_(r.email) === email; })[0] || null;
+      how = acct ? 'existing' : 'created';
+    }
+    if (!acct && role === 'none') return cgFamilyRoleDone_(gr, d, 'none', false);   // nothing to remove; never create for "none"
+    if (acct && !bool_(acct.active) && role !== 'none') return fail_('forbidden', CG_ACCOUNT_OFF);
+
+    var ident = null;
+    if (acct) {
+      var rows = d.members.filter(function (m) { return m.groupId === gr.id && m.personId === acct.id; });
+      if (!d.elder) {
+        if (acct.id === d.me) return fail_('forbidden', CG_SELF_FORBIDDEN);
+        if (parseRoles_(acct.roles).indexOf(ADMIN_ROLE) !== -1) return fail_('forbidden', CG_ELDER_ROW_FORBIDDEN);
+        if (rows.some(function (m) { return cgTeamRole_(m.teamRole) === 'leader'; })) {
+          return fail_('forbidden', CG_LEADER_SEAT_FORBIDDEN);
+        }
+      }
+    } else {
+      // Duplicate-account check: an unlinked active account with the same name (Bobby's account under another email).
+      var linkedIds = {};
+      Object.keys(d.hhPeople).forEach(function (k) {
+        d.hhPeople[k].forEach(function (x) { if (x.personId) linkedIds[x.personId] = true; });
+      });
+      var wanted = cleanName_(unq_(hp.name)).toLowerCase();
+      var dup = !!wanted && d.people.some(function (r) {
+        return r.id && bool_(r.active) && !linkedIds[r.id] && cleanName_(unq_(r.name)).toLowerCase() === wanted;
+      });
+      if (dup) {
+        // Elders get the link picker (the UI reacts to duplicateName); everyone else is told to ask an elder.
+        if (!d.elder) return fail_('forbidden', CG_DUPLICATE_NAME, { duplicateName: true });
+        return fail_('validation-error', 'There’s already a hub account with this name. Use “Link to hub account” to connect it.',
+          { field: 'householdPersonId', duplicateName: true });
+      }
+      ident = personIdentity_(unq_(hp.name), email);
+      if (ident.error) return ident.error;
+      if (emailTaken_(d.people, ident.email, '')) return emailClashFail_();
+    }
+
+    // Rate limit (non-elders): CgMembers rows this person created in the last hour, removed ones included.
+    var live = acct ? d.members.filter(function (m) { return m.groupId === gr.id && m.personId === acct.id; }) : [];
+    if (!d.elder && role !== 'none' && !live.length) {
+      var nowMs = nowMs_();
+      var recent = d.membersT.rows.filter(function (r) {
+        var t = parseMs_(r.createdAt);
+        return r.id && r.createdBy === d.me && t && t <= nowMs && nowMs - t < CODE_HOUR_MS;
+      }).map(function (r) { return parseMs_(r.createdAt); });
+      if (recent.length >= CG_MEMBER_MAX_PER_HOUR) {
+        return fail_('rate-limited', CG_MEMBER_RATE,
+          { retryAfterSec: Math.max(60, Math.ceil((Math.min.apply(null, recent) + CODE_HOUR_MS - nowMs) / 1000)) });
+      }
+    }
+
+    // Writes, in this order: People, the link, CgMembers.
+    var now = isoNow_();
+    var granted = false;
+    if (!acct) {
+      var made = createPerson_(d.me, d.peopleT, ident, ['group_leader'], true, 'cg');
+      if (made.error) return made.error;
+      acct = made.row;
+      d.peopleById[acct.id] = acct;
+      granted = true;
+    } else if (role !== 'none') {
+      var roles = parseRoles_(acct.roles);
+      if (roles.indexOf(ADMIN_ROLE) === -1 && roles.indexOf('group_leader') === -1) {
+        var next = validateRoles_(roles.concat(['group_leader']));
+        updateRow_(d.peopleT, acct, { roles: next.join(','), updatedAt: now });
+        log_(d.me, 'person.update', 'person', acct.id, acct.id, 'roles=' + next.join(',') + '; via=cg');
+        granted = true;
+      }
+    }
+    if (role !== 'none' && hp.personId !== acct.id) {
+      updateRow_(d.hhPeopleT, hp, { personId: acct.id, updatedAt: now });
+      log_(d.me, 'cg.link', 'cg', hp.id, acct.id, 'via=family');
+    }
+    var detail = function (r) { return 'group=' + unq_(gr.name) + '; teamRole=' + r + '; householdPersonId=' + hp.id; };
+    live = d.members.filter(function (m) { return m.groupId === gr.id && m.personId === acct.id; });
+    if (role === 'none') {
+      live.forEach(function (m) {
+        updateRow_(d.membersT, m, { removedAt: now, updatedAt: now });
+        log_(d.me, 'cg.member.remove', 'cg', m.id, acct.id, detail(cgTeamRole_(m.teamRole)));
+      });
+    } else if (live.length) {
+      if (cgTeamRole_(live[0].teamRole) !== role) {
+        updateRow_(d.membersT, live[0], { teamRole: role, updatedAt: now });
+        log_(d.me, 'cg.member.update', 'cg', live[0].id, acct.id, detail(role));
+      }
+    } else {
+      var row = cgAppend_(d, 'membersT', 'CgMembers', { id: Utilities.getUuid(), groupId: gr.id, personId: acct.id,
+        teamRole: role, createdBy: d.me, createdAt: now, updatedAt: now, removedAt: '' });
+      log_(d.me, 'cg.member.add', 'cg', row.id, acct.id, detail(role));
+    }
+    cgDerive_(d);
+    return cgFamilyRoleDone_(gr, d, how, granted);
+  });
+}
+
+function cgFamilyRoleDone_(gr, d, account, granted) {
+  var out = cgGroupDetail_(gr, d);
+  out.ok = true;
+  out.account = account;
+  out.grantedAreaRole = granted;
+  return out;
+}
+
 /* ---- guide library + materials (read-only reading; no lessons, no quizzes) ---- */
 
 function cgPublicGuide_(r) {
@@ -3106,6 +3765,7 @@ function cgSaveGuide_(p) {
   if (titleRaw === null) return invalid_('Title must be text.', 'title');
   var title = cleanLine_(titleRaw, CG_GUIDE_TITLE_MAX);
   if (!title) return invalid_('Add a title.', 'title');
+  if (reservedTestText_(title)) return reservedFail_('title');
   var subRaw = optStr_(p.subtitle);
   var noteRaw = optStr_(p.note);
   var bodyRaw = optStr_(p.body);
@@ -3245,10 +3905,7 @@ function setupCommunityGroups() {
       ensuredTabs_[name] = true;
       console.log('setupCommunityGroups: ' + name + (existed ? ' was already there (rows left as they are).' : ' created.'));
     });
-    var id = PropertiesService.getScriptProperties().getProperty(CG_IMPORT_PROP);
-    console.log(id ? 'setupCommunityGroups: done. ' + CG_IMPORT_PROP + ' is set; next run importCommunityGroups.'
-      : 'setupCommunityGroups: done. Next: Project Settings › Script properties › Add script property ' + CG_IMPORT_PROP +
-        ' = the old Community Groups Sheet ID, then run importCommunityGroups.');
+    console.log('setupCommunityGroups: done.');
   } finally {
     try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
   }
@@ -3256,462 +3913,1663 @@ function setupCommunityGroups() {
 }
 
 /**
- * Run from the editor (Run › importCommunityGroups) after setupCommunityGroups and after setting the Script Property
- * CG_IMPORT_SHEET_ID to the OLD Community Groups Sheet's ID (from its URL: /spreadsheets/d/<ID>/edit). Copies groups,
- * families/people, placements, new guests and materials into the Cg* tabs; old lessons become read-only guide pages
- * (quizzes and progress are not migrated). Old leaders go to CgLegacyLeaders as a checklist only — the import never
- * creates group memberships, People rows or roles, and never copies sign-in codes. Safe to re-run: rows are matched by
- * the old ID (upsert), and a row you have changed in the hub since it was imported is left alone.
- * Logs one summary line per tab.
+ * Run ONCE from the editor (Run › linkCgPeopleByEmail; no argument = DRY RUN, nothing is written). Links church-list
+ * people to hub accounts by email, only where it is unambiguous on both sides: the person is a live adult with no link
+ * yet, their email is on exactly ONE live adult row of the church list, and exactly one People row (active) has it.
+ * Everything else is skipped and left for an elder to link by hand in the app. It never creates accounts, never changes
+ * People, roles or memberships. Logging is counts only (no names, no emails). Apply it with linkCgPeopleByEmailApply().
+ * A future refresh or re-import of the church list must upsert by id / legacyId and never clear personId.
  */
-function importCommunityGroups() {
-  var src;
-  if (TEST_MODE) {
-    src = TEST_CG_SOURCE || [];
-  } else {
-    var id = String(PropertiesService.getScriptProperties().getProperty(CG_IMPORT_PROP) || '').trim();
-    if (!id) {
-      console.log('importCommunityGroups: NOT run. Add the Script Property ' + CG_IMPORT_PROP + ' (Project Settings › ' +
-        'Script properties) = the old Community Groups Sheet ID, then run importCommunityGroups again.');
-      return { ok: false, skipped: true };
-    }
-    var old = SpreadsheetApp.openById(id);   // throws a clear Google error if the ID is wrong or not shared with you
-    if (old.getId() === SpreadsheetApp.getActiveSpreadsheet().getId()) {
-      throw new Error('importCommunityGroups: ' + CG_IMPORT_PROP + ' is this hub Sheet. Use the OLD Community Groups Sheet ID.');
-    }
-    src = old.getSheets().map(function (sh) { return { name: sh.getName(), values: sh.getDataRange().getValues() }; });
+function linkCgPeopleByEmail(dryRun) {
+  var dry = dryRun !== false;
+  if (!ensureCgTabs_()) throw new Error('linkCgPeopleByEmail: the hub is busy, try again in a minute.');
+  var lock = scriptLock_(LOCK_WAIT_MS);       // the real script lock (a no-op inside runTests, which already holds it)
+  if (!lock) throw new Error('linkCgPeopleByEmail: the hub is busy, try again in a minute.');
+  var c = { dryRun: dry, liveAdults: 0, alreadyLinked: 0, noEmail: 0, sharedEmail: 0, noAccount: 0, inactiveAccount: 0,
+    ambiguousAccount: 0, wouldLink: 0, linked: 0 };
+  try {
+    var people = readTable_('People').rows;
+    var hhT = readTable_('CgHouseholds');
+    var hpT = readTable_('CgHouseholdPeople');
+    var liveHh = {};
+    hhT.rows.forEach(function (r) { if (r.id && !r.removedAt) liveHh[r.id] = true; });
+    var adults = hpT.rows.filter(function (x) {
+      // In runTests only __test__ rows are ever considered or written, so a test can never link a real person.
+      return x.id && !x.removedAt && liveHh[x.householdId] && !cgIsChild_(x) &&
+        (!TEST_MODE || String(x.name).indexOf(TEST_PREFIX) === 0);
+    });
+    var adultEmail = {};
+    adults.forEach(function (x) {
+      var e = normEmail_(unq_(x.email));
+      if (isEmail_(e)) adultEmail[e] = (adultEmail[e] || 0) + 1;
+    });
+    var byEmail = {};
+    people.forEach(function (r) {
+      var e = normEmail_(r.email);
+      if (r.id && e && (!TEST_MODE || isTestPerson_(r))) (byEmail[e] = byEmail[e] || []).push(r);
+    });
+    c.liveAdults = adults.length;
+    adults.forEach(function (x) {
+      if (x.personId) { c.alreadyLinked++; return; }
+      var e = normEmail_(unq_(x.email));
+      if (!isEmail_(e)) { c.noEmail++; return; }
+      if (adultEmail[e] > 1) { c.sharedEmail++; return; }
+      var m = byEmail[e] || [];
+      if (!m.length) { c.noAccount++; return; }
+      if (m.length > 1) { c.ambiguousAccount++; return; }
+      if (!bool_(m[0].active)) { c.inactiveAccount++; return; }
+      c.wouldLink++;
+      if (!dry) {
+        updateRow_(hpT, x, { personId: m[0].id, updatedAt: isoNow_() });
+        c.linked++;
+      }
+    });
+    if (!dry && c.linked) log_('', 'cg.link.bulk', 'cg', '', '', 'linked=' + c.linked + '; via=email');
+  } finally {
+    try { flush_(); } finally { lock.releaseLock(); }
   }
-  if (!ensureCgTabs_()) throw new Error('importCommunityGroups: the hub is busy, try again in a minute.');
-  var r = withLock_(function () { return cgImport_(src); });
-  if (!r.ok) throw new Error('importCommunityGroups: the hub is busy, nothing imported; try again in a minute.');
-  r.lines.forEach(function (l) { console.log('importCommunityGroups: ' + l); });
+  var summary = Object.keys(c).map(function (k) { return k + '=' + c[k]; }).join(', ');
+  console.log('linkCgPeopleByEmail: ' + summary);   // counts only: never a name or an email
+  return summary;
+}
+
+/** The editor's Run button passes no argument, so this is the "apply it for real" entry point. */
+function linkCgPeopleByEmailApply() {
+  return linkCgPeopleByEmail(false);
+}
+
+/*
+ * The one-time import from the old Community Groups Sheet (importCommunityGroups) was removed in security batch 1
+ * (Dec 11, 2026): the migration is finished, and removing it means this script never opens another spreadsheet by id,
+ * so the project can run on the narrower spreadsheets.currentonly scope. CgLegacyLeaders
+ * keeps the old leaders checklist the import wrote; nothing in the hub writes to it any more.
+ */
+
+/* ------------------------------------------------------------------ */
+/* Journey Class (Cristian approved Dec 10 2026; build Dec 11 2026)     */
+/* docs/journey-mini-spec.md. Rules baked in here:                      */
+/*  - A term is a first-class record (JcTerms); each cohort is a new    */
+/*    term, past terms stay readable as history (archived = frozen).    */
+/*  - Prospects (Invite) are term-independent; "committed" puts the     */
+/*    person on a term's student list.                                  */
+/*  - Every permission is a capability in JC_CAPS, checked on the       */
+/*    server for every call. All are elder-only today (Cristian has not */
+/*    decided on teachers / childcare roles); widen one array later.    */
+/*  - Contact details (phones, emails, households, children) go only to */
+/*    the "contact" capability. Notes are light: no pastoral care notes */
+/*    before the subdomain move.                                        */
+/*  - Planning Center sync is built but OFF unless the Script Property  */
+/*    JOURNEY_PC_SYNC_ENABLED is "true" (see syncJourneyPlanningCenter).*/
+/*  - Log rows carry ids only (no names, phones, emails or notes).      */
+/*    Attendance taps are not logged (each JcAttendance row keeps       */
+/*    markedBy + updatedAt) so the Log tail used by Updates isn't       */
+/*    flooded.                                                          */
+/* ------------------------------------------------------------------ */
+
+var JC_AREA_ROLES = ['elder'];                 // open the area at all (same as AREAS)
+/* Capabilities. Widening later = add a role here (and to JC_AREA_ROLES / AREAS / ROLES if it's a new role). */
+var JC_CAPS = {
+  terms:       ['elder'],   // add / edit / archive terms
+  schedule:    ['elder'],   // edit a week (date, milestone, teacher, chapter, announcements)
+  attendance:  ['elder'],   // take class attendance
+  invite:      ['elder'],   // see / add / claim / mark prospects
+  claimsAdmin: ['elder'],   // release or reassign someone else's claim
+  students:    ['elder'],   // add / edit / remove students and their children
+  contact:     ['elder'],   // see phones, emails, households and children (prospects, students, volunteers)
+  interviews:  ['elder'],   // membership pipeline (questionnaire, background check, interview, joining)
+  childcare:   ['elder']    // childcare schedule, volunteers and child attendance
+};
+var JC_TABS = ['JcTerms', 'JcWeeks', 'JcProspects', 'JcStudents', 'JcChildren', 'JcAttendance', 'JcChildcare',
+  'JcVolunteers'];
+var JC_PROSPECT_STATUSES = ['going_to_reach_out', 'reached_out', 'committed', 'not_now'];   // '' = no marker yet
+var JC_BG_STATUSES = ['not_started', 'requested', 'pending', 'cleared', 'expired', 'not_required'];
+var JC_BG_OK = ['cleared', 'not_required'];
+var JC_JOINING = ['yes', 'no', 'undecided'];
+var JC_TERM_STATUSES = ['active', 'archived'];
+var JC_DELETE = {   // jcDelete kinds → tab + capability
+  prospect:  { tab: 'JcProspects', cap: 'invite' },
+  student:   { tab: 'JcStudents', cap: 'students' },
+  child:     { tab: 'JcChildren', cap: 'students' },
+  volunteer: { tab: 'JcVolunteers', cap: 'childcare' }
+};
+var JC_DEFAULT_WEEKS = 8;
+var JC_DEFAULT_REQUIRED = 5;         // sessions attended for membership eligibility
+var JC_DEFAULT_Q_WEEK = 7;           // questionnaire due week
+var JC_MAX_WEEKS = 16;
+var JC_MAX_VOLUNTEERS = 3;
+var JC_NAME_MAX = 80;
+var JC_TERM_NAME_MAX = 60;
+var JC_ROOM_MAX = 40;
+var JC_PHONE_MAX = 40;
+var JC_FIELD_MAX = 80;
+var JC_NOTE_MAX = 300;               // light notes only (no Shepherding-level care notes before the subdomain move)
+var JC_ANNOUNCE_MAX = 1000;
+var JC_MILESTONE_MAX = 200;
+var JC_CHAPTER_MAX = 20;
+var JC_CHAPTER_TITLE_MAX = 120;
+var JC_AGE_MAX = 12;
+var JC_PROSPECT_MIN_MONTHS = 6;      // Planning Center prospects: in the church database at least this long
+/* The curriculum, week by week (chapter, title). Chapter 9 has no title in the source; it stays editable. */
+var JC_CURRICULUM = [['1', 'Chosen by God'], ['2', 'The Gospel'], ['3 & 4', 'The Church & Membership'],
+  ['5', 'Spiritual Gifts'], ['6', 'Community'], ['7', 'Giving & Serving'], ['8', 'Church Leadership'], ['9', '']];
+/* Milestones for a new term: [week, text, core, owner]; week 'Q' = the questionnaire due week, 'last' = the last week. */
+var JC_MILESTONES = [
+  [1, 'Welcome night: hand out the membership questionnaire', true, 'Elders'],
+  [2, 'Childcare volunteers confirmed for the term', false, 'Childcare'],
+  [4, 'Mid-term attendance check', false, 'Elders'],
+  [5, 'Start booking pastoral interviews', true, 'Elders'],
+  ['Q', 'Membership questionnaires due', true, 'Students'],
+  ['last', 'Last class: interviews wrap up', true, 'Elders']
+];
+var JC_FORBIDDEN = 'Journey Class is for elders.';
+var JC_CAP_FORBIDDEN = 'Only elders can do that in Journey Class.';
+var JC_TERM_GONE = 'That term was not found.';
+var JC_ARCHIVED = 'This term is archived. Restore it (Edit term › Active) to make changes.';
+var JC_NO_TERM = 'Add a Journey Class term first (Schedule › New term).';
+
+function jcCan_(auth, cap) {
+  return hasAnyRole_(auth.roles, JC_AREA_ROLES) && hasAnyRole_(auth.roles, JC_CAPS[cap] || []);
+}
+
+/** Creates any missing Journey Class tab (lock-free once they exist). False only if the lock was busy. */
+function ensureJcTabs_() {
+  for (var i = 0; i < JC_TABS.length; i++) if (!ensureTab_(JC_TABS[i])) return false;
+  return true;
+}
+
+/** Authenticates, requires the area (JC_AREA_ROLES) and, if given, a capability; makes sure the tabs exist. */
+function requireJc_(p, cap) {
+  var g = requireRoles_(p, JC_AREA_ROLES, JC_FORBIDDEN);
+  if (g.error) return g;
+  if (cap && !jcCan_(g.auth, cap)) return { error: fail_('forbidden', JC_CAP_FORBIDDEN) };
+  if (!ensureJcTabs_()) return { error: busy_() };
+  return g;
+}
+
+/** One read of every Journey tab + People. d.t[name] = table; rows are mutated in place by writes (jcAppend_). */
+function jcLoad_(auth) {
+  var d = { auth: auth, me: auth.person.id, t: {}, today: todayIn_(hubTimezone_()) };
+  JC_TABS.forEach(function (n) { d.t[n] = readTable_(n); });
+  d.people = readTable_('People').rows;
+  d.peopleById = indexById_(d.people);
+  return d;
+}
+
+/** Live rows of a Journey tab (has an id, not soft-deleted). */
+function jcRows_(d, name) {
+  return d.t[name].rows.filter(function (r) { return r.id && !r.deletedAt; });
+}
+
+function jcAppend_(d, name, obj) {
+  var rowNum = appendRow_(name, obj);
+  var stored = asStored_(name, obj, rowNum);
+  d.t[name].rows.push(stored);
+  return stored;
+}
+
+function jcAppendMany_(d, name, objs) {
+  if (!objs.length) return;
+  var first = getSheet_(name).getLastRow() + 1;
+  appendRows_(name, objs);
+  objs.forEach(function (o, i) { d.t[name].rows.push(asStored_(name, o, first + i)); });
+}
+
+function jcNameKey_(v) {
+  return unq_(v).replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function jcByName_(a, b) {
+  var x = jcNameKey_(a.name), y = jcNameKey_(b.name);
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+function jcTermWeeks_(t) {
+  var n = toInt_(t.weeks);
+  return n >= 1 && n <= JC_MAX_WEEKS ? n : JC_DEFAULT_WEEKS;
+}
+
+function jcTermStatus_(v) {
+  return status_(v) === 'archived' ? 'archived' : 'active';
+}
+
+function jcIsElderRow_(r) {
+  return !!r && bool_(r.active) && parseRoles_(r.roles).indexOf(ADMIN_ROLE) !== -1;
+}
+
+function jcPublicTerm_(t) {
+  var weeks = jcTermWeeks_(t);
+  var start = ymd_(t.startDate);
+  var req = toInt_(t.sessionsRequired);
+  var q = toInt_(t.questionnaireDueWeek);
+  return {
+    id: t.id, name: unq_(t.name), startDate: start, endDate: start ? addDaysYmd_(start, 7 * (weeks - 1)) : '',
+    weeks: weeks, sessionsRequired: req >= 1 && req <= weeks ? req : Math.min(JC_DEFAULT_REQUIRED, weeks),
+    questionnaireDueWeek: q >= 1 && q <= weeks ? q : Math.min(JC_DEFAULT_Q_WEEK, weeks),
+    classRoom: unq_(t.classRoom), childcareRoom: unq_(t.childcareRoom), status: jcTermStatus_(t.status),
+    demo: bool_(t.demo)
+  };
+}
+
+/**
+ * The term the app opens on: an active term running now (latest start), else the next upcoming one, else the most
+ * recent past one. null when there is no active term.
+ */
+function jcCurrentTerm_(d) {
+  var live = jcRows_(d, 'JcTerms').filter(function (t) { return jcTermStatus_(t.status) === 'active' && ymd_(t.startDate); });
+  var pub = live.map(function (t) { return { row: t, p: jcPublicTerm_(t) }; });
+  var running = pub.filter(function (x) { return x.p.startDate <= d.today && d.today <= addDaysYmd_(x.p.endDate, 6); })
+    .sort(function (a, b) { return a.p.startDate < b.p.startDate ? 1 : -1; });
+  if (running.length) return running[0].row;
+  var next = pub.filter(function (x) { return x.p.startDate > d.today; })
+    .sort(function (a, b) { return a.p.startDate < b.p.startDate ? -1 : 1; });
+  if (next.length) return next[0].row;
+  var past = pub.sort(function (a, b) { return a.p.startDate < b.p.startDate ? 1 : -1; });
+  return past.length ? past[0].row : null;
+}
+
+/** Sunday that starts the week of ymd. */
+function jcWeekStart_(ymd) {
+  return addDaysYmd_(ymd, -new Date(ymd + 'T00:00:00Z').getUTCDay());
+}
+
+/** done (an earlier week) | this_week (same Sunday–Saturday week as today) | upcoming. */
+function jcWeekStatus_(date, today) {
+  if (!date) return 'upcoming';
+  var ws = jcWeekStart_(today);
+  if (date < ws) return 'done';
+  if (date <= addDaysYmd_(ws, 6)) return 'this_week';
+  return 'upcoming';
+}
+
+function jcDaysBetween_(from, to) {
+  return Math.round((new Date(to + 'T00:00:00Z').getTime() - new Date(from + 'T00:00:00Z').getTime()) / DAY_MS);
+}
+
+function jcMonthsSince_(ymd, today) {
+  if (!ymd || ymd > today) return 0;
+  var a = ymd.split('-').map(Number), b = today.split('-').map(Number);
+  var m = (b[0] - a[0]) * 12 + (b[1] - a[1]);
+  if (b[2] < a[2]) m--;
+  return Math.max(0, m);
+}
+
+function jcBg_(v) {
+  var s = status_(v);
+  return JC_BG_STATUSES.indexOf(s) === -1 ? '' : s;
+}
+
+function jcJoining_(v) {
+  var s = status_(v);
+  return JC_JOINING.indexOf(s) === -1 ? '' : s;
+}
+
+function jcProspectStatus_(v) {
+  var s = status_(v);
+  return JC_PROSPECT_STATUSES.indexOf(s) === -1 ? '' : s;
+}
+
+/** Membership pipeline status for a student (Pastoral Interviews). */
+function jcInterviewStatus_(s, eligible, today) {
+  var joining = jcJoining_(s.joining);
+  var date = ymd_(s.interviewDate);
+  if (joining === 'no') return { key: 'not_joining', label: 'Not joining' };
+  if (!bool_(s.questionnaireReceived)) return { key: 'needs_questionnaire', label: 'Needs questionnaire' };
+  if (!date) return { key: 'needs_interview_date', label: 'Needs interview date' };
+  if (date > today) return { key: 'scheduled', label: 'Interview scheduled' };
+  if (joining !== 'yes') return { key: 'undecided', label: 'Undecided' };
+  if (!eligible) return { key: 'needs_sessions', label: 'Needs sessions' };
+  return { key: 'ready', label: 'Ready' };
+}
+
+/** Week row for the curriculum + milestones of a new term. */
+function jcNewWeek_(term, n, now, demo) {
+  var p = jcPublicTerm_(term);
+  var cur = JC_CURRICULUM[n - 1] || ['', ''];
+  var ms = null;
+  JC_MILESTONES.forEach(function (m) {
+    var w = m[0] === 'Q' ? p.questionnaireDueWeek : m[0] === 'last' ? p.weeks : m[0];
+    if (!ms && w === n) ms = m;
+  });
+  return {
+    id: Utilities.getUuid(), termId: term.id, week: n, date: p.startDate ? addDaysYmd_(p.startDate, 7 * (n - 1)) : '',
+    milestone: ms ? ms[1] : '', milestoneCore: ms ? ms[2] : false, milestoneOwner: ms ? ms[3] : '', teacherId: '',
+    chapter: cur[0], chapterTitle: cur[1], announcements: '', demo: !!demo, createdAt: now, updatedAt: now
+  };
+}
+
+/** Adds the missing week rows 1..term.weeks of a term. */
+function jcEnsureWeeks_(d, term, now) {
+  var have = {};
+  d.t.JcWeeks.rows.forEach(function (w) { if (w.id && w.termId === term.id) have[toInt_(w.week)] = true; });
+  var add = [];
+  for (var n = 1; n <= jcTermWeeks_(term); n++) if (!have[n]) add.push(jcNewWeek_(term, n, now, bool_(term.demo)));
+  jcAppendMany_(d, 'JcWeeks', add);
+}
+
+function jcHasDemo_(d) {
+  return JC_TABS.some(function (n) { return d.t[n].rows.some(function (r) { return r.id && bool_(r.demo); }); });
+}
+
+/**
+ * The whole Journey Class picture for one term (default: jcCurrentTerm_), with every calculation done here:
+ * attendance per week and per student, eligibility and pace, interview status and days out, childcare warnings and
+ * the dashboard. Sections follow the caller's capabilities (contact details only with "contact", etc.).
+ */
+function jcBundle_(d, termId) {
+  var auth = d.auth;
+  var can = {};
+  Object.keys(JC_CAPS).forEach(function (k) { can[k] = jcCan_(auth, k); });
+  var today = d.today;
+  var termRows = jcRows_(d, 'JcTerms');
+  var current = jcCurrentTerm_(d);
+  var termRow = termId ? findById_(termRows, termId) : current;
+  var out = {
+    ok: true, today: today, can: can, demo: jcHasDemo_(d), pcSync: !!jcPcSettings_().enabled,
+    terms: termRows.map(function (t) {
+      var x = jcPublicTerm_(t);
+      x.current = !!current && current.id === t.id;
+      return x;
+    }).sort(function (a, b) { return a.startDate < b.startDate ? 1 : a.startDate > b.startDate ? -1 : 0; }),
+    elders: d.people.filter(jcIsElderRow_).map(function (r) { return { id: r.id, name: r.name }; }).sort(jcByName_),
+    term: null, weeks: [], currentWeek: 0, students: [], children: [], attendance: { student: {}, child: {} },
+    childcare: [], volunteers: [], prospects: [], dashboard: null
+  };
+  var personName = function (id) { var r = id ? d.peopleById[id] : null; return r ? r.name : ''; };
+
+  // Prospects (term-independent).
+  if (can.invite) {
+    out.prospects = jcRows_(d, 'JcProspects').map(function (r) {
+      var first = ymd_(r.firstSeen);
+      var o = {
+        id: r.id, name: unq_(r.name), household: '', notes: unq_(r.notes), firstSeen: first,
+        monthsAt: first ? jcMonthsSince_(first, today) : null, source: r.source === PC_SOURCE ? PC_SOURCE : 'manual',
+        status: jcProspectStatus_(r.status), statusByName: personName(r.statusBy), statusAt: r.statusAt || '',
+        claimedBy: r.claimedBy || '', claimedByName: personName(r.claimedBy) || unq_(r.claimedByName),
+        claimedAt: r.claimedAt || '', mine: !!r.claimedBy && r.claimedBy === d.me, studentId: r.studentId || '',
+        demo: bool_(r.demo), createdAt: r.createdAt
+      };
+      if (can.contact) { o.phone = unq_(r.phone); o.email = unq_(r.email); o.household = unq_(r.household); }
+      return o;
+    }).sort(jcByName_);
+  }
+  if (!termRow) return out;
+
+  var T = jcPublicTerm_(termRow);
+  out.term = T;
+  var nW = T.weeks;
+  var byWeek = {};
+  jcRows_(d, 'JcWeeks').forEach(function (w) {
+    var n = toInt_(w.week);
+    if (w.termId === termRow.id && n >= 1 && n <= nW && !byWeek[n]) byWeek[n] = w;
+  });
+  var students = jcRows_(d, 'JcStudents').filter(function (s) { return s.termId === termRow.id; }).sort(jcByName_);
+  var studentById = indexById_(students);
+  var children = jcRows_(d, 'JcChildren').filter(function (c) { return !!studentById[c.studentId]; }).sort(jcByName_);
+  var childById = indexById_(children);
+  var att = { student: {}, child: {} };
+  jcRows_(d, 'JcAttendance').forEach(function (a) {
+    if (a.termId !== termRow.id || !bool_(a.present)) return;
+    var n = toInt_(a.week);
+    if (n < 1 || n > nW) return;
+    var type = a.personType === 'child' ? 'child' : 'student';
+    if (!(type === 'child' ? childById : studentById)[a.personId]) return;
+    (att[type][n] = att[type][n] || {})[a.personId] = true;
+  });
+  var countIn = function (map) { return map ? Object.keys(map).length : 0; };
+  var enrolled = students.length;
+
+  // Weeks.
+  var held = 0, heldPresent = 0, thisWeek = 0, lastHeld = 0;
+  for (var n = 1; n <= nW; n++) {
+    var w = byWeek[n] || {};
+    var date = ymd_(w.date) || (T.startDate ? addDaysYmd_(T.startDate, 7 * (n - 1)) : '');
+    var status = jcWeekStatus_(date, today);
+    var isHeld = !!date && date <= today;
+    var present = countIn(att.student[n]);
+    if (isHeld) { held++; heldPresent += present; lastHeld = n; }
+    if (status === 'this_week' && !thisWeek) thisWeek = n;
+    out.weeks.push({
+      id: w.id || '', week: n, date: date, status: status, held: isHeld,
+      milestone: unq_(w.milestone), milestoneCore: bool_(w.milestoneCore), milestoneOwner: unq_(w.milestoneOwner),
+      teacherId: w.teacherId || '', teacherName: personName(w.teacherId),
+      chapter: unq_(w.chapter), chapterTitle: unq_(w.chapterTitle), announcements: unq_(w.announcements),
+      presentCount: present,
+      attendancePct: enrolled && (isHeld || present) ? Math.round(100 * present / enrolled) : null,
+      questionnaireDue: n === T.questionnaireDueWeek
+    });
+  }
+  out.currentWeek = thisWeek || lastHeld || 1;
+  Object.keys(att.student).forEach(function (k) { out.attendance.student[k] = Object.keys(att.student[k]); });
+  if (can.childcare) Object.keys(att.child).forEach(function (k) { out.attendance.child[k] = Object.keys(att.child[k]); });
+  var remaining = nW - held;
+
+  // Students.
+  var dash = {
+    enrolled: enrolled, weeksDone: held, weeksTotal: nW,
+    avgAttendance: enrolled && held ? Math.round(100 * heldPresent / (enrolled * held)) : null,
+    metRequirement: 0, belowPace: 0, questionnairesIn: 0, questionnairesOut: 0, interviewsScheduled: 0, ready: 0,
+    joining: { yes: 0, undecided: 0, no: 0 }, incompleteContact: 0,
+    childcare: { unstaffed: [], notCleared: [], unconfirmed: [] }, eligibility: []
+  };
+  var kidsByStudent = {};
+  children.forEach(function (c) { (kidsByStudent[c.studentId] = kidsByStudent[c.studentId] || []).push(c); });
+  out.students = students.map(function (s) {
+    var attended = 0;
+    for (var k = 1; k <= nW; k++) if (att.student[k] && att.student[k][s.id]) attended++;
+    var eligible = attended >= T.sessionsRequired;
+    var pace = eligible ? 'met' : attended + remaining < T.sessionsRequired ? 'below'
+      : attended + remaining === T.sessionsRequired ? 'at_risk' : 'on_track';
+    var phone = unq_(s.phone), email = unq_(s.email);
+    var o = {
+      id: s.id, name: unq_(s.name), source: s.source === PC_SOURCE ? PC_SOURCE : s.source === 'prospect' ? 'prospect' : 'manual',
+      prospectId: s.prospectId || '', pcProfile: bool_(s.pcProfile), demo: bool_(s.demo),
+      complete: !!(phone && email), attended: attended, rate: held ? Math.round(100 * attended / held) : null,
+      eligible: eligible, pace: pace
+    };
+    if (eligible) dash.metRequirement++;
+    if (pace === 'below') dash.belowPace++;
+    if (!o.complete) dash.incompleteContact++;
+    dash.eligibility.push({ studentId: s.id, name: o.name, attended: attended, required: T.sessionsRequired,
+      eligible: eligible, pace: pace });
+    if (can.contact) {
+      o.phone = phone; o.email = email; o.household = unq_(s.household);
+      o.missing = [phone ? '' : 'phone', email ? '' : 'email'].filter(Boolean);
+      o.children = (kidsByStudent[s.id] || []).map(function (c) { return { id: c.id, name: unq_(c.name), age: unq_(c.age) }; });
+    }
+    if (can.interviews) {
+      var q = bool_(s.questionnaireReceived);
+      var iDate = ymd_(s.interviewDate);
+      var st = jcInterviewStatus_(s, eligible, today);
+      o.questionnaireReceived = q; o.questionnaireDate = ymd_(s.questionnaireDate);
+      o.bgStatus = jcBg_(s.bgStatus); o.bgDate = ymd_(s.bgDate);
+      o.interviewElderId = s.interviewElderId || ''; o.interviewElderName = personName(s.interviewElderId);
+      o.interviewLocation = unq_(s.interviewLocation); o.interviewDate = iDate; o.interviewTime = hm_(s.interviewTime);
+      o.joining = jcJoining_(s.joining); o.notes = unq_(s.notes);
+      o.interviewStatus = st.key; o.interviewStatusLabel = st.label;
+      o.daysOut = iDate ? jcDaysBetween_(today, iDate) : null;
+      if (q) dash.questionnairesIn++; else dash.questionnairesOut++;
+      if (iDate) dash.interviewsScheduled++;
+      if (st.key === 'ready') dash.ready++;
+      dash.joining[o.joining === 'yes' ? 'yes' : o.joining === 'no' ? 'no' : 'undecided']++;
+    }
+    return o;
+  });
+  if (!can.interviews) {
+    ['questionnairesIn', 'questionnairesOut', 'interviewsScheduled', 'ready'].forEach(function (k) { dash[k] = null; });
+    dash.joining = null;
+  }
+
+  // Childcare.
+  if (can.childcare) {
+    var vols = jcRows_(d, 'JcVolunteers').sort(jcByName_);
+    var volByKey = {};
+    vols.forEach(function (v) { volByKey[jcNameKey_(v.name)] = v; });
+    out.volunteers = vols.map(function (v) {
+      var o = { id: v.id, name: unq_(v.name), bgStatus: jcBg_(v.bgStatus), bgDate: ymd_(v.bgDate),
+        cleared: JC_BG_OK.indexOf(jcBg_(v.bgStatus)) !== -1, demo: bool_(v.demo) };
+      if (can.contact) { o.phone = unq_(v.phone); o.email = unq_(v.email); }
+      return o;
+    });
+    out.children = children.map(function (c) {
+      var s = studentById[c.studentId];
+      return { id: c.id, studentId: c.studentId, name: unq_(c.name), age: unq_(c.age), household: unq_(s.household),
+        parentName: unq_(s.name), demo: bool_(c.demo) };
+    });
+    var ccByWeek = {};
+    d.t.JcChildcare.rows.forEach(function (r) {
+      var k = toInt_(r.week);
+      if (r.id && r.termId === termRow.id && !ccByWeek[k]) ccByWeek[k] = r;
+    });
+    out.childcare = out.weeks.map(function (wk) {
+      var r = ccByWeek[wk.week] || {};
+      var names = [r.volunteer1, r.volunteer2, r.volunteer3].map(unq_).map(function (x) { return x.trim(); }).filter(Boolean);
+      var volunteers = names.map(function (nm) {
+        var v = volByKey[jcNameKey_(nm)];
+        var bg = v ? jcBg_(v.bgStatus) : '';
+        return { name: nm, volunteerId: v ? v.id : '', bgStatus: bg,
+          match: !v ? 'unmatched' : JC_BG_OK.indexOf(bg) !== -1 ? 'cleared' : 'not_cleared' };
+      });
+      var c = { week: wk.week, date: wk.date, status: wk.status, room: unq_(r.room) || T.childcareRoom,
+        volunteers: volunteers, confirmed: bool_(r.confirmed), notes: unq_(r.notes),
+        kidsIn: countIn(att.child[wk.week]), warnings: [] };
+      if (wk.status !== 'done') {
+        if (!volunteers.length) { c.warnings.push('unstaffed'); dash.childcare.unstaffed.push(wk.week); }
+        volunteers.forEach(function (v) {
+          if (v.match !== 'cleared') {
+            c.warnings.push(v.match);
+            dash.childcare.notCleared.push({ week: wk.week, name: v.name, match: v.match });
+          }
+        });
+        if (volunteers.length && !c.confirmed) dash.childcare.unconfirmed.push(wk.week);
+      }
+      return c;
+    });
+  } else {
+    dash.childcare = null;
+  }
+  out.dashboard = dash;
+  return out;
+}
+
+/** The term a write should answer with: p.termId when it's a live term, else the current one. */
+function jcViewTerm_(d, p) {
+  return typeof p.termId === 'string' && findById_(jcRows_(d, 'JcTerms'), p.termId) ? p.termId : '';
+}
+
+/** Optional one-line text field (patch semantics: undefined = not sent). Returns {skip} | {value} | {error}. */
+function jcLine_(p, key, max, label) {
+  if (p[key] === undefined) return { skip: true };
+  var v = optStr_(p[key]);
+  if (v === null) return { error: invalid_(label + ' must be text.', key) };
+  return { value: cleanLine_(v, max) };
+}
+
+function jcBoolField_(p, key, label) {
+  if (p[key] === undefined) return { skip: true };
+  if (typeof p[key] !== 'boolean') return { error: invalid_(label + ' must be true or false.', key) };
+  return { value: p[key] };
+}
+
+function jcDateField_(p, key, label) {
+  if (p[key] === undefined) return { skip: true };
+  var v = optStr_(p[key]);
+  if (v === null || (v && !validYmd_(v))) return { error: invalid_(label, key) };
+  return { value: v };
+}
+
+/** Applies a list of field results to patch; returns the first error reply or null. */
+function jcCollect_(patch, list) {
+  for (var i = 0; i < list.length; i++) {
+    var r = list[i][1];
+    if (r.error) return r.error;
+    if (!r.skip) patch[list[i][0]] = r.value;
+  }
+  return null;
+}
+
+/** Contact fields (phone, email, household) with patch semantics. */
+function jcContactFields_(p, patch) {
+  var err = jcCollect_(patch, [
+    ['phone', jcLine_(p, 'phone', JC_PHONE_MAX, 'Phone')],
+    ['household', jcLine_(p, 'household', JC_FIELD_MAX, 'Household')]
+  ]);
+  if (err) return err;
+  if (p.email !== undefined) {
+    var e = optStr_(p.email);
+    if (e === null) return invalid_('Email must be text.', 'email');
+    e = normEmail_(e);
+    if (e && !isEmail_(e)) return invalid_('That email doesn’t look right.', 'email');
+    if (reservedTestText_(e)) return reservedFail_('email');
+    patch.email = e;
+  }
+  return null;
+}
+
+function jcNameField_(p, patch, isNew, label) {
+  if (!isNew && p.name === undefined) return null;
+  if (typeof p.name !== 'string') return invalid_('Add ' + label + '.', 'name');
+  var n = cleanLine_(p.name, JC_NAME_MAX);
+  if (!n) return invalid_('Add ' + label + '.', 'name');
+  if (reservedTestText_(n)) return reservedFail_('name');
+  patch.name = n;
+  return null;
+}
+
+function jcIdOk_(v) {
+  return typeof v === 'string' && v.length > 0 && v.length <= 100;
+}
+
+function jcIsNew_(p) {
+  return p.id === undefined || p.id === null || p.id === '';
+}
+
+function jcTermFor_(d, termId) {
+  return termId ? findById_(jcRows_(d, 'JcTerms'), termId) : null;
+}
+
+/* ---- read ---- */
+
+/** journeyGet {token, termId?} → the bundle (jcBundle_). Area role only. */
+function journeyGet_(p) {
+  var g = requireJc_(p);
+  if (g.error) return g.error;
+  var termId = optStr_(p.termId);
+  if (termId === null || termId.length > 100) return invalid_('Unknown term.', 'termId');
+  var d = jcLoad_(g.auth);
+  if (termId && !jcTermFor_(d, termId)) return fail_('not-found', JC_TERM_GONE);
+  return jcBundle_(d, termId);
+}
+
+/* ---- terms + schedule ---- */
+
+/**
+ * jcSaveTerm {token, id?, name, startDate, weeks?, sessionsRequired?, questionnaireDueWeek?, classRoom?, childcareRoom?,
+ * status?} → bundle for that term. Create makes the week rows with the curriculum and milestones. Edit is a patch;
+ * more weeks adds rows, a new start date moves every week that was still on its default date.
+ */
+function jcSaveTerm_(p) {
+  var g = requireJc_(p, 'terms');
+  if (g.error) return g.error;
+  var isNew = jcIsNew_(p);
+  if (!isNew && !jcIdOk_(p.id)) return invalid_('Unknown term.');
+  var f = {};
+  if (isNew || p.name !== undefined) {
+    var nm = typeof p.name === 'string' ? cleanLine_(p.name, JC_TERM_NAME_MAX) : '';
+    if (!nm) return invalid_('Give the term a name, like “Spring 2027”.', 'name');
+    if (reservedTestText_(nm)) return reservedFail_('name');
+    f.name = nm;
+  }
+  if (isNew || p.startDate !== undefined) {
+    if (!validYmd_(p.startDate)) return invalid_('Pick the date of the first class.', 'startDate');
+    f.startDate = p.startDate;
+  }
+  var ints = [['weeks', JC_DEFAULT_WEEKS, 'Weeks must be a whole number from 1 to ' + JC_MAX_WEEKS + '.'],
+    ['sessionsRequired', JC_DEFAULT_REQUIRED, 'Sessions required must be a whole number of weeks.'],
+    ['questionnaireDueWeek', JC_DEFAULT_Q_WEEK, 'The questionnaire due week must be one of the term’s weeks.']];
+  for (var i = 0; i < ints.length; i++) {
+    var k = ints[i][0], v = p[k];
+    if (v === undefined || v === null || v === '') { if (isNew) f[k] = ints[i][1]; continue; }
+    if (typeof v !== 'number' || Math.floor(v) !== v || v < 1 || v > JC_MAX_WEEKS) return invalid_(ints[i][2], k);
+    f[k] = v;
+  }
+  var err = jcCollect_(f, [['classRoom', jcLine_(p, 'classRoom', JC_ROOM_MAX, 'Class room')],
+    ['childcareRoom', jcLine_(p, 'childcareRoom', JC_ROOM_MAX, 'Childcare room')]]);
+  if (err) return err;
+  if (p.status !== undefined) {
+    if (JC_TERM_STATUSES.indexOf(p.status) === -1) return invalid_('Status must be active or archived.', 'status');
+    f.status = p.status;
+  }
+  return withLock_(function () {
+    var d = jcLoad_(g.auth);
+    var now = isoNow_();
+    var term;
+    if (isNew) {
+      if (f.weeks < JC_DEFAULT_REQUIRED && !p.sessionsRequired) f.sessionsRequired = f.weeks;
+      if (f.weeks < JC_DEFAULT_Q_WEEK && !p.questionnaireDueWeek) f.questionnaireDueWeek = f.weeks;
+      if (f.sessionsRequired > f.weeks) return invalid_('Sessions required can’t be more than the weeks in the term.', 'sessionsRequired');
+      if (f.questionnaireDueWeek > f.weeks) return invalid_('The questionnaire due week must be one of the term’s weeks.', 'questionnaireDueWeek');
+      term = jcAppend_(d, 'JcTerms', { id: Utilities.getUuid(), name: f.name, startDate: f.startDate, weeks: f.weeks,
+        sessionsRequired: f.sessionsRequired, questionnaireDueWeek: f.questionnaireDueWeek, classRoom: f.classRoom || '',
+        childcareRoom: f.childcareRoom || '', status: f.status || 'active', demo: false, createdBy: d.me,
+        createdAt: now, updatedAt: now });
+      jcEnsureWeeks_(d, term, now);
+      log_(d.me, 'jc.term.add', 'journey', term.id, '', 'termId=' + term.id + '; weeks=' + f.weeks);
+    } else {
+      term = jcTermFor_(d, p.id);
+      if (!term) return fail_('not-found', JC_TERM_GONE);
+      var cur = jcPublicTerm_(term);
+      var weeks = f.weeks || cur.weeks;
+      var req = f.sessionsRequired || (cur.sessionsRequired > weeks ? weeks : cur.sessionsRequired);
+      var q = f.questionnaireDueWeek || (cur.questionnaireDueWeek > weeks ? weeks : cur.questionnaireDueWeek);
+      if (req > weeks) return invalid_('Sessions required can’t be more than the weeks in the term.', 'sessionsRequired');
+      if (q > weeks) return invalid_('The questionnaire due week must be one of the term’s weeks.', 'questionnaireDueWeek');
+      var patch = { sessionsRequired: req, questionnaireDueWeek: q, updatedAt: now };
+      Object.keys(f).forEach(function (key) { if (patch[key] === undefined) patch[key] = f[key]; });
+      updateRow_(d.t.JcTerms, term, patch);
+      if (f.startDate && f.startDate !== cur.startDate && cur.startDate) {
+        d.t.JcWeeks.rows.forEach(function (w) {
+          var n = toInt_(w.week);
+          if (!w.id || w.termId !== term.id || n < 1) return;
+          if (ymd_(w.date) === addDaysYmd_(cur.startDate, 7 * (n - 1))) {
+            updateRow_(d.t.JcWeeks, w, { date: addDaysYmd_(f.startDate, 7 * (n - 1)), updatedAt: now });
+          }
+        });
+      }
+      jcEnsureWeeks_(d, term, now);
+      log_(d.me, f.status === 'archived' && cur.status !== 'archived' ? 'jc.term.archive'
+        : f.status === 'active' && cur.status === 'archived' ? 'jc.term.restore' : 'jc.term.update',
+        'journey', term.id, '', 'termId=' + term.id);
+    }
+    return jcBundle_(d, term.id);
+  });
+}
+
+/** jcSaveWeek {token, id, date?, milestone?, milestoneCore?, milestoneOwner?, teacherId?, chapter?, chapterTitle?, announcements?} */
+function jcSaveWeek_(p) {
+  var g = requireJc_(p, 'schedule');
+  if (g.error) return g.error;
+  if (!jcIdOk_(p.id)) return invalid_('Unknown week.');
+  var patch = {};
+  var err = jcCollect_(patch, [
+    ['date', jcDateField_(p, 'date', 'Pick the class date.')],
+    ['milestone', jcLine_(p, 'milestone', JC_MILESTONE_MAX, 'Milestone')],
+    ['milestoneCore', jcBoolField_(p, 'milestoneCore', 'Core milestone')],
+    ['milestoneOwner', jcLine_(p, 'milestoneOwner', JC_FIELD_MAX, 'Owner')],
+    ['chapter', jcLine_(p, 'chapter', JC_CHAPTER_MAX, 'Chapter')],
+    ['chapterTitle', jcLine_(p, 'chapterTitle', JC_CHAPTER_TITLE_MAX, 'Chapter title')]
+  ]);
+  if (err) return err;
+  if (patch.date === '') return invalid_('Pick the class date.', 'date');
+  if (p.announcements !== undefined) {
+    var a = optStr_(p.announcements);
+    if (a === null) return invalid_('Announcements must be text.', 'announcements');
+    patch.announcements = cleanText_(a, JC_ANNOUNCE_MAX);
+  }
+  if (p.teacherId !== undefined) {
+    var t = optStr_(p.teacherId);
+    if (t === null || t.length > 100) return invalid_('Pick a teacher from the elders.', 'teacherId');
+    patch.teacherId = t;
+  }
+  return withLock_(function () {
+    var d = jcLoad_(g.auth);
+    var w = findById_(d.t.JcWeeks.rows, p.id);
+    var term = w ? jcTermFor_(d, w.termId) : null;
+    if (!w || !term) return fail_('not-found', 'That week was not found.');
+    if (jcTermStatus_(term.status) === 'archived') return invalid_(JC_ARCHIVED);
+    if (patch.teacherId && !jcIsElderRow_(d.peopleById[patch.teacherId])) {
+      return invalid_('Pick a teacher from the active elders.', 'teacherId');
+    }
+    patch.updatedAt = isoNow_();
+    updateRow_(d.t.JcWeeks, w, patch);
+    log_(d.me, 'jc.week.update', 'journey', w.id, patch.teacherId || '', 'termId=' + term.id + '; week=' + toInt_(w.week));
+    return jcBundle_(d, term.id);
+  });
+}
+
+/* ---- invite: prospects ---- */
+
+/**
+ * jcSaveProspect {token, id?, name, phone?, email?, household?, notes?, firstSeen?, termId?} → bundle.
+ * Manual add / edit. A live prospect with the same name is refused, so two elders don't add the same person.
+ */
+function jcSaveProspect_(p) {
+  var g = requireJc_(p, 'invite');
+  if (g.error) return g.error;
+  var isNew = jcIsNew_(p);
+  if (!isNew && !jcIdOk_(p.id)) return invalid_('Unknown person.');
+  var patch = {};
+  var err = jcNameField_(p, patch, isNew, 'their name');
+  if (err) return err;
+  var contactSent = p.phone !== undefined || p.email !== undefined || p.household !== undefined;
+  if (contactSent && !jcCan_(g.auth, 'contact')) return fail_('forbidden', JC_CAP_FORBIDDEN);
+  err = jcContactFields_(p, patch) || jcCollect_(patch, [['firstSeen', jcDateField_(p, 'firstSeen', 'Pick the date they first came, or leave it blank.')]]);
+  if (err) return err;
+  if (p.notes !== undefined) {
+    var nt = optStr_(p.notes);
+    if (nt === null) return invalid_('Notes must be text.', 'notes');
+    patch.notes = cleanText_(nt, JC_NOTE_MAX);
+  }
+  return withLock_(function () {
+    var d = jcLoad_(g.auth);
+    if (patch.firstSeen && patch.firstSeen > d.today) return invalid_('That date is in the future.', 'firstSeen');
+    var live = jcRows_(d, 'JcProspects');
+    var row = isNew ? null : findById_(live, p.id);
+    if (!isNew && !row) return fail_('not-found', 'That person was not found. They may have been removed.');
+    if (patch.name && live.some(function (r) { return r !== row && jcNameKey_(r.name) === jcNameKey_(patch.name); })) {
+      return invalid_('Someone with that name is already on the list.', 'name');
+    }
+    var now = isoNow_();
+    if (isNew) {
+      var obj = { id: Utilities.getUuid(), name: patch.name, phone: patch.phone || '', email: patch.email || '',
+        household: patch.household || '', notes: patch.notes || '', firstSeen: patch.firstSeen || '', source: 'manual',
+        externalId: '', status: '', statusBy: '', statusAt: '', claimedBy: '', claimedByName: '', claimedAt: '',
+        studentId: '', demo: false, createdBy: d.me, createdAt: now, updatedAt: now, deletedAt: '' };
+      row = jcAppend_(d, 'JcProspects', obj);
+      log_(d.me, 'jc.prospect.add', 'journey', row.id, '', 'prospectId=' + row.id);
+    } else {
+      patch.updatedAt = now;
+      updateRow_(d.t.JcProspects, row, patch);
+      log_(d.me, 'jc.prospect.update', 'journey', row.id, '', 'prospectId=' + row.id);
+    }
+    var out = jcBundle_(d, jcViewTerm_(d, p));
+    out.prospectId = row.id;
+    return out;
+  });
+}
+
+/**
+ * jcClaimProspect {token, id, op: "claim" | "unclaim" | "assign", personId?} → bundle.
+ * claim: only when nobody holds it (no doubling up). unclaim / assign: the claimer, or claimsAdmin (elders).
+ * assign needs an active person who has the invite capability.
+ */
+function jcClaimProspect_(p) {
+  var g = requireJc_(p, 'invite');
+  if (g.error) return g.error;
+  if (!jcIdOk_(p.id)) return invalid_('Unknown person.');
+  if (['claim', 'unclaim', 'assign'].indexOf(p.op) === -1) return invalid_('op must be claim, unclaim or assign.', 'op');
+  if (p.op === 'assign' && !jcIdOk_(p.personId)) return invalid_('Pick who should reach out.', 'personId');
+  return withLock_(function () {
+    var d = jcLoad_(g.auth);
+    var row = findById_(jcRows_(d, 'JcProspects'), p.id);
+    if (!row) return fail_('not-found', 'That person was not found. They may have been removed.');
+    var holder = row.claimedBy || '';
+    var held = !!holder || !!row.claimedByName;
+    var holderName = (holder && d.peopleById[holder] ? d.peopleById[holder].name : '') || unq_(row.claimedByName) || 'someone';
+    var mineNow = !!holder && holder === d.me;
+    var admin = jcCan_(g.auth, 'claimsAdmin');
+    var now = isoNow_();
+    if (p.op === 'claim') {
+      if (mineNow) return jcBundle_(d, jcViewTerm_(d, p));
+      if (held) return invalid_('Already claimed by ' + holderName + '.', 'id');
+      updateRow_(d.t.JcProspects, row, { claimedBy: d.me, claimedByName: '', claimedAt: now, updatedAt: now });
+      log_(d.me, 'jc.prospect.claim', 'journey', row.id, d.me, 'prospectId=' + row.id);
+    } else if (p.op === 'unclaim') {
+      if (!held) return jcBundle_(d, jcViewTerm_(d, p));
+      if (!mineNow && !admin) return fail_('forbidden', 'Only the elder who claimed them (or an elder) can release this claim.');
+      updateRow_(d.t.JcProspects, row, { claimedBy: '', claimedByName: '', claimedAt: '', updatedAt: now });
+      log_(d.me, 'jc.prospect.unclaim', 'journey', row.id, holder, 'prospectId=' + row.id);
+    } else {
+      if (held ? !mineNow && !admin : p.personId !== d.me && !admin) {
+        return fail_('forbidden', 'Only the elder who claimed them (or an elder) can hand this person to someone else.');
+      }
+      var person = d.peopleById[p.personId];
+      var roles = person ? parseRoles_(person.roles) : [];
+      if (!person || !bool_(person.active) || !hasAnyRole_(roles, JC_AREA_ROLES) || !hasAnyRole_(roles, JC_CAPS.invite)) {
+        return invalid_('Pick an active elder.', 'personId');
+      }
+      updateRow_(d.t.JcProspects, row, { claimedBy: person.id, claimedByName: '', claimedAt: now, updatedAt: now });
+      log_(d.me, 'jc.prospect.assign', 'journey', row.id, person.id, 'prospectId=' + row.id);
+    }
+    return jcBundle_(d, jcViewTerm_(d, p));
+  });
+}
+
+/**
+ * jcSetProspectStatus {token, id, status ("" | going_to_reach_out | reached_out | committed | not_now), termId?} → bundle.
+ * committed adds the person to a term's students (termId, else the current term; never an archived one) and links
+ * them (studentId). Moving off committed takes that student off again only when nothing was recorded for them yet
+ * (no attendance, questionnaire or interview); otherwise the student stays (studentKept: true).
+ */
+function jcSetProspectStatus_(p) {
+  var g = requireJc_(p, 'invite');
+  if (g.error) return g.error;
+  if (!jcIdOk_(p.id)) return invalid_('Unknown person.');
+  if (typeof p.status !== 'string' || (p.status && JC_PROSPECT_STATUSES.indexOf(p.status) === -1)) {
+    return invalid_('Status must be going_to_reach_out, reached_out, committed, not_now or blank.', 'status');
+  }
+  var termIn = optStr_(p.termId);
+  if (termIn === null) return invalid_('Unknown term.', 'termId');
+  if (p.status === 'committed' && !jcCan_(g.auth, 'students')) return fail_('forbidden', JC_CAP_FORBIDDEN);
+  return withLock_(function () {
+    var d = jcLoad_(g.auth);
+    var row = findById_(jcRows_(d, 'JcProspects'), p.id);
+    if (!row) return fail_('not-found', 'That person was not found. They may have been removed.');
+    var prev = jcProspectStatus_(row.status);
+    var now = isoNow_();
+    var extra = {};
+    if (prev === p.status) {
+      var same = jcBundle_(d, jcViewTerm_(d, p));
+      same.prospectId = row.id;
+      return same;
+    }
+    var patch = { status: p.status, statusBy: d.me, statusAt: now, updatedAt: now };
+    var linked = row.studentId ? findById_(jcRows_(d, 'JcStudents'), row.studentId) : null;
+    var termId = '';
+    if (p.status === 'committed') {
+      var term = termIn ? jcTermFor_(d, termIn) : jcCurrentTerm_(d);
+      if (!term) return invalid_(termIn ? JC_TERM_GONE : JC_NO_TERM, 'termId');
+      if (jcTermStatus_(term.status) === 'archived') return invalid_(JC_ARCHIVED, 'termId');
+      termId = term.id;
+      if (!linked || linked.termId !== term.id) {
+        linked = jcAppend_(d, 'JcStudents', { id: Utilities.getUuid(), termId: term.id, prospectId: row.id,
+          name: unq_(row.name), phone: unq_(row.phone), email: unq_(row.email), household: unq_(row.household),
+          pcProfile: row.source === PC_SOURCE, source: 'prospect', externalId: '', questionnaireReceived: false,
+          questionnaireDate: '', bgStatus: '', bgDate: '', interviewElderId: '', interviewLocation: '', interviewDate: '',
+          interviewTime: '', joining: '', notes: '', demo: bool_(row.demo), createdBy: d.me, createdAt: now,
+          updatedAt: now, deletedAt: '' });
+        log_(d.me, 'jc.student.add', 'journey', linked.id, '', 'studentId=' + linked.id + '; termId=' + term.id +
+          '; prospectId=' + row.id);
+      }
+      patch.studentId = linked.id;
+      extra.studentId = linked.id;
+    } else if (prev === 'committed' && linked) {
+      termId = linked.termId;
+      var marked = d.t.JcAttendance.rows.some(function (a) {
+        return a.id && a.personType !== 'child' && a.personId === linked.id && bool_(a.present);
+      });
+      if (!marked && !bool_(linked.questionnaireReceived) && !ymd_(linked.interviewDate)) {
+        updateRow_(d.t.JcStudents, linked, { deletedAt: now, updatedAt: now });
+        patch.studentId = '';
+        extra.studentRemoved = true;
+        log_(d.me, 'jc.student.delete', 'journey', linked.id, '', 'studentId=' + linked.id + '; prospectId=' + row.id);
+      } else {
+        extra.studentKept = true;
+      }
+    }
+    updateRow_(d.t.JcProspects, row, patch);
+    log_(d.me, 'jc.prospect.status', 'journey', row.id, '', 'prospectId=' + row.id + '; status=' + (p.status || 'none'));
+    var out = jcBundle_(d, jcViewTerm_(d, p) || termId);
+    out.prospectId = row.id;
+    Object.keys(extra).forEach(function (k) { out[k] = extra[k]; });
+    return out;
+  });
+}
+
+/* ---- students, interviews, children ---- */
+
+/**
+ * jcSaveStudent {token, id?, termId (create), name, phone?, email?, household?, pcProfile?} → bundle (+ studentId).
+ * Contact fields need the contact capability. Archived terms are frozen. One live student per name per term.
+ */
+function jcSaveStudent_(p) {
+  var g = requireJc_(p, 'students');
+  if (g.error) return g.error;
+  var isNew = jcIsNew_(p);
+  if (!isNew && !jcIdOk_(p.id)) return invalid_('Unknown student.');
+  if (isNew && !jcIdOk_(p.termId)) return invalid_('Pick the term.', 'termId');
+  var patch = {};
+  var err = jcNameField_(p, patch, isNew, 'the student’s name');
+  if (err) return err;
+  var contactSent = p.phone !== undefined || p.email !== undefined || p.household !== undefined;
+  if (contactSent && !jcCan_(g.auth, 'contact')) return fail_('forbidden', JC_CAP_FORBIDDEN);
+  err = jcContactFields_(p, patch) || jcCollect_(patch, [['pcProfile', jcBoolField_(p, 'pcProfile', 'Planning Center profile')]]);
+  if (err) return err;
+  return withLock_(function () {
+    var d = jcLoad_(g.auth);
+    var live = jcRows_(d, 'JcStudents');
+    var row = isNew ? null : findById_(live, p.id);
+    if (!isNew && !row) return fail_('not-found', 'That student was not found. They may have been removed.');
+    var term = jcTermFor_(d, isNew ? p.termId : row.termId);
+    if (!term) return fail_('not-found', JC_TERM_GONE);
+    if (jcTermStatus_(term.status) === 'archived') return invalid_(JC_ARCHIVED);
+    if (patch.name && live.some(function (r) { return r !== row && r.termId === term.id && jcNameKey_(r.name) === jcNameKey_(patch.name); })) {
+      return invalid_('That name is already on this term’s list.', 'name');
+    }
+    var now = isoNow_();
+    if (isNew) {
+      row = jcAppend_(d, 'JcStudents', { id: Utilities.getUuid(), termId: term.id, prospectId: '', name: patch.name,
+        phone: patch.phone || '', email: patch.email || '', household: patch.household || '', pcProfile: !!patch.pcProfile,
+        source: 'manual', externalId: '', questionnaireReceived: false, questionnaireDate: '', bgStatus: '', bgDate: '',
+        interviewElderId: '', interviewLocation: '', interviewDate: '', interviewTime: '', joining: '', notes: '',
+        demo: false, createdBy: d.me, createdAt: now, updatedAt: now, deletedAt: '' });
+      log_(d.me, 'jc.student.add', 'journey', row.id, '', 'studentId=' + row.id + '; termId=' + term.id);
+    } else {
+      patch.updatedAt = now;
+      updateRow_(d.t.JcStudents, row, patch);
+      log_(d.me, 'jc.student.update', 'journey', row.id, '', 'studentId=' + row.id + '; termId=' + term.id);
+    }
+    var out = jcBundle_(d, term.id);
+    out.studentId = row.id;
+    return out;
+  });
+}
+
+/**
+ * jcSaveInterview {token, id (student), questionnaireReceived?, questionnaireDate?, bgStatus?, bgDate?, interviewElderId?,
+ * interviewLocation?, interviewDate?, interviewTime?, joining?, notes?} → bundle. Patch semantics.
+ * Ticking the questionnaire without a date stamps today; unticking clears the date.
+ */
+function jcSaveInterview_(p) {
+  var g = requireJc_(p, 'interviews');
+  if (g.error) return g.error;
+  if (!jcIdOk_(p.id)) return invalid_('Unknown student.');
+  var patch = {};
+  var err = jcCollect_(patch, [
+    ['questionnaireReceived', jcBoolField_(p, 'questionnaireReceived', 'Questionnaire received')],
+    ['questionnaireDate', jcDateField_(p, 'questionnaireDate', 'Pick the date the questionnaire came in, or leave it blank.')],
+    ['bgDate', jcDateField_(p, 'bgDate', 'Pick the background check date, or leave it blank.')],
+    ['interviewDate', jcDateField_(p, 'interviewDate', 'Pick the interview date, or leave it blank.')],
+    ['interviewLocation', jcLine_(p, 'interviewLocation', JC_FIELD_MAX, 'Location')]
+  ]);
+  if (err) return err;
+  if (p.bgStatus !== undefined) {
+    if (typeof p.bgStatus !== 'string' || (p.bgStatus && JC_BG_STATUSES.indexOf(p.bgStatus) === -1)) {
+      return invalid_('Background check must be not_started, requested, pending, cleared, expired or not_required.', 'bgStatus');
+    }
+    patch.bgStatus = p.bgStatus;
+  }
+  if (p.joining !== undefined) {
+    if (typeof p.joining !== 'string' || (p.joining && JC_JOINING.indexOf(p.joining) === -1)) {
+      return invalid_('Joining must be yes, no or undecided.', 'joining');
+    }
+    patch.joining = p.joining;
+  }
+  if (p.interviewTime !== undefined) {
+    var tm = optStr_(p.interviewTime);
+    if (tm === null || (tm && !validHm_(tm))) return invalid_('Pick the interview time, or leave it blank.', 'interviewTime');
+    patch.interviewTime = tm;
+  }
+  if (p.interviewElderId !== undefined) {
+    var el = optStr_(p.interviewElderId);
+    if (el === null || el.length > 100) return invalid_('Pick an elder.', 'interviewElderId');
+    patch.interviewElderId = el;
+  }
+  if (p.notes !== undefined) {
+    var nt = optStr_(p.notes);
+    if (nt === null) return invalid_('Notes must be text.', 'notes');
+    patch.notes = cleanText_(nt, JC_NOTE_MAX);
+  }
+  return withLock_(function () {
+    var d = jcLoad_(g.auth);
+    var row = findById_(jcRows_(d, 'JcStudents'), p.id);
+    var term = row ? jcTermFor_(d, row.termId) : null;
+    if (!row || !term) return fail_('not-found', 'That student was not found. They may have been removed.');
+    if (jcTermStatus_(term.status) === 'archived') return invalid_(JC_ARCHIVED);
+    if (patch.interviewElderId && !jcIsElderRow_(d.peopleById[patch.interviewElderId])) {
+      return invalid_('Pick an active elder.', 'interviewElderId');
+    }
+    if (patch.questionnaireReceived === true && !patch.questionnaireDate && !ymd_(row.questionnaireDate)) patch.questionnaireDate = d.today;
+    if (patch.questionnaireReceived === false) patch.questionnaireDate = '';
+    patch.updatedAt = isoNow_();
+    updateRow_(d.t.JcStudents, row, patch);
+    log_(d.me, 'jc.interview.update', 'journey', row.id, patch.interviewElderId || '', 'studentId=' + row.id +
+      (patch.joining !== undefined ? '; joining=' + (patch.joining || 'none') : ''));
+    var out = jcBundle_(d, term.id);
+    out.studentId = row.id;
+    return out;
+  });
+}
+
+/** jcSaveChild {token, id?, studentId (create), name, age?} → bundle. A student's child, for childcare. */
+function jcSaveChild_(p) {
+  var g = requireJc_(p, 'students');
+  if (g.error) return g.error;
+  if (!jcCan_(g.auth, 'contact')) return fail_('forbidden', JC_CAP_FORBIDDEN);
+  var isNew = jcIsNew_(p);
+  if (!isNew && !jcIdOk_(p.id)) return invalid_('Unknown child.');
+  if (isNew && !jcIdOk_(p.studentId)) return invalid_('Pick the parent.', 'studentId');
+  var patch = {};
+  var err = jcNameField_(p, patch, isNew, 'the child’s name') || jcCollect_(patch, [['age', jcLine_(p, 'age', JC_AGE_MAX, 'Age')]]);
+  if (err) return err;
+  return withLock_(function () {
+    var d = jcLoad_(g.auth);
+    var row = isNew ? null : findById_(jcRows_(d, 'JcChildren'), p.id);
+    if (!isNew && !row) return fail_('not-found', 'That child was not found.');
+    var student = findById_(jcRows_(d, 'JcStudents'), isNew ? p.studentId : row.studentId);
+    var term = student ? jcTermFor_(d, student.termId) : null;
+    if (!student || !term) return fail_('not-found', 'That student was not found. They may have been removed.');
+    if (jcTermStatus_(term.status) === 'archived') return invalid_(JC_ARCHIVED);
+    var now = isoNow_();
+    if (isNew) {
+      row = jcAppend_(d, 'JcChildren', { id: Utilities.getUuid(), studentId: student.id, name: patch.name,
+        age: patch.age || '', demo: false, createdAt: now, updatedAt: now, deletedAt: '' });
+      log_(d.me, 'jc.child.add', 'journey', row.id, '', 'childId=' + row.id + '; studentId=' + student.id);
+    } else {
+      patch.updatedAt = now;
+      updateRow_(d.t.JcChildren, row, patch);
+      log_(d.me, 'jc.child.update', 'journey', row.id, '', 'childId=' + row.id + '; studentId=' + student.id);
+    }
+    var out = jcBundle_(d, term.id);
+    out.childId = row.id;
+    return out;
+  });
+}
+
+/* ---- childcare ---- */
+
+/**
+ * jcSaveVolunteer {token, id?, name, phone?, email?, bgStatus?, bgDate?, termId?} → bundle. Childcare volunteers are
+ * matched to the schedule by name (case-insensitive), so names are unique among live volunteers.
+ */
+function jcSaveVolunteer_(p) {
+  var g = requireJc_(p, 'childcare');
+  if (g.error) return g.error;
+  var isNew = jcIsNew_(p);
+  if (!isNew && !jcIdOk_(p.id)) return invalid_('Unknown volunteer.');
+  var patch = {};
+  var err = jcNameField_(p, patch, isNew, 'the volunteer’s name');
+  if (err) return err;
+  if ((p.phone !== undefined || p.email !== undefined) && !jcCan_(g.auth, 'contact')) return fail_('forbidden', JC_CAP_FORBIDDEN);
+  err = jcContactFields_({ phone: p.phone, email: p.email }, patch) ||
+    jcCollect_(patch, [['bgDate', jcDateField_(p, 'bgDate', 'Pick the background check date, or leave it blank.')]]);
+  if (err) return err;
+  if (p.bgStatus !== undefined) {
+    if (typeof p.bgStatus !== 'string' || (p.bgStatus && JC_BG_STATUSES.indexOf(p.bgStatus) === -1)) {
+      return invalid_('Background check must be not_started, requested, pending, cleared, expired or not_required.', 'bgStatus');
+    }
+    patch.bgStatus = p.bgStatus;
+  }
+  return withLock_(function () {
+    var d = jcLoad_(g.auth);
+    var live = jcRows_(d, 'JcVolunteers');
+    var row = isNew ? null : findById_(live, p.id);
+    if (!isNew && !row) return fail_('not-found', 'That volunteer was not found.');
+    if (patch.name && live.some(function (r) { return r !== row && jcNameKey_(r.name) === jcNameKey_(patch.name); })) {
+      return invalid_('A volunteer with that name is already on the list.', 'name');
+    }
+    var now = isoNow_();
+    if (isNew) {
+      row = jcAppend_(d, 'JcVolunteers', { id: Utilities.getUuid(), name: patch.name, phone: patch.phone || '',
+        email: patch.email || '', bgStatus: patch.bgStatus || 'not_started', bgDate: patch.bgDate || '', demo: false,
+        createdAt: now, updatedAt: now, deletedAt: '' });
+      log_(d.me, 'jc.volunteer.add', 'journey', row.id, '', 'volunteerId=' + row.id);
+    } else {
+      patch.updatedAt = now;
+      updateRow_(d.t.JcVolunteers, row, patch);
+      log_(d.me, 'jc.volunteer.update', 'journey', row.id, '', 'volunteerId=' + row.id +
+        (patch.bgStatus !== undefined ? '; bgStatus=' + (patch.bgStatus || 'none') : ''));
+    }
+    var out = jcBundle_(d, jcViewTerm_(d, p));
+    out.volunteerId = row.id;
+    return out;
+  });
+}
+
+/**
+ * jcSaveChildcare {token, termId, week, room?, volunteers? (≤ 3 names), confirmed?, notes?} → bundle. One row per
+ * (term, week), created on first save. Room defaults to the term's childcare room.
+ */
+function jcSaveChildcare_(p) {
+  var g = requireJc_(p, 'childcare');
+  if (g.error) return g.error;
+  if (!jcIdOk_(p.termId)) return invalid_('Unknown term.', 'termId');
+  if (typeof p.week !== 'number' || Math.floor(p.week) !== p.week || p.week < 1 || p.week > JC_MAX_WEEKS) {
+    return invalid_('Unknown week.', 'week');
+  }
+  var patch = {};
+  var err = jcCollect_(patch, [['room', jcLine_(p, 'room', JC_ROOM_MAX, 'Room')],
+    ['confirmed', jcBoolField_(p, 'confirmed', 'Confirmed')]]);
+  if (err) return err;
+  if (p.volunteers !== undefined) {
+    if (!Array.isArray(p.volunteers) || p.volunteers.length > JC_MAX_VOLUNTEERS ||
+        p.volunteers.some(function (v) { return typeof v !== 'string'; })) {
+      return invalid_('Up to ' + JC_MAX_VOLUNTEERS + ' volunteer names.', 'volunteers');
+    }
+    var names = p.volunteers.map(function (v) { return cleanLine_(v, JC_NAME_MAX); }).filter(Boolean);
+    for (var i = 0; i < JC_MAX_VOLUNTEERS; i++) patch['volunteer' + (i + 1)] = names[i] || '';
+  }
+  if (p.notes !== undefined) {
+    var nt = optStr_(p.notes);
+    if (nt === null) return invalid_('Notes must be text.', 'notes');
+    patch.notes = cleanText_(nt, JC_NOTE_MAX);
+  }
+  return withLock_(function () {
+    var d = jcLoad_(g.auth);
+    var term = jcTermFor_(d, p.termId);
+    if (!term) return fail_('not-found', JC_TERM_GONE);
+    if (jcTermStatus_(term.status) === 'archived') return invalid_(JC_ARCHIVED);
+    if (p.week > jcTermWeeks_(term)) return invalid_('Unknown week.', 'week');
+    var row = null;
+    d.t.JcChildcare.rows.forEach(function (r) { if (!row && r.id && r.termId === term.id && toInt_(r.week) === p.week) row = r; });
+    var now = isoNow_();
+    if (!row) {
+      var obj = { id: Utilities.getUuid(), termId: term.id, week: p.week, room: '', volunteer1: '', volunteer2: '',
+        volunteer3: '', confirmed: false, notes: '', demo: false, createdAt: now, updatedAt: now };
+      Object.keys(patch).forEach(function (k) { obj[k] = patch[k]; });
+      row = jcAppend_(d, 'JcChildcare', obj);
+    } else {
+      patch.updatedAt = now;
+      updateRow_(d.t.JcChildcare, row, patch);
+    }
+    log_(d.me, 'jc.childcare.update', 'journey', row.id, '', 'termId=' + term.id + '; week=' + p.week);
+    return jcBundle_(d, term.id);
+  });
+}
+
+/* ---- attendance ---- */
+
+/**
+ * jcSetAttendance {token, termId, week, personType: "student" | "child", personId, present} →
+ * {ok, termId, week, personType, personId, present, presentCount, total}. Small reply so a tap is quick; the client
+ * refreshes the bundle afterwards. Students need "attendance", children "childcare". One row per (term, week, person).
+ */
+function jcSetAttendance_(p) {
+  var type = p.personType === 'child' ? 'child' : p.personType === 'student' ? 'student' : '';
+  if (!type) {
+    var gq = requireJc_(p);
+    return gq.error || invalid_('personType must be student or child.', 'personType');
+  }
+  var g = requireJc_(p, type === 'child' ? 'childcare' : 'attendance');
+  if (g.error) return g.error;
+  if (!jcIdOk_(p.termId)) return invalid_('Unknown term.', 'termId');
+  if (!jcIdOk_(p.personId)) return invalid_('Unknown person.', 'personId');
+  if (typeof p.week !== 'number' || Math.floor(p.week) !== p.week || p.week < 1 || p.week > JC_MAX_WEEKS) {
+    return invalid_('Unknown week.', 'week');
+  }
+  if (typeof p.present !== 'boolean') return invalid_('present must be true or false.', 'present');
+  return withLock_(function () {
+    var d = jcLoad_(g.auth);
+    var term = jcTermFor_(d, p.termId);
+    if (!term) return fail_('not-found', JC_TERM_GONE);
+    if (jcTermStatus_(term.status) === 'archived') return invalid_(JC_ARCHIVED);
+    if (p.week > jcTermWeeks_(term)) return invalid_('Unknown week.', 'week');
+    var students = jcRows_(d, 'JcStudents').filter(function (s) { return s.termId === term.id; });
+    var sIds = indexById_(students);
+    var members = type === 'student' ? students
+      : jcRows_(d, 'JcChildren').filter(function (c) { return !!sIds[c.studentId]; });
+    var ids = indexById_(members);
+    if (!ids[p.personId]) return fail_('not-found', type === 'child' ? 'That child isn’t in this term.' : 'That student isn’t in this term.');
+    var row = null;
+    d.t.JcAttendance.rows.forEach(function (a) {
+      if (!row && a.id && a.termId === term.id && toInt_(a.week) === p.week && a.personId === p.personId &&
+          (a.personType === 'child' ? 'child' : 'student') === type) row = a;
+    });
+    var now = isoNow_();
+    if (row) {
+      if (bool_(row.present) !== p.present) updateRow_(d.t.JcAttendance, row, { present: p.present, markedBy: d.me, updatedAt: now });
+    } else {
+      jcAppend_(d, 'JcAttendance', { id: Utilities.getUuid(), termId: term.id, week: p.week, personType: type,
+        personId: p.personId, present: p.present, markedBy: d.me, demo: false, createdAt: now, updatedAt: now });
+    }
+    var count = 0;
+    d.t.JcAttendance.rows.forEach(function (a) {
+      if (a.id && a.termId === term.id && toInt_(a.week) === p.week && bool_(a.present) && ids[a.personId] &&
+          (a.personType === 'child' ? 'child' : 'student') === type) count++;
+    });
+    return { ok: true, termId: term.id, week: p.week, personType: type, personId: p.personId, present: p.present,
+      presentCount: count, total: members.length };
+  });
+}
+
+/* ---- delete ---- */
+
+/**
+ * jcDelete {token, kind: "prospect" | "student" | "child" | "volunteer", id, termId?} → bundle. Soft delete (deletedAt);
+ * rows are kept. A committed prospect's student stays on the roster. Students and children in archived terms are frozen.
+ */
+function jcDelete_(p) {
+  var spec = typeof p.kind === 'string' && Object.prototype.hasOwnProperty.call(JC_DELETE, p.kind) ? JC_DELETE[p.kind] : null;
+  if (!spec) {
+    var gq = requireJc_(p);
+    return gq.error || invalid_('kind must be prospect, student, child or volunteer.', 'kind');
+  }
+  var g = requireJc_(p, spec.cap);
+  if (g.error) return g.error;
+  if (!jcIdOk_(p.id)) return invalid_('Unknown ' + p.kind + '.');
+  return withLock_(function () {
+    var d = jcLoad_(g.auth);
+    var row = findById_(jcRows_(d, spec.tab), p.id);
+    if (!row) return fail_('not-found', 'That was not found. It may already have been removed.');
+    var termId = jcViewTerm_(d, p);
+    if (p.kind === 'student' || p.kind === 'child') {
+      var student = p.kind === 'student' ? row : findById_(jcRows_(d, 'JcStudents'), row.studentId);
+      var term = student ? jcTermFor_(d, student.termId) : null;
+      if (term && jcTermStatus_(term.status) === 'archived') return invalid_(JC_ARCHIVED);
+      if (term) termId = term.id;
+    }
+    var now = isoNow_();
+    updateRow_(d.t[spec.tab], row, { deletedAt: now, updatedAt: now });
+    log_(d.me, 'jc.' + p.kind + '.delete', 'journey', row.id, '', p.kind + 'Id=' + row.id);
+    var out = jcBundle_(d, termId);
+    out.id = row.id;
+    return out;
+  });
+}
+
+/* ---- setup, demo seed and purge (run from the Apps Script editor) ---- */
+
+/**
+ * Run ONCE from the editor (Run › setupJourney). Creates the 8 Journey Class tabs with their headers. Safe to run
+ * again: existing tabs and rows are left as they are.
+ */
+function setupJourney() {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_WAIT_MS)) throw new Error('setupJourney: the hub is busy, try again in a minute.');
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    JC_TABS.forEach(function (name) {
+      var existed = !!ss.getSheetByName(name);
+      setupTab_(ss, name);
+      ensuredTabs_[name] = true;
+      console.log('setupJourney: ' + name + (existed ? ' was already there (rows left as they are).' : ' created.'));
+    });
+    console.log('setupJourney: done. Next: run seedJourneyDemo to see the app with made-up people.');
+  } finally {
+    try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+  }
+  return 'ok';
+}
+
+/** Which demo rows seed / purge may see: everything live; in runTests only this run's own rows. */
+function jcDemoInScope_(name, r) {
+  return TEST_MODE ? testCreated_(name, r.id) : true;
+}
+
+/**
+ * Run from the editor (Run › seedJourneyDemo) to fill Journey Class with MADE-UP people ("Demo Student One"…), so the
+ * screens can be tried before the subdomain move. Every row is demo = TRUE and the app shows a "Demo data" banner while
+ * any exist. Refuses if demo rows already exist (run purgeJourneyDemo first) or if a real (non-demo) active term
+ * exists (archive it first), so demo people never mix with a real cohort.
+ */
+function seedJourneyDemo() {
+  if (!ensureJcTabs_()) throw new Error('seedJourneyDemo: the hub is busy, try again in a minute.');
+  var r = withLock_(function () { return seedJourneyDemo_(); });
+  if (!r.ok) throw new Error('seedJourneyDemo: ' + (r.message || r.error));
+  console.log('seedJourneyDemo: added a demo term and ' + r.prospects + ' prospects, ' + r.students + ' students, ' +
+    r.children + ' children, ' + r.volunteers + ' volunteers and ' + r.attendance + ' attendance marks. All made up.');
   return r;
 }
 
-/* Legacy tab names (normalized: lower-case letters and digits only) → old collection. */
-var CG_LEGACY_ALIASES = {
-  groups: ['groups', 'group', 'cggroups', 'communitygroups'],
-  leaders: ['leaders', 'leader', 'groupleaders'],
-  pool: ['pool', 'people', 'families', 'family', 'households', 'household', 'roster'],
-  placements: ['placements', 'placement'],
-  guests: ['guests', 'guest', 'newguests'],
-  materials: ['materials', 'material', 'files', 'resources'],
-  lessons: ['lessons', 'lesson', 'guide', 'guides'],
-  progress: ['progress', 'lessonprogress'],
-  config: ['config', 'settings', 'configuration']
-};
-/* Fields the import maps, per old collection (normalized). Anything else is reported as a skipped column. */
-var CG_LEGACY_FIELDS = {
-  groups: ['name', 'meets', 'area', 'order'],
-  leaders: ['name', 'groupid', 'teamrole', 'isadmin'],
-  pool: ['kind', 'last', 'lastname', 'people', 'own', 'adultchild', 'from', 'status', 'name', 'phone', 'email'],
-  placements: ['groupid', 'status', 'by', 'at', 'householdid', 'poolid', 'entryid'],
-  guests: ['groupid', 'name', 'contact', 'area', 'sunday', 'usher', 'note', 'status', 'by', 'at'],
-  materials: ['title', 'note', 'url', 'assetid', 'featured', 'by', 'at'],
-  lessons: ['title', 'sub', 'subtitle', 'body', 'order'],
-  progress: [],
-  config: []
-};
-/* Read on purpose but never copied (reported with the reason). */
-var CG_LEGACY_DROPPED = {
-  leaders: { code: 'old sign-in code', codehash: 'old sign-in code', hascode: 'old sign-in code', salt: 'old sign-in code',
-    pin: 'old sign-in code', owneronly: 'old sign-in setting', active: 'old sign-in setting' },
-  lessons: { quiz: 'quiz (no quizzes in the hub)', minutes: 'lesson length (no lessons in the hub)' }
-};
-var CG_LEGACY_ID_COLS = ['id', 'key', 'docid', 'documentid'];
-var CG_LEGACY_COLL_COLS = ['collection', 'coll', 'col', 'kind', 'type', 'path'];
-var CG_LEGACY_JSON_COLS = { data: 1, json: 1, doc: 1, value: 1, payload: 1, fields: 1 };
-
-function cgNorm_(s) {
-  return String(s == null ? '' : s).toLowerCase().replace(/[^a-z0-9]/g, '');
-}
-
-function cgLegacyCollection_(name) {
-  var n = cgNorm_(String(name == null ? '' : name).split('/')[0]);
-  var keys = Object.keys(CG_LEGACY_ALIASES);
-  for (var i = 0; i < keys.length; i++) if (CG_LEGACY_ALIASES[keys[i]].indexOf(n) !== -1) return keys[i];
-  return '';
-}
-
-/** Raw cell → trimmed text (Dates → ISO, objects → JSON). */
-function cgText_(v) {
-  if (v === null || v === undefined) return '';
-  if (v instanceof Date) return isNaN(v.getTime()) ? '' : v.toISOString();
-  if (typeof v === 'object') return JSON.stringify(v);
-  return String(v).trim();
-}
-
-function cgFlag_(v) {
-  return v === true || /^(true|yes|y|1)$/i.test(cgText_(v));
-}
-
-/** Old date → YYYY-MM-DD in the hub timezone ('' if none). */
-function cgOldYmd_(v, tz) {
-  if (v instanceof Date) return isNaN(v.getTime()) ? '' : Utilities.formatDate(v, tz, 'yyyy-MM-dd');
-  var s = cgText_(v).slice(0, 10);
-  return validYmd_(s) ? s : '';
-}
-
-/** Old timestamp (Date, ISO text, or epoch ms) → UTC ISO ('' if none). */
-function cgOldIso_(v) {
-  if (v instanceof Date) return isNaN(v.getTime()) ? '' : v.toISOString();
-  if (typeof v === 'number' && v > 1e11) return new Date(v).toISOString();
-  var ms = parseMs_(cgText_(v));
-  return ms ? new Date(ms).toISOString() : '';
-}
-
-/** First non-blank field among names (normalized). */
-function cgField_(rec, names) {
-  for (var i = 0; i < names.length; i++) {
-    var v = rec.f[cgNorm_(names[i])];
-    if (v !== undefined && v !== null && v !== '') return v;
+function seedJourneyDemo_() {
+  var d = { t: {}, today: todayIn_(hubTimezone_()) };
+  JC_TABS.forEach(function (n) { d.t[n] = readTable_(n); });
+  var exists = JC_TABS.some(function (n) {
+    return d.t[n].rows.some(function (r) { return r.id && bool_(r.demo) && jcDemoInScope_(n, r); });
+  });
+  if (exists) return fail_('validation-error', 'demo rows already exist. Run purgeJourneyDemo first.');
+  var realActive = jcRows_(d, 'JcTerms').some(function (t) {
+    return !bool_(t.demo) && jcTermStatus_(t.status) === 'active' && jcDemoInScope_('JcTerms', t);
+  });
+  if (realActive) return fail_('validation-error', 'a real Journey term is active. Demo data is only for trying the app before real use.');
+  var now = isoNow_();
+  var today = d.today;
+  // Six weeks already held, week 7 (questionnaires due) is this week: the dashboard has something to show.
+  var start = addDaysYmd_(jcWeekStart_(today), -42 + 4);
+  var term = { id: Utilities.getUuid(), name: 'Demo term (made-up people)', startDate: start, weeks: 8,
+    sessionsRequired: 5, questionnaireDueWeek: 7, classRoom: 'Room 3', childcareRoom: 'Room 2', status: 'active',
+    demo: true, createdBy: '', createdAt: now, updatedAt: now };
+  jcAppendMany_(d, 'JcTerms', [term]);
+  var weeks = [];
+  for (var n = 1; n <= 8; n++) {
+    var w = jcNewWeek_(term, n, now, true);
+    if (n === 1) w.announcements = 'Pick up a membership questionnaire at the welcome table.';
+    if (n === 6) w.announcements = 'Interview sign-up sheet is at the back.';
+    if (n === 7) w.announcements = 'Questionnaires are due tonight.';
+    weeks.push(w);
   }
-  return '';
-}
+  jcAppendMany_(d, 'JcWeeks', weeks);
 
-/** Stable hub id for an imported row: prefix + SHA-256 of (prefix + old id). Same old row → same hub row on every run. */
-function cgLegacyHubId_(prefix, legacyId) {
-  return prefix + '-' + bytesToHex_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,
-    prefix + ':' + legacyId, Utilities.Charset.UTF_8)).slice(0, 24);
+  var ph = function (i) { return '555-01' + ('0' + i).slice(-2); };
+  var em = function (s) { return 'demo.' + s + '@example.org'; };
+  var months = function (m) { return addDaysYmd_(today, -Math.round(m * 30.5)); };
+  var studentDefs = [
+    // [name, household, attendance weeks 1-6, questionnaire, interviewDays (null = none), joining]
+    ['Demo Student One', 'Demo Household A', '111111', true, -3, 'yes'],
+    ['Demo Student Two', 'Demo Household A', '110111', true, -2, 'yes'],
+    ['Demo Student Three', 'Demo Household B', '101101', true, 4, 'undecided'],
+    ['Demo Student Four', 'Demo Household C', '100100', false, null, ''],
+    ['Demo Student Five', 'Demo Household D', '111011', true, null, 'yes'],
+    ['Demo Student Six', '', '111110', true, -1, 'no']
+  ];
+  var students = studentDefs.map(function (s, i) {
+    return { id: Utilities.getUuid(), termId: term.id, prospectId: '', name: s[0], phone: i === 3 ? '' : ph(i + 1),
+      email: i === 5 ? '' : em('student.' + (i + 1)), household: s[1], pcProfile: i % 2 === 0, source: 'manual',
+      externalId: '', questionnaireReceived: s[3], questionnaireDate: s[3] ? addDaysYmd_(today, -7 + i) : '',
+      bgStatus: i === 2 ? 'pending' : 'not_required', bgDate: '', interviewElderId: '',
+      interviewLocation: s[4] === null ? '' : (i % 2 ? 'Coffee shop' : 'Church office'),
+      interviewDate: s[4] === null ? '' : addDaysYmd_(today, s[4]), interviewTime: s[4] === null ? '' : '18:30',
+      joining: s[5], notes: '', demo: true, createdBy: '', createdAt: now, updatedAt: now, deletedAt: '' };
+  });
+  var prospectDefs = [
+    // [name, household, months at church, status, claimed by (made-up elder name)]
+    ['Demo Prospect One', 'Demo Household E', 14, 'going_to_reach_out', 'Demo Elder One'],
+    ['Demo Prospect Two', 'Demo Household F', 9, 'reached_out', 'Demo Elder Two'],
+    ['Demo Prospect Three', '', 7, '', ''],
+    ['Demo Prospect Four', 'Demo Household G', 22, '', ''],
+    ['Demo Prospect Five', '', 11, 'not_now', 'Demo Elder One'],
+    ['Demo Prospect Six', 'Demo Household H', 8, 'committed', 'Demo Elder Two'],
+    ['Demo Prospect Seven', 'Demo Household I', 6, 'going_to_reach_out', ''],
+    ['Demo Prospect Eight', '', 30, 'reached_out', 'Demo Elder One']
+  ];
+  var prospects = prospectDefs.map(function (s, i) {
+    return { id: Utilities.getUuid(), name: s[0], phone: ph(20 + i), email: i === 2 ? '' : em('prospect.' + (i + 1)),
+      household: s[1], notes: i === 1 ? 'Said to check back after the holidays.' : '', firstSeen: months(s[2]),
+      source: 'manual', externalId: '', status: s[3], statusBy: '', statusAt: s[3] ? now : '', claimedBy: '',
+      claimedByName: s[4], claimedAt: s[4] ? now : '', studentId: '', demo: true, createdBy: '', createdAt: now,
+      updatedAt: now, deletedAt: '' };
+  });
+  // The committed prospect is on the student list too (as "committed" does in the app).
+  var p6 = prospects[5];
+  var s7 = { id: Utilities.getUuid(), termId: term.id, prospectId: p6.id, name: p6.name, phone: p6.phone, email: p6.email,
+    household: p6.household, pcProfile: false, source: 'prospect', externalId: '', questionnaireReceived: false,
+    questionnaireDate: '', bgStatus: '', bgDate: '', interviewElderId: '', interviewLocation: '', interviewDate: '',
+    interviewTime: '', joining: '', notes: '', demo: true, createdBy: '', createdAt: now, updatedAt: now, deletedAt: '' };
+  p6.studentId = s7.id;
+  students.push(s7);
+  studentDefs.push([s7.name, s7.household, '001111']);
+  jcAppendMany_(d, 'JcStudents', students);
+  jcAppendMany_(d, 'JcProspects', prospects);
+
+  var children = [
+    { id: Utilities.getUuid(), studentId: students[0].id, name: 'Demo Child One', age: '4' },
+    { id: Utilities.getUuid(), studentId: students[0].id, name: 'Demo Child Two', age: '7' },
+    { id: Utilities.getUuid(), studentId: students[2].id, name: 'Demo Child Three', age: '2' }
+  ].map(function (c) { c.demo = true; c.createdAt = now; c.updatedAt = now; c.deletedAt = ''; return c; });
+  jcAppendMany_(d, 'JcChildren', children);
+
+  var att = [];
+  var mark = function (week, type, id) {
+    att.push({ id: Utilities.getUuid(), termId: term.id, week: week, personType: type, personId: id, present: true,
+      markedBy: '', demo: true, createdAt: now, updatedAt: now });
+  };
+  studentDefs.forEach(function (s, i) {
+    for (var k = 0; k < 6; k++) if (s[2].charAt(k) === '1') mark(k + 1, 'student', students[i].id);
+  });
+  ['110111', '111101', '011110'].forEach(function (pat, i) {
+    for (var k = 0; k < 6; k++) if (pat.charAt(k) === '1') mark(k + 1, 'child', children[i].id);
+  });
+  jcAppendMany_(d, 'JcAttendance', att);
+
+  var vols = [['Demo Volunteer One', 'cleared', -200], ['Demo Volunteer Two', 'pending', -10],
+    ['Demo Volunteer Three', 'cleared', -400]].map(function (v, i) {
+    return { id: Utilities.getUuid(), name: v[0], phone: ph(40 + i), email: em('volunteer.' + (i + 1)), bgStatus: v[1],
+      bgDate: addDaysYmd_(today, v[2]), demo: true, createdAt: now, updatedAt: now, deletedAt: '' };
+  });
+  jcAppendMany_(d, 'JcVolunteers', vols);
+  var cc = [];
+  for (var wk = 1; wk <= 7; wk++) {
+    var names = wk < 7 ? [vols[0].name, vols[2].name] : [vols[0].name, vols[1].name, 'Demo Helper Nine'];
+    cc.push({ id: Utilities.getUuid(), termId: term.id, week: wk, room: '', volunteer1: names[0], volunteer2: names[1],
+      volunteer3: names[2] || '', confirmed: wk < 7, notes: wk === 7 ? 'Snack: crackers, no nuts.' : '', demo: true,
+      createdAt: now, updatedAt: now });
+  }
+  jcAppendMany_(d, 'JcChildcare', cc);   // week 8 has no row: it shows as unstaffed
+  return { ok: true, termId: term.id, prospects: prospects.length, students: students.length, children: children.length,
+    volunteers: vols.length, attendance: att.length };
 }
 
 /**
- * Reads the old Sheet defensively. Accepts (a) one tab per collection with flat columns, (b) one tab per collection with
- * an id column plus a JSON column (data/json/doc/value), or (c) one shared tab with a collection column (collection /
- * kind / type / path "groups/abc"). Columns are matched by header name. Returns {coll: [{id, f}]} plus report lines.
+ * Run from the editor (Run › purgeJourneyDemo). Deletes every Journey Class row marked demo = TRUE (and nothing else).
+ * Rows people added by hand stay, even if they point at the demo term (the log says how many).
  */
-function cgReadLegacy_(src) {
-  var out = {};
-  var seen = {};
-  Object.keys(CG_LEGACY_ALIASES).forEach(function (k) { out[k] = []; seen[k] = {}; });
-  var lines = [];
-  var noId = {};
-  (src || []).forEach(function (tab) {
-    var values = tab.values || [];
-    var tabColl = cgLegacyCollection_(tab.name);
-    if (!values.length || values.length < 2) { lines.push('old tab "' + tab.name + '": empty, skipped.'); return; }
-    var hn = values[0].map(cgNorm_);
-    var idCol = -1;
-    CG_LEGACY_ID_COLS.forEach(function (c) { if (idCol === -1 && hn.indexOf(c) !== -1) idCol = hn.indexOf(c); });
-    var collCol = -1;
-    if (!tabColl) CG_LEGACY_COLL_COLS.forEach(function (c) { if (collCol === -1 && hn.indexOf(c) !== -1) collCol = hn.indexOf(c); });
-    if (!tabColl && collCol === -1) {
-      lines.push('old tab "' + tab.name + '": not a Community Groups collection, skipped (nothing read).');
+function purgeJourneyDemo() {
+  if (!ensureJcTabs_()) throw new Error('purgeJourneyDemo: the hub is busy, try again in a minute.');
+  var r = withLock_(function () { return purgeJourneyDemo_(); });
+  if (!r.ok) throw new Error('purgeJourneyDemo: ' + (r.message || r.error));
+  console.log('purgeJourneyDemo: removed ' + r.removed + ' demo rows' + (r.orphans ? '; ' + r.orphans +
+    ' hand-added rows still point at the removed demo term and were kept' : '') + '.');
+  return r;
+}
+
+function purgeJourneyDemo_() {
+  var demoTerms = {};
+  readTable_('JcTerms').rows.forEach(function (t) { if (t.id && bool_(t.demo) && jcDemoInScope_('JcTerms', t)) demoTerms[t.id] = true; });
+  var removed = 0;
+  JC_TABS.forEach(function (name) {
+    removed += deleteWhere_(name, function (r) { return !!r.id && bool_(r.demo) && jcDemoInScope_(name, r); });
+  });
+  var orphans = 0;
+  ['JcWeeks', 'JcStudents', 'JcAttendance', 'JcChildcare'].forEach(function (name) {
+    readTable_(name).rows.forEach(function (r) { if (r.id && demoTerms[r.termId]) orphans++; });
+  });
+  return { ok: true, removed: removed, orphans: orphans };
+}
+
+/* ---- Planning Center (built, OFF by default) ---- */
+
+var JC_PC_PEOPLE_BASE = 'https://api.planningcenteronline.com/people/v2';
+var JC_PC_REG_BASE = 'https://api.planningcenteronline.com/registrations/v2';
+
+function jcFlagOn_(v) {
+  return String(v == null ? '' : v).trim().toLowerCase() === 'true';
+}
+
+/**
+ * Script Properties (all unset by default, so nothing flows):
+ *   JOURNEY_PC_SYNC_ENABLED   "true" turns the sync on (anything else = off).
+ *   JOURNEY_PC_REGISTRATION_ID the Planning Center Registrations signup id of the Journey Class signup page.
+ *   JOURNEY_PC_TERM_ID        optional: the JcTerms id that signups go into (default: the current term).
+ *   JOURNEY_PC_MEMBER_VALUES  optional: comma list of People "membership" values that count as members (default Member).
+ * Credentials are the existing PC_APP_ID / PC_SECRET. TEST_MODE: TEST_JC_PC (null = off).
+ */
+function jcPcSettings_() {
+  if (TEST_MODE) {
+    var t = TEST_JC_PC || {};
+    return { enabled: !!t.enabled, registrationId: t.registrationId || '', termId: t.termId || '',
+      memberValues: t.memberValues || ['member'] };
+  }
+  var props = PropertiesService.getScriptProperties();
+  var members = String(props.getProperty('JOURNEY_PC_MEMBER_VALUES') || 'Member').split(',')
+    .map(function (s) { return s.trim().toLowerCase(); }).filter(Boolean);
+  return { enabled: jcFlagOn_(props.getProperty('JOURNEY_PC_SYNC_ENABLED')),
+    registrationId: String(props.getProperty('JOURNEY_PC_REGISTRATION_ID') || '').trim(),
+    termId: String(props.getProperty('JOURNEY_PC_TERM_ID') || '').trim(), memberValues: members };
+}
+
+/** Synced rows a run may touch: live runs ignore __test__ rows; runTests touches only __test__ rows. */
+function jcPcRowInScope_(r) {
+  var isTestRow = String(r.externalId || '').replace(/^'/, '').indexOf(TEST_PREFIX) === 0;
+  return TEST_MODE ? isTestRow : !isTestRow;
+}
+
+/**
+ * Run from the editor once the subdomain move is done and the signup page exists (see docs/journey-handoff.md), or from
+ * the trigger setupJourneyPcSync creates. Does NOTHING (no Planning Center call) unless JOURNEY_PC_SYNC_ENABLED is
+ * "true" and PC_APP_ID / PC_SECRET are set. Then: (1) prospects from People (in the database 6+ months, not a member,
+ * not a child), (2) if JOURNEY_PC_REGISTRATION_ID is set, signups → students of the term. Logs counts only.
+ */
+function syncJourneyPlanningCenter() {
+  var r = syncJourneyPlanningCenter_();
+  console.log('syncJourneyPlanningCenter: ' + JSON.stringify(r));
+  return r;
+}
+
+function syncJourneyPlanningCenter_() {
+  var s = jcPcSettings_();
+  if (!s.enabled) return { ok: true, skipped: 'disabled (Script Property JOURNEY_PC_SYNC_ENABLED is not "true")' };
+  var creds = pcCredentials_();
+  if (!creds) return { ok: true, skipped: 'PC_APP_ID / PC_SECRET not set' };
+  if (!ensureJcTabs_()) return busy_();
+  var tz = hubTimezone_();
+  var today = todayIn_(tz);
+  var q = function (k, v) { return encodeURIComponent(k) + '=' + encodeURIComponent(v); };
+  var cutoff = addDaysYmd_(today, -Math.round(JC_PROSPECT_MIN_MONTHS * 30.5));
+
+  // 1. People → prospects. Fetch every page first (any error throws before a Sheet write).
+  var people = jcFetchAll_(JC_PC_PEOPLE_BASE + '/people?' + [q('where[created_at][lte]', cutoff + 'T23:59:59Z'),
+    q('where[status]', 'active'), q('include', 'emails,phone_numbers'), q('per_page', String(PC_PER_PAGE))].join('&'), creds);
+  var mappedP = {};
+  people.data.forEach(function (x) {
+    var a = x.attributes || {};
+    if (!x.id || (x.type && x.type !== 'Person') || a.child === true) return;
+    var membership = String(a.membership == null ? '' : a.membership).trim().toLowerCase();
+    if (s.memberValues.indexOf(membership) !== -1) return;
+    var created = a.created_at ? Utilities.formatDate(new Date(String(a.created_at)), tz, 'yyyy-MM-dd') : '';
+    if (created && created > cutoff) return;
+    mappedP[String(x.id).slice(0, 100)] = { name: jcPcName_(a), firstSeen: created,
+      email: jcPcIncluded_(x, people.included, 'emails', 'address'), phone: jcPcIncluded_(x, people.included, 'phone_numbers', 'number') };
+  });
+
+  // 2. Registrations → students (only with a signup id and a term to put them in).
+  var mappedS = null;
+  if (s.registrationId) {
+    var reg = jcFetchAll_(JC_PC_REG_BASE + '/signups/' + encodeURIComponent(s.registrationId) + '/attendees?' +
+      [q('include', 'person'), q('per_page', String(PC_PER_PAGE))].join('&'), creds);
+    mappedS = {};
+    reg.data.forEach(function (x) {
+      var a = x.attributes || {};
+      if (!x.id || (x.type && x.type !== 'Attendee') || a.canceled === true || a.active === false) return;
+      mappedS[String(x.id).slice(0, 100)] = { name: jcPcName_(a), email: cleanLine_(String(a.email_address || a.email || ''), 254),
+        phone: cleanLine_(String(a.phone_number || a.phone || ''), JC_PHONE_MAX) };
+    });
+  }
+  return withLock_(function () { return jcPcUpsert_(mappedP, mappedS, s); });
+}
+
+function jcPcName_(a) {
+  var n = a.name || [a.first_name, a.last_name].filter(Boolean).join(' ');
+  return cleanLine_(String(n || ''), JC_NAME_MAX) || 'Unnamed';
+}
+
+/** First included record of a relationship (emails / phone_numbers), primary first. */
+function jcPcIncluded_(x, included, rel, field) {
+  var refs = x.relationships && x.relationships[rel] && Array.isArray(x.relationships[rel].data) ? x.relationships[rel].data : [];
+  var found = refs.map(function (ref) {
+    return (included || []).filter(function (i) { return i.id === ref.id && i.type === ref.type; })[0];
+  }).filter(Boolean).sort(function (a, b) { return (b.attributes && b.attributes.primary ? 1 : 0) - (a.attributes && a.attributes.primary ? 1 : 0); })[0];
+  var v = found && found.attributes ? found.attributes[field] : '';
+  return cleanLine_(String(v || ''), field === 'address' ? 254 : JC_PHONE_MAX);
+}
+
+/** GET every page (links.next) of a Planning Center list → {data, included}. Throws on any error. */
+function jcFetchAll_(url, creds) {
+  var data = [], included = [];
+  for (var pages = 0; url; pages++) {
+    if (pages >= PC_MAX_PAGES) throw new Error('more than ' + PC_MAX_PAGES + ' pages from Planning Center; stopped.');
+    var page = fetchJson_(url, creds);
+    if (!page || !Array.isArray(page.data)) throw new Error('unexpected reply from Planning Center.');
+    data = data.concat(page.data);
+    if (Array.isArray(page.included)) included = included.concat(page.included);
+    url = page.links && typeof page.links.next === 'string' ? page.links.next : '';
+  }
+  return { data: data, included: included };
+}
+
+/**
+ * Upsert synced rows by externalId (inside the lock). Prospects: insert new ones, update name / contact / firstSeen
+ * (never status or claim), and soft-delete synced prospects no longer returned only while nobody has claimed or marked
+ * them (they became members or left). Students: insert / update name and contact in the term; never deleted by a sync.
+ */
+function jcPcUpsert_(mappedP, mappedS, s) {
+  var d = { t: {}, today: todayIn_(hubTimezone_()) };
+  JC_TABS.forEach(function (n) { d.t[n] = readTable_(n); });
+  var now = isoNow_();
+  var counts = { ok: true, prospects: { inserted: 0, updated: 0, removed: 0 }, students: null };
+  var byExt = {};
+  d.t.JcProspects.rows.forEach(function (r) {
+    if (r.id && r.source === PC_SOURCE && jcPcRowInScope_(r)) byExt[String(r.externalId).replace(/^'/, '')] = r;
+  });
+  var fresh = [];
+  Object.keys(mappedP).forEach(function (ext) {
+    var m = mappedP[ext], row = byExt[ext];
+    if (!row) {
+      fresh.push({ id: Utilities.getUuid(), name: m.name, phone: m.phone, email: m.email, household: '', notes: '',
+        firstSeen: m.firstSeen, source: PC_SOURCE, externalId: ext, status: '', statusBy: '', statusAt: '', claimedBy: '',
+        claimedByName: '', claimedAt: '', studentId: '', demo: false, createdBy: '', createdAt: now, updatedAt: now, deletedAt: '' });
+      counts.prospects.inserted++;
       return;
     }
-    var unknownColl = 0;
-    for (var r = 1; r < values.length; r++) {
-      var row = values[r];
-      if (!row.some(function (v) { return cgText_(v) !== ''; })) continue;
-      var coll = tabColl || cgLegacyCollection_(row[collCol]);
-      if (!coll) { unknownColl++; continue; }
-      var f = {};
-      var jsonCols = [];
-      hn.forEach(function (h, i) {
-        if (!h || i === idCol || i === collCol) return;
-        if (CG_LEGACY_JSON_COLS[h]) { jsonCols.push(i); return; }
-        f[h] = row[i];
-        seen[coll][h] = true;
-      });
-      jsonCols.forEach(function (i) {
-        var v = row[i];
-        var obj = null;
-        if (typeof v === 'string' && /^\s*\{/.test(v)) { try { obj = JSON.parse(v); } catch (e) { obj = null; } }
-        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) { f[hn[i]] = v; seen[coll][hn[i]] = true; return; }
-        Object.keys(obj).forEach(function (k) {
-          var nk = cgNorm_(k);
-          if (!nk) return;
-          if (f[nk] === undefined || f[nk] === '') f[nk] = obj[k];
-          seen[coll][nk] = true;
-        });
-      });
-      var id = idCol === -1 ? '' : cgText_(row[idCol]);
-      if (!id && collCol !== -1 && /\//.test(cgText_(row[collCol]))) id = cgText_(row[collCol]).split('/').slice(1).join('/');
-      if (!id && f.id !== undefined) id = cgText_(f.id);
-      delete f.id;
-      if (coll === 'config' || coll === 'progress') { out[coll].push({ id: id, f: f }); continue; }
-      if (!id) { noId[coll] = (noId[coll] || 0) + 1; continue; }
-      out[coll].push({ id: id.slice(0, 200), f: f });
-    }
-    if (unknownColl) lines.push('old tab "' + tab.name + '": ' + unknownColl + ' rows of other collections skipped.');
+    var patch = {};
+    ['name', 'phone', 'email', 'firstSeen'].forEach(function (k) { if (!sameCell_(row[k], m[k])) patch[k] = m[k]; });
+    if (Object.keys(patch).length) { patch.updatedAt = now; updateRow_(d.t.JcProspects, row, patch); counts.prospects.updated++; }
   });
-  Object.keys(out).forEach(function (coll) {
-    var known = CG_LEGACY_FIELDS[coll] || [];
-    var dropped = CG_LEGACY_DROPPED[coll] || {};
-    var skipped = [];
-    var reasons = [];
-    Object.keys(seen[coll]).forEach(function (h) {
-      if (h === 'id' || known.indexOf(h) !== -1) return;
-      if (dropped[h]) reasons.push(h + ' (' + dropped[h] + ')');
-      else skipped.push(h);
-    });
-    if (reasons.length) lines.push('old ' + coll + ': not migrated on purpose: ' + reasons.join(', ') + '.');
-    if (skipped.length) lines.push('old ' + coll + ': unknown columns skipped: ' + skipped.join(', ') + '.');
-    if (noId[coll]) lines.push('old ' + coll + ': ' + noId[coll] + ' rows without an id skipped.');
+  Object.keys(byExt).forEach(function (ext) {
+    var row = byExt[ext];
+    if (mappedP[ext] || row.deletedAt || row.claimedBy || row.claimedByName || jcProspectStatus_(row.status)) return;
+    updateRow_(d.t.JcProspects, row, { deletedAt: now, updatedAt: now });
+    counts.prospects.removed++;
   });
-  return { data: out, lines: lines };
-}
+  appendRows_('JcProspects', fresh);
 
-/**
- * Upsert helper. index = {legacyId: row}. desired = full row object (minus id/createdAt/updatedAt for existing rows).
- * New → queued for one bulk append. Existing → updated only if never edited in the hub (createdAt === updatedAt) or
- * `always` (reference data with no hub edit path). Hub-side state columns (archivedAt, deletedAt, removedAt) are never
- * touched on an existing row, so a re-run never brings back something removed in the hub.
- */
-function cgUpsert_(table, index, legacyId, desired, counts, inserts, always) {
-  var row = index[legacyId];
-  if (!row) {
-    inserts.push(desired);
-    index[legacyId] = desired;   // later records with the same old id update the queued object instead
-    counts.added++;
-    return desired;
-  }
-  if (!row._row) {                // queued in this run (duplicate old id): last one wins
-    Object.keys(desired).forEach(function (k) { if (k !== 'id' && k !== 'createdAt') row[k] = desired[k]; });
-    return row;
-  }
-  var state = { id: 1, createdAt: 1, updatedAt: 1, archivedAt: 1, deletedAt: 1, removedAt: 1, legacyId: 1, importedAt: 1 };
-  var patch = {};
-  Object.keys(desired).forEach(function (k) {
-    if (state[k]) return;
-    var s = safeCell_(desired[k], cellMax_(table.name, k));
-    var cur = String(row[k] == null ? '' : row[k]);
-    if (cur !== s && cur !== s.replace(/^'/, '')) patch[k] = desired[k];
-  });
-  if (!Object.keys(patch).length) { counts.unchanged++; return row; }
-  if (!always && row.createdAt && row.updatedAt && row.createdAt !== row.updatedAt) { counts.kept++; return row; }
-  updateRow_(table, row, patch);
-  counts.updated++;
-  return row;
-}
-
-/**
- * The import itself (inside the lock). src = [{name, values}]. Returns {ok, counts, lines}. Never creates People rows,
- * roles or CgMembers rows; never copies sign-in codes; lessons only ever become read-only guide pages.
- */
-function cgImport_(src) {
-  var tz = hubTimezone_();
-  var now = isoNow_();
-  var read = cgReadLegacy_(src);
-  var L = read.data;
-  var lines = read.lines.slice();
-  var counts = {};
-  var mk = function (name) { counts[name] = { read: 0, added: 0, updated: 0, unchanged: 0, kept: 0, skipped: 0 }; return counts[name]; };
-  var byLegacy = function (t) {
-    var ix = {};
-    t.rows.forEach(function (r) { if (r.legacyId) ix[String(r.legacyId).replace(/^'/, '')] = r; });
-    return ix;
-  };
-
-  // Groups.
-  var groupsT = readTable_('CgGroups');
-  var gIx = byLegacy(groupsT);
-  var gC = mk('CgGroups');
-  var gIns = [];
-  var groupHub = {};       // old group id → hub group row
-  L.groups.forEach(function (rec, i) {
-    gC.read++;
-    var name = cleanLine_(cgText_(cgField_(rec, ['name'])), CG_GROUP_NAME_MAX) || 'Unnamed group';
-    var order = toInt_(cgField_(rec, ['order'])) || i + 1;
-    var row = cgUpsert_(groupsT, gIx, rec.id, { id: cgLegacyHubId_('cgg', rec.id), name: name,
-      meets: cleanLine_(cgText_(cgField_(rec, ['meets'])), CG_FIELD_MAX), area: cleanLine_(cgText_(cgField_(rec, ['area'])), CG_FIELD_MAX),
-      order: order, createdBy: '', createdAt: now, updatedAt: now, archivedAt: '', legacyId: rec.id }, gC, gIns, false);
-    groupHub[rec.id] = row;
-  });
-  appendRows_('CgGroups', gIns);
-
-  // Old leaders: names + flags for Cristian's checklist only. Never People rows, roles, memberships or codes.
-  var leaderName = {};
-  var llT = readTable_('CgLegacyLeaders');
-  var llIx = byLegacy(llT);
-  var llC = mk('CgLegacyLeaders');
-  var llIns = [];
-  var ambiguous = 0;
-  L.leaders.forEach(function (rec) {
-    llC.read++;
-    var name = cleanLine_(cgText_(cgField_(rec, ['name'])), NAME_MAX);
-    leaderName[rec.id] = name;
-    var oldGroup = cgText_(cgField_(rec, ['groupId']));
-    var hubGroup = oldGroup ? groupHub[oldGroup] : null;
-    var wasAdmin = cgFlag_(cgField_(rec, ['isAdmin']));
-    var role = status_(cgText_(cgField_(rec, ['teamRole'])));
-    role = ['leader', 'support', 'connector'].indexOf(role) === -1 ? (hubGroup ? 'leader' : '') : role;
-    var note;
-    if (wasAdmin && hubGroup) {
-      ambiguous++;
-      note = 'Ambiguous: admin AND in a group in the old app. Not assigned. Assign them in Groups admin only if they really belong to this group.';
-    } else if (hubGroup) {
-      note = 'Not assigned automatically. Add them in People and roles (Group leader role), then assign them in Groups admin.';
-    } else if (wasAdmin) {
-      note = 'Admin with no group. Give them the Elder role if they should be an admin; no group needed.';
+  if (mappedS) {
+    var term = s.termId ? jcTermFor_(d, s.termId) : jcCurrentTerm_(d);
+    if (!term || jcTermStatus_(term.status) === 'archived') {
+      counts.students = { skipped: 'no active term for signups (set JOURNEY_PC_TERM_ID or add a term)' };
     } else {
-      note = oldGroup ? 'Their old group was not found in the old data.' : 'No group in the old app.';
-    }
-    var desired = { legacyId: rec.id, name: name, groupId: hubGroup ? hubGroup.id : '', groupName: hubGroup ? unq_(hubGroup.name) : '',
-      teamRole: role, wasAdmin: wasAdmin, note: note, importedAt: now };
-    if (llIx[rec.id] && llIx[rec.id]._row) {
-      var cur = llIx[rec.id];
-      var patch = {};
-      ['name', 'groupId', 'groupName', 'teamRole', 'wasAdmin', 'note'].forEach(function (k) {
-        if (!sameCell_(cur[k], desired[k])) patch[k] = desired[k];
+      counts.students = { termId: term.id, inserted: 0, updated: 0 };
+      var sByExt = {};
+      d.t.JcStudents.rows.forEach(function (r) {
+        if (r.id && !r.deletedAt && r.termId === term.id && r.source === PC_SOURCE && jcPcRowInScope_(r)) {
+          sByExt[String(r.externalId).replace(/^'/, '')] = r;
+        }
       });
-      if (Object.keys(patch).length) { patch.importedAt = now; updateRow_(llT, cur, patch); llC.updated++; } else llC.unchanged++;
-    } else if (!llIx[rec.id]) {
-      llIns.push(desired);
-      llIx[rec.id] = desired;
-      llC.added++;
+      var add = [];
+      Object.keys(mappedS).forEach(function (ext) {
+        var m = mappedS[ext], row = sByExt[ext];
+        if (!row) {
+          add.push({ id: Utilities.getUuid(), termId: term.id, prospectId: '', name: m.name, phone: m.phone, email: m.email,
+            household: '', pcProfile: true, source: PC_SOURCE, externalId: ext, questionnaireReceived: false,
+            questionnaireDate: '', bgStatus: '', bgDate: '', interviewElderId: '', interviewLocation: '', interviewDate: '',
+            interviewTime: '', joining: '', notes: '', demo: false, createdBy: '', createdAt: now, updatedAt: now, deletedAt: '' });
+          counts.students.inserted++;
+          return;
+        }
+        var patch = {};
+        ['name', 'phone', 'email'].forEach(function (k) { if (m[k] && !sameCell_(row[k], m[k])) patch[k] = m[k]; });
+        if (Object.keys(patch).length) { patch.updatedAt = now; updateRow_(d.t.JcStudents, row, patch); counts.students.updated++; }
+      });
+      appendRows_('JcStudents', add);
     }
-  });
-  appendRows_('CgLegacyLeaders', llIns);
-  if (ambiguous) {
-    lines.push('ATTENTION: ' + ambiguous + ' old leader(s) were admins AND in a group. No membership was created for them; ' +
-      'see CgLegacyLeaders and assign only the ones who really belong to a group.');
   }
+  return counts;
+}
 
-  // Families / people (reference data from the old app's Planning Center pool: always refreshed).
-  var hhT = readTable_('CgHouseholds');
-  var hpT = readTable_('CgHouseholdPeople');
-  var hhIx = byLegacy(hhT);
-  var hpIx = byLegacy(hpT);
-  var hhC = mk('CgHouseholds');
-  var hpC = mk('CgHouseholdPeople');
-  var hhIns = [];
-  var hpIns = [];
-  var hhHub = {};
-  L.pool.forEach(function (rec) {
-    hhC.read++;
-    var people = cgField_(rec, ['people']);
-    if (typeof people === 'string' && /^\s*\[/.test(people)) { try { people = JSON.parse(people); } catch (e) { people = null; } }
-    if (!Array.isArray(people)) {
-      var single = cleanLine_(cgText_(cgField_(rec, ['name'])), NAME_MAX);
-      people = single ? [{ name: single, phone: cgText_(cgField_(rec, ['phone'])), email: cgText_(cgField_(rec, ['email'])) }] : [];
-    }
-    people = people.filter(function (x) { return x && typeof x === 'object' && cleanLine_(cgText_(x.name), NAME_MAX); });
-    var last = cleanLine_(cgText_(cgField_(rec, ['last', 'lastName'])), NAME_MAX);
-    if (!people.length && !last) { hhC.skipped++; return; }
-    var kind = status_(cgText_(cgField_(rec, ['kind']))) === 'family' ? 'family' : 'person';
-    var row = cgUpsert_(hhT, hhIx, rec.id, { id: cgLegacyHubId_('cgh', rec.id), kind: kind, lastName: last,
-      status: cleanLine_(cgText_(cgField_(rec, ['status'])), 20), ownHousehold: cgFlag_(cgField_(rec, ['own'])),
-      adultChild: cgFlag_(cgField_(rec, ['adultChild'])), fromHousehold: cleanLine_(cgText_(cgField_(rec, ['from'])), NAME_MAX),
-      createdAt: now, updatedAt: now, removedAt: '', legacyId: rec.id }, hhC, hhIns, true);
-    hhHub[rec.id] = row;
-    people.forEach(function (x, i) {
-      hpC.read++;
-      var key = rec.id + '#' + i;
-      cgUpsert_(hpT, hpIx, key, { id: cgLegacyHubId_('cghp', key), householdId: row.id,
-        name: cleanLine_(cgText_(x.name), NAME_MAX), isChild: cgFlag_(x.kid) || cgFlag_(x.child),
-        age: cleanLine_(cgText_(x.age), 10), phone: cleanLine_(cgText_(x.phone), 40), email: cleanLine_(cgText_(x.email), 254),
-        order: i + 1, createdAt: now, updatedAt: now, removedAt: '', legacyId: key }, hpC, hpIns, true);
-    });
-    // People who left this family in the old data since the last import: soft-remove their extra rows.
-    hpT.rows.forEach(function (x) {
-      var lid = String(x.legacyId || '').replace(/^'/, '');
-      var hash = lid.lastIndexOf('#');
-      if (hash === -1 || lid.slice(0, hash) !== rec.id || x.removedAt) return;
-      if (toInt_(lid.slice(hash + 1)) >= people.length) { updateRow_(hpT, x, { removedAt: now }); hpC.updated++; }
-    });
+/**
+ * Optional, after the subdomain move: creates an hourly trigger for syncJourneyPlanningCenter. Refuses while the sync
+ * is switched off, so no trigger exists until Cristian turns it on.
+ */
+function setupJourneyPcSync() {
+  var s = jcPcSettings_();
+  if (!s.enabled || !pcCredentials_()) {
+    console.log('setupJourneyPcSync: NOT set up. Set JOURNEY_PC_SYNC_ENABLED = true (and PC_APP_ID / PC_SECRET) first.');
+    return 'not configured';
+  }
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'syncJourneyPlanningCenter') ScriptApp.deleteTrigger(t);
   });
-  appendRows_('CgHouseholds', hhIns);
-  appendRows_('CgHouseholdPeople', hpIns);
-
-  // Placements (old ids are the family's pool id). Explicit placements only.
-  var plT = readTable_('CgPlacements');
-  var plIx = byLegacy(plT);
-  var plC = mk('CgPlacements');
-  var plIns = [];
-  var liveGroupIds = {};
-  groupsT.rows.concat(gIns).forEach(function (gr) { if (gr.id && !gr.archivedAt) liveGroupIds[gr.id] = true; });
-  var takenBy = {};        // hub household id → a live placement not from this old row
-  plT.rows.forEach(function (x) {
-    if (x.id && !x.removedAt && liveGroupIds[x.groupId]) takenBy[x.householdId] = String(x.legacyId || '').replace(/^'/, '') || '(hub)';
-  });
-  L.placements.forEach(function (rec) {
-    plC.read++;
-    var hhLegacy = cgText_(cgField_(rec, ['householdId', 'poolId', 'entryId'])) || rec.id;
-    var hh = hhHub[hhLegacy] || hhIx[hhLegacy];
-    var gr = groupHub[cgText_(cgField_(rec, ['groupId']))];
-    if (!hh || !gr) { plC.skipped++; return; }
-    if (takenBy[hh.id] && takenBy[hh.id] !== rec.id) { plC.skipped++; return; }
-    var st = status_(cgText_(cgField_(rec, ['status'])));
-    var at = cgOldIso_(cgField_(rec, ['at'])) || now;
-    cgUpsert_(plT, plIx, rec.id, { id: cgLegacyHubId_('cgp', rec.id), householdId: hh.id, groupId: gr.id,
-      status: CG_PLACEMENT_STATUSES.indexOf(st) === -1 ? 'reached' : st, addedBy: '',
-      addedByName: leaderName[cgText_(cgField_(rec, ['by']))] || '', createdAt: at, updatedAt: at, removedAt: '',
-      legacyId: rec.id }, plC, plIns, false);
-    takenBy[hh.id] = rec.id;
-  });
-  appendRows_('CgPlacements', plIns);
-
-  // New guests.
-  var guT = readTable_('CgGuests');
-  var guIx = byLegacy(guT);
-  var guC = mk('CgGuests');
-  var guIns = [];
-  L.guests.forEach(function (rec) {
-    guC.read++;
-    var gr = groupHub[cgText_(cgField_(rec, ['groupId']))];
-    var name = cleanLine_(cgText_(cgField_(rec, ['name'])), CG_FIELD_MAX);
-    if (!gr || !name) { guC.skipped++; return; }
-    var st = status_(cgText_(cgField_(rec, ['status'])));
-    var at = cgOldIso_(cgField_(rec, ['at'])) || now;
-    cgUpsert_(guT, guIx, rec.id, { id: cgLegacyHubId_('cgu', rec.id), groupId: gr.id, name: name,
-      contact: cleanLine_(cgText_(cgField_(rec, ['contact'])), CG_CONTACT_MAX), area: cleanLine_(cgText_(cgField_(rec, ['area'])), CG_FIELD_MAX),
-      sunday: cgOldYmd_(cgField_(rec, ['sunday']), tz), usher: cleanLine_(cgText_(cgField_(rec, ['usher'])), CG_FIELD_MAX),
-      note: cleanText_(cgText_(cgField_(rec, ['note'])), CG_NOTE_MAX), status: CG_GUEST_STATUSES.indexOf(st) === -1 ? 'new' : st,
-      loggedBy: '', loggedByName: leaderName[cgText_(cgField_(rec, ['by']))] || '', createdAt: at, updatedAt: at, deletedAt: '',
-      legacyId: rec.id }, guC, guIns, false);
-  });
-  appendRows_('CgGuests', guIns);
-
-  // Guide: materials → links; lessons → read-only pages (title, subtitle, body, order). No quiz, no progress.
-  var gdT = readTable_('CgGuide');
-  var gdIx = byLegacy(gdT);
-  var mC = mk('CgGuide (materials)');
-  var lC = mk('CgGuide (lesson text → guide pages)');
-  var gdIns = [];
-  var needLink = 0;
-  L.materials.forEach(function (rec) {
-    mC.read++;
-    var title = cleanLine_(cgText_(cgField_(rec, ['title'])), CG_GUIDE_TITLE_MAX);
-    if (!title) { mC.skipped++; return; }
-    var url = cgText_(cgField_(rec, ['url']));
-    if (!/^https:\/\/[^\s<>"'`]+$/i.test(url) || url.length > LINK_MAX) url = '';
-    if (!url) needLink++;
-    var at = cgOldIso_(cgField_(rec, ['at'])) || now;
-    var lid = 'material:' + rec.id;
-    cgUpsert_(gdT, gdIx, lid, { id: cgLegacyHubId_('cgm', rec.id), kind: 'link', title: title, subtitle: '', body: '',
-      url: url, note: cleanLine_(cgText_(cgField_(rec, ['note'])), CG_GUIDE_SUB_MAX), featured: cgFlag_(cgField_(rec, ['featured'])),
-      order: 0, createdBy: '', createdAt: at, updatedAt: at, deletedAt: '', legacyId: lid }, mC, gdIns, false);
-  });
-  var quizzes = 0;
-  var cut = 0;
-  L.lessons.forEach(function (rec, i) {
-    lC.read++;
-    var title = cleanLine_(cgText_(cgField_(rec, ['title'])), CG_GUIDE_TITLE_MAX);
-    var bodyRaw = cgText_(cgField_(rec, ['body']));
-    if (!title || !bodyRaw) { lC.skipped++; return; }
-    if (rec.f.quiz !== undefined && rec.f.quiz !== '' && rec.f.quiz !== null) quizzes++;
-    if (bodyRaw.length > CG_BODY_MAX) cut++;
-    var lid = 'lesson:' + rec.id;
-    cgUpsert_(gdT, gdIx, lid, { id: cgLegacyHubId_('cgl', rec.id), kind: 'page', title: title,
-      subtitle: cleanLine_(cgText_(cgField_(rec, ['sub', 'subtitle'])), CG_GUIDE_SUB_MAX), body: cleanText_(bodyRaw, CG_BODY_MAX),
-      url: '', note: '', featured: false, order: toInt_(cgField_(rec, ['order'])) || i + 1, createdBy: '', createdAt: now,
-      updatedAt: now, deletedAt: '', legacyId: lid }, lC, gdIns, false);
-  });
-  appendRows_('CgGuide', gdIns);
-  if (needLink) lines.push('ATTENTION: ' + needLink + ' material(s) were uploaded files (or had no https link) in the old app. ' +
-    'They are shown to elders only, marked "Needs a link": share each file from Google Drive and paste the link.');
-  if (L.lessons.length) lines.push('Old lessons: ' + lC.read + ' read; their text became read-only guide pages. ' +
-    quizzes + ' quiz set(s) were dropped; lesson progress was not imported' + (cut ? '; ' + cut + ' long text(s) were cut at ' + CG_BODY_MAX + ' characters' : '') + '.');
-  if (L.progress.length) lines.push('Old lesson progress: ' + L.progress.length + ' row(s) not imported (no lessons in the hub).');
-  if (L.config.length) lines.push('Old config: ' + L.config.length + ' row(s) not imported (the hub has its own settings).');
-
-  var summary = Object.keys(counts).map(function (k) {
-    var c = counts[k];
-    return k + ': ' + c.read + ' read → ' + c.added + ' added, ' + c.updated + ' updated, ' + c.unchanged + ' unchanged, ' +
-      c.kept + ' kept (changed in the hub), ' + c.skipped + ' skipped';
-  });
-  return { ok: true, counts: counts, lines: summary.concat(lines) };
+  ScriptApp.newTrigger('syncJourneyPlanningCenter').timeBased().everyHours(1).create();
+  console.log('setupJourneyPcSync: hourly trigger created; running once now.');
+  return syncJourneyPlanningCenter();
 }
 
 /* ------------------------------------------------------------------ */
@@ -3720,8 +5578,9 @@ function cgImport_(src) {
 
 /**
  * authenticate(token) → {person, roles, device} or null.
- * Joins Devices + People: not revoked, not expired (sliding + absolute), person active.
- * Fresh roles every call. lastSeenAt/expiresAt touched at most once per 24h (lock-free otherwise).
+ * Joins Devices + People: not revoked, not expired (sliding + absolute; elders 30 / 90 days, everyone else 90 / 180),
+ * person active. Fresh roles every call. lastSeenAt/expiresAt touched at most once per 24h (lock-free otherwise).
+ * If the touch finds the device row gone or revoked (signed out meanwhile), the call is signed out (null) too.
  */
 function authenticate(token) {
   if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
@@ -3736,16 +5595,19 @@ function authenticate(token) {
 
   var nowMs = nowMs_();
   var createdMs = parseMs_(device.createdAt);
-  var expiresMs = parseMs_(device.expiresAt);
-  if (!createdMs || !expiresMs) return null;
-  if (nowMs >= expiresMs || nowMs >= createdMs + TOKEN_ABSOLUTE_MS) return null;
+  if (!createdMs || !parseMs_(device.expiresAt)) return null;
 
   var person = null;
   readTable_('People').rows.forEach(function (r) { if (r.id === device.personId) person = r; });
   if (!person || !bool_(person.active)) return null;
+  var roles = parseRoles_(person.roles);
+  var life = tokenLifetimes_(roles);
+  if (deviceExpired_(device, nowMs, life)) return null;
 
   var lastSeenMs = parseMs_(device.lastSeenAt);
   if (!lastSeenMs || nowMs - lastSeenMs >= TOKEN_TOUCH_MS) {
+    if (TEST_MODE && TEST_AUTH_BEFORE_TOUCH_) TEST_AUTH_BEFORE_TOUCH_(device);
+    var gone = false;
     var lock = scriptLock_(LOCK_WAIT_MS);
     if (lock) {
       try {
@@ -3755,17 +5617,20 @@ function authenticate(token) {
         if (row && !bool_(row.revoked)) {
           updateRow_(fresh, row, {
             lastSeenAt: new Date(nowMs).toISOString(),
-            expiresAt: new Date(Math.min(nowMs + TOKEN_SLIDING_MS, createdMs + TOKEN_ABSOLUTE_MS)).toISOString()
+            expiresAt: new Date(Math.min(nowMs + life.sliding, createdMs + life.absolute)).toISOString()
           });
+        } else {
+          gone = true;                     // signed out (or pruned) since the lock-free read above
         }
       } finally {
         try { flush_(); } finally { lock.releaseLock(); }
       }
     }
+    if (gone) return null;
     // If the lock is busy, skip the touch; it will happen on a later call.
   }
 
-  return { person: person, roles: parseRoles_(person.roles), device: device };
+  return { person: person, roles: roles, device: device };
 }
 
 function findActivePersonByEmail_(email) {
@@ -3997,7 +5862,19 @@ function appendRow_(name, obj) {
   var range = sheet.getRange(r, 1, 1, headers.length);
   range.setNumberFormat('@');
   range.setValues([headers.map(function (h) { return safeCell_(obj[h], cellMax_(name, h)); })]);
+  noteTestRow_(name, obj);
   return r;
+}
+
+/** runTests only: remember every row id appended while TEST_MODE is on, so cleanup deletes exactly those rows. */
+function noteTestRow_(name, obj) {
+  if (!TEST_MODE || !TEST_CREATED_ || !obj || obj.id === undefined || obj.id === null || obj.id === '') return;
+  (TEST_CREATED_[name] = TEST_CREATED_[name] || {})[String(obj.id)] = true;
+  TEST_REGISTRY_DIRTY_ = true;
+}
+
+function testCreated_(name, id) {
+  return !!(TEST_CREATED_ && TEST_CREATED_[name] && TEST_CREATED_[name][id] === true);
 }
 
 /** Cell cap for one column: CELL_MAX override, or undefined (= safeCell_'s default 2000). */
@@ -4016,27 +5893,52 @@ function appendRows_(name, objs) {
   var range = sheet.getRange(first, 1, objs.length, headers.length);
   range.setNumberFormat('@');
   range.setValues(objs.map(function (o) { return headers.map(function (h) { return safeCell_(o[h], cellMax_(name, h)); }); }));
+  objs.forEach(function (o) { noteTestRow_(name, o); });
 }
 
-/** Writes patch fields onto an existing row (and mirrors them on the in-memory row object). */
+/**
+ * Writes patch fields onto an existing row (and mirrors them on the in-memory row object). Security batch 1 (L1): the
+ * whole row (every TABS column) is written in ONE setValues call instead of one call per cell; every value, patched or
+ * not, still goes through safeCell_. Columns right of TABS[name] are never touched. Call inside the lock, with a row
+ * read in that same lock (unchanged columns are written back from the in-memory row).
+ */
 function updateRow_(table, row, patch) {
   Object.keys(patch).forEach(function (k) {
-    var col = table.headers.indexOf(k);
-    if (col === -1) throw new Error('updateRow_: unknown column ' + k);
-    var val = safeCell_(patch[k], cellMax_(table.name, k));
-    table.sheet.getRange(row._row, col + 1).setNumberFormat('@').setValue(val);
-    row[k] = val;
+    if (table.headers.indexOf(k) === -1) throw new Error('updateRow_: unknown column ' + k);
+  });
+  var values = table.headers.map(function (h) {
+    var v = Object.prototype.hasOwnProperty.call(patch, h) ? patch[h] : row[h];
+    var val = safeCell_(v, cellMax_(table.name, h));
+    row[h] = val;
+    return val;
+  });
+  table.sheet.getRange(row._row, 1, 1, table.headers.length).setNumberFormat('@').setValues([values]);
+}
+
+/**
+ * Deletes Codes rows older than CODE_KEEP_MS (24 h) in batches (deleteWhere_: one deleteRows per contiguous run,
+ * bottom-up, with the spare-row guard under the frozen header). Call inside the lock. In TEST_MODE only this run's
+ * own test rows are ever pruned (the test clock runs ahead, which would otherwise make real rows look old).
+ */
+function pruneCodes_(nowMs) {
+  return deleteWhere_('Codes', function (r) {
+    if (TEST_MODE && !testCreated_('Codes', r.id)) return false;
+    var created = parseMs_(r.createdAt);
+    return !!created && nowMs - created > CODE_KEEP_MS;
   });
 }
 
-/** Deletes Codes rows older than 1 hour (bottom-up so row numbers stay valid). Call inside the lock. */
-function pruneCodes_(nowMs) {
-  var codes = readTable_('Codes');
-  for (var i = codes.rows.length - 1; i >= 0; i--) {
-    var r = codes.rows[i];
-    var created = parseMs_(r.createdAt);
-    if (created && nowMs - created > CODE_PRUNE_AFTER_MS) codes.sheet.deleteRow(r._row);
-  }
+/**
+ * Deletes Devices rows that can never sign in again: signed out (revoked) or expired (by the longest lifetimes, so an
+ * elder's row is kept until its own expiresAt passes). Same batching and guard as pruneCodes_; runs on each sign-in.
+ * In TEST_MODE only this run's own test rows.
+ */
+function pruneDevices_(nowMs) {
+  return deleteWhere_('Devices', function (r) {
+    if (!r.id) return false;
+    if (TEST_MODE && !testCreated_('Devices', r.id)) return false;
+    return bool_(r.revoked) || deviceExpired_(r, nowMs);
+  });
 }
 
 function withLock_(fn) {
@@ -4119,39 +6021,93 @@ function sendEmail_(to, subject, body, opts) {
 /* ------------------------------------------------------------------ */
 
 var TEST_PREFIX = '__test__';
+var TEST_REGISTRY_KEY = 'th_test_registry';      // CacheService: ids this run created (for cleanup after a crash)
+var ALLOW_TESTS_PROP = 'ALLOW_TESTS';            // Script Property; runTests runs only when it is "true"
+
+/**
+ * Run from the editor (Run › runTests) during a test round only. It writes __test__ rows to the live Sheet and holds the
+ * script lock for the whole run (live calls wait or get "busy"), so it refuses to run unless the Script Property
+ * ALLOW_TESTS is "true" (security batch 1). Cleanup deletes exactly the rows this run created (by id), never a
+ * name/prefix sweep.
+ */
+function testsAllowed_(v) {
+  return String(v == null ? '' : v).trim().toLowerCase() === 'true';
+}
 
 function runTests() {
+  if (!testsAllowed_(PropertiesService.getScriptProperties().getProperty(ALLOW_TESTS_PROP))) {
+    throw new Error('runTests is switched off on this deployment (it writes test rows to the live Sheet). To run it for ' +
+      'a test round: Project Settings (gear icon) › Script properties › Add script property › Property: ' +
+      ALLOW_TESTS_PROP + ', Value: true › Save, then Run › runTests. When you are done, delete the ' + ALLOW_TESTS_PROP +
+      ' property again (or set it to false).');
+  }
   authSalt_(); // fail early if initHub has not run
   Object.keys(LAZY_TABS).forEach(function (name) {
     if (!ensureTab_(name)) throw new Error('runTests: busy creating tab ' + name + ', try again.');
   });
   Object.keys(TABS).forEach(getSheet_);
 
-  // Speed fix (Dec 10, 2026): hold the real script lock ONCE for the whole run. While TEST_MODE is on, the per-call
-  // lock and flush wrappers are no-ops (scriptLock_ / flush_), and the app's live calls simply wait or get "busy".
+  // Hold the real script lock ONCE for the whole run (it can't be smaller: test rows are added and deleted, which moves
+  // row numbers under any live write). While TEST_MODE is on, the per-call lock and flush wrappers are no-ops
+  // (scriptLock_ / flush_), and the app's live calls simply wait or get "busy".
   var runLock = LockService.getScriptLock();
   if (!runLock.tryLock(30000)) throw new Error('runTests: the hub is busy right now; try again in a minute.');
 
+  var results = [];
+  try {
+    // A run that was cut off (e.g. the 6-minute limit) leaves its id list in the cache: delete exactly those rows.
+    var leftover = loadTestRegistry_();
+    if (leftover) {
+      TEST_MODE = true;
+      cleanupTestData_(leftover);
+      clearTestRegistry_();
+      Logger.log('runTests: removed the rows left by an interrupted earlier run.');
+    }
+    var stray = readTable_('People').rows.filter(function (r) { return isTestPerson_(r); }).length;
+    if (stray) {
+      throw new Error('runTests: the People tab already has ' + stray + ' __test__ row(s) from an earlier run that was ' +
+        'cut off more than 6 hours ago. Delete those rows (and their Devices / Codes / Log rows) by hand, then run again.');
+    }
+  } catch (preErr) {
+    TEST_MODE = false;
+    try { SpreadsheetApp.flush(); } finally { runLock.releaseLock(); }
+    throw preErr;
+  }
+
   TEST_MODE = true;
+  TEST_ALLOW_RESERVED_ = true;
+  TEST_CACHE_ = {};
+  TEST_CREATED_ = {};
+  TEST_REGISTRY_DIRTY_ = false;
   sentEmails = [];
   TEST_CLOCK_OFFSET_MS = 0;
-  var results = [];
+  var savedGlobalMax = CODE_GLOBAL_MAX;
+  var savedPlaceMax = CG_PLACE_MAX_PER_HOUR;
+  var savedJcArea = JC_AREA_ROLES;      // the Journey "widening later" check swaps these for a moment
+  var savedJcCaps = JC_CAPS;
 
   // Each result is logged as soon as it is known, so progress shows in the execution log while the suite runs.
+  // The id registry is saved to the cache as the run goes, so an interrupted run can still be cleaned up next time.
   function check(name, cond, detail) {
     var r = { name: name, pass: !!cond, detail: cond ? '' : JSON.stringify(detail) };
     results.push(r);
     Logger.log((r.pass ? 'PASS  ' : 'FAIL  ') + r.name + (r.pass ? '' : '  ' + r.detail));
+    saveTestRegistry_();
   }
   function advance(ms) { TEST_CLOCK_OFFSET_MS += ms; }
   function lastCodeFor(email) {
+    // Newest sign-in code email to that address (the "New sign-in" notice that follows a sign-in is skipped).
     for (var i = sentEmails.length - 1; i >= 0; i--) {
-      if (sentEmails[i].to === email) {
+      if (sentEmails[i].to === email && / code$/.test(sentEmails[i].subject)) {
         var m = /code: (\d{6})/.exec(sentEmails[i].body);
         return m ? m[1] : null;
       }
     }
     return null;
+  }
+  function shape(r) { return r.ok ? 'ok' : r.error + ': ' + r.message; }
+  function noticesTo(email) {
+    return sentEmails.filter(function (m) { return m.to === email && m.subject.indexOf('New sign-in to ') === 0; });
   }
   function wrong(code) { return ('000000' + ((Number(code) + 1) % 1000000)).slice(-6); }
   function signIn(email) {
@@ -4167,15 +6123,22 @@ function runTests() {
   var emailC = TEST_PREFIX + 'elder.c@example.test';
   var emailD = TEST_PREFIX + 'member.d@example.test';
   var emailNobody = TEST_PREFIX + 'nobody@example.test';
+  var emailNobody2 = TEST_PREFIX + 'nobody.two@example.test';
+  var emailDay = TEST_PREFIX + 'member.day@example.test';
+  var emailLife = TEST_PREFIX + 'elder.life@example.test';
 
   try {
-    cleanupTestData_();
     var now = isoNow_();
+    check('runTests guard: only ALLOW_TESTS = "true" switches the suite on',
+      testsAllowed_('true') && testsAllowed_(' TRUE ') && !testsAllowed_('') && !testsAllowed_(null) &&
+      !testsAllowed_('yes') && !testsAllowed_('false'));
     [
       { id: TEST_PREFIX + 'pA', name: TEST_PREFIX + 'Member A', email: emailA, roles: '' },
       { id: TEST_PREFIX + 'pB', name: TEST_PREFIX + 'Member B', email: emailB, roles: 'design' },
       { id: TEST_PREFIX + 'pC', name: TEST_PREFIX + 'Elder C', email: emailC, roles: 'elder' },
-      { id: TEST_PREFIX + 'pD', name: TEST_PREFIX + 'Member D', email: emailD, roles: '' }
+      { id: TEST_PREFIX + 'pD', name: TEST_PREFIX + 'Member D', email: emailD, roles: '' },
+      { id: TEST_PREFIX + 'pDay', name: TEST_PREFIX + 'Member Day', email: emailDay, roles: '' },
+      { id: TEST_PREFIX + 'pLife', name: TEST_PREFIX + 'Elder Life', email: emailLife, roles: 'elder' }
     ].forEach(function (p) {
       p.active = true; p.assignmentEmails = true; p.createdAt = now; p.updatedAt = now;
       appendRow_('People', p);
@@ -4195,6 +6158,16 @@ function runTests() {
     var rn = requestCode_({ email: emailNobody });
     check('unknown email gets identical generic reply', rn.ok && rn.message === GENERIC_CODE_MESSAGE, rn);
     check('unknown email sends nothing', sentEmails.length === before);
+    // Security batch 1 (H3): no Codes row for an unknown email; its limits and code tries still answer like a known one.
+    var hashNobody = hmac_('email:' + emailNobody);
+    check('unknown email writes no Codes row',
+      !readTable_('Codes').rows.some(function (r) { return r.emailHash === hashNobody; }));
+    var rnCool = requestCode_({ email: emailNobody });
+    check('unknown email: resend within 60 s rate-limited with the same reply as a known email',
+      shape(rnCool) === 'rate-limited: Please wait a minute before asking for another code.', rnCool);
+    var vn = verifyCode_({ email: emailNobody, code: '123456' });
+    check('unknown email: a code try answers like a wrong code (invalid-code, triesLeft 4)',
+      !vn.ok && vn.error === 'invalid-code' && vn.triesLeft === 4, vn);
     advance(CODE_RESEND_COOLDOWN_MS + 1000);
 
     // 1. Wrong code.
@@ -4233,6 +6206,56 @@ function runTests() {
     check('codes 1-3 accepted', rl[0].ok && rl[1].ok && rl[2].ok, rl);
     check('4th code in an hour rate-limited', !rl[3].ok && rl[3].error === 'rate-limited', rl[3]);
 
+    // Security batch 1 (H3): daily cap (10 per email per 24 h), and a known and an unknown email get the very same
+    // answers request by request (4 tries an hour for 4 hours: 3 + 3 + 3 + 1 accepted, then "today").
+    var seqKnown = [];
+    var seqUnknown = [];
+    for (var hr = 0; hr < 4; hr++) {
+      for (var k2 = 0; k2 < 4; k2++) {
+        seqKnown.push(shape(requestCode_({ email: emailDay })));
+        seqUnknown.push(shape(requestCode_({ email: emailNobody2 })));
+        advance(CODE_RESEND_COOLDOWN_MS + 1000);
+      }
+      advance(CODE_HOUR_MS);
+    }
+    var okCount = seqKnown.filter(function (s) { return s === 'ok'; }).length;
+    check('daily cap: 10 codes per email per 24 hours, then rate-limited ("today")',
+      okCount === CODE_MAX_PER_DAY && seqKnown[13] === 'rate-limited: Too many codes requested today. Please try again tomorrow.',
+      seqKnown);
+    check('known and unknown emails get identical answers for the whole sequence',
+      seqKnown.join('|') === seqUnknown.join('|'), { known: seqKnown, unknown: seqUnknown });
+    check('daily-cap Codes rows kept for 24 h (not pruned at 1 h)',
+      readTable_('Codes').rows.filter(function (r) { return r.emailHash === hmac_('email:' + emailDay); }).length === CODE_MAX_PER_DAY);
+
+    // Global cap across all emails (lowered to 2 for the check; the live value is CODE_GLOBAL_MAX = 60 per 10 minutes).
+    advance(CODE_GLOBAL_WINDOW_MS + 60000);
+    CODE_GLOBAL_MAX = 2;
+    var g1 = requestCode_({ email: emailA });
+    var g2 = requestCode_({ email: TEST_PREFIX + 'nobody.three@example.test' });
+    var g3 = requestCode_({ email: emailC });
+    var g4 = requestCode_({ email: TEST_PREFIX + 'nobody.four@example.test' });
+    CODE_GLOBAL_MAX = savedGlobalMax;
+    var busyMsg = 'rate-limited: Sign-in is very busy right now. Please try again in a few minutes.';
+    check('global cap: codes across all emails are capped per 10 minutes (known and unknown alike)',
+      g1.ok && g2.ok && shape(g3) === busyMsg && shape(g4) === busyMsg && g3.retryAfterSec >= 60, [g1, g2, g3, g4]);
+    advance(CODE_GLOBAL_WINDOW_MS + 60000);
+
+    // Batched prune: test Codes rows older than 24 h go in one pass; newer ones stay.
+    var oldIso = new Date(nowMs_() - CODE_KEEP_MS - 60000).toISOString();
+    var pruneIds = [Utilities.getUuid(), Utilities.getUuid(), Utilities.getUuid()];
+    appendRows_('Codes', pruneIds.map(function (id) {
+      return { id: id, emailHash: hmac_('email:' + emailNobody), codeHash: 'x', salt: 'x', createdAt: oldIso,
+        expiresAt: oldIso, tries: 0, usedAt: oldIso };
+    }));
+    var keepId = Utilities.getUuid();
+    appendRow_('Codes', { id: keepId, emailHash: hmac_('email:' + emailNobody), codeHash: 'x', salt: 'x', createdAt: isoNow_(),
+      expiresAt: isoNow_(), tries: 0, usedAt: isoNow_() });
+    var pruned = pruneCodes_(nowMs_());
+    var codeIdsAfter = readTable_('Codes').rows.map(function (r) { return r.id; });
+    check('pruneCodes_ deletes rows older than 24 h in a batch and keeps newer ones',
+      pruned >= 3 && pruneIds.every(function (id) { return codeIdsAfter.indexOf(id) === -1; }) && codeIdsAfter.indexOf(keepId) !== -1,
+      pruned);
+
     // 5. Prior code invalidated on resend.
     requestCode_({ email: emailB });
     var codeB1 = lastCodeFor(emailB);
@@ -4254,6 +6277,15 @@ function runTests() {
     check('code is one use only', !rReuse.ok, rReuse);
     var devB = readTable_('Devices').rows.filter(function (r) { return r.personId === TEST_PREFIX + 'pB'; })[0];
     check('only tokenHash stored', devB && devB.tokenHash !== rNew.token && devB.tokenHash.length === 64, devB);
+    // Security batch 1 (L6): sign-in is logged (device id + label only) and the person gets a "New sign-in" email.
+    var inLogs = readTable_('Log').rows.filter(function (r) { return r.action === 'auth.signin' && devB && r.targetId === devB.id; });
+    check('auth.signin logged with the device id and label only (no code, token or email)',
+      inLogs.length === 1 && inLogs[0].targetType === 'device' && inLogs[0].affectedPersonId === TEST_PREFIX + 'pB' &&
+      inLogs[0].detail === 'label=' + TEST_PREFIX + 'phone', inLogs);
+    var nB = noticesTo(emailB);
+    check('new-device email: device label and time, no code or token',
+      nB.length === 1 && nB[0].body.indexOf('Device: ' + TEST_PREFIX + 'phone') !== -1 && nB[0].body.indexOf('When: ') !== -1 &&
+      nB[0].body.indexOf(codeB2) === -1 && nB[0].body.indexOf(rNew.token) === -1, nB);
     advance(CODE_RESEND_COOLDOWN_MS + 1000);
 
     // 6. Revoked token rejected.
@@ -4264,6 +6296,9 @@ function runTests() {
     var meB2 = me_({ token: tokB });
     check('signOut revokes server-side', so.ok, so);
     check('revoked token rejected', !meB2.ok && meB2.error === 'signed-out', meB2);
+    var outLogs = readTable_('Log').rows.filter(function (r) { return r.action === 'auth.signout' && devB && r.targetId === devB.id; });
+    check('auth.signout logged with the device id and label only',
+      outLogs.length === 1 && outLogs[0].detail === 'label=' + TEST_PREFIX + 'phone', outLogs);
 
     // 7. Deactivated user token rejected.
     var sc = signIn(emailC);
@@ -4284,6 +6319,48 @@ function runTests() {
     var meExp = me_({ token: sa.verify.token });
     check('token past 90-day sliding window rejected', sa.verify.ok && !meExp.ok && meExp.error === 'signed-out', meExp);
 
+    // Security batch 1 (L6): elder devices 30-day sliding / 90-day absolute; non-elders keep 90 / 180.
+    TEST_MAIL_QUOTA = QUOTA_WARN_BELOW - 1;
+    var sLife = signIn(emailLife);
+    TEST_MAIL_QUOTA = 1500;
+    check('new-device email skipped when the daily quota is low (the sign-in code itself still sent)',
+      sLife.verify.ok && noticesTo(emailLife).length === 0 && !!lastCodeFor(emailLife), noticesTo(emailLife));
+    var sMem = signIn(emailA);
+    var devOf = function (pid) {
+      return readTable_('Devices').rows.filter(function (d) { return d.personId === pid; })
+        .sort(function (a, b) { return parseMs_(b.createdAt) - parseMs_(a.createdAt); })[0] || {};
+    };
+    var lifeDev = devOf(TEST_PREFIX + 'pLife');
+    var memDev = devOf(TEST_PREFIX + 'pA');
+    var spanDays = function (d) { return Math.round((parseMs_(d.expiresAt) - parseMs_(d.createdAt)) / DAY_MS); };
+    check('new device expiresAt: elder +30 days, non-elder +90 days', spanDays(lifeDev) === 30 && spanDays(memDev) === 90,
+      [spanDays(lifeDev), spanDays(memDev)]);
+    advance(31 * DAY_MS);
+    check('elder token idle past 30 days rejected; non-elder token still fine at 31 days',
+      me_({ token: sLife.verify.token }).error === 'signed-out' && me_({ token: sMem.verify.token }).ok);
+    var sLife2 = signIn(emailLife);
+    check('expired elder device row pruned on the next sign-in', !findById_(readTable_('Devices').rows, lifeDev.id));
+    var lifeOk = [];
+    for (var w = 0; w < 4; w++) { advance(20 * DAY_MS); lifeOk.push(me_({ token: sLife2.verify.token }).ok); }
+    advance(11 * DAY_MS);
+    var lifeEnd = me_({ token: sLife2.verify.token });
+    check('elder token used regularly still ends at 90 days (absolute)',
+      lifeOk.every(Boolean) && lifeEnd.error === 'signed-out', [lifeOk, lifeEnd]);
+    // L2: a device signed out between authenticate's lock-free read and its daily touch → signed-out, not a session.
+    var sTouch = signIn(emailA);
+    advance(TOKEN_TOUCH_MS + 60000);
+    TEST_AUTH_BEFORE_TOUCH_ = function (dev) {
+      var dt = readTable_('Devices');
+      var drow = findById_(dt.rows, dev.id);
+      if (drow) updateRow_(dt, drow, { revoked: true });
+    };
+    var meRace = me_({ token: sTouch.verify.token });
+    TEST_AUTH_BEFORE_TOUCH_ = null;
+    check('authenticate: device revoked before the touch → signed-out (no fall-through)',
+      sTouch.verify.ok && meRace.error === 'signed-out', meRace);
+    var peopleL = readTable_('People');
+    updateRow_(peopleL, findById_(peopleL.rows, TEST_PREFIX + 'pLife'), { active: false });   // keep the elder count as before
+
     // 8. Formula-injection string escaped.
     var evil = ['=HYPERLINK("http://x","y")', '+1', '-1+1', '@SUM(A1)', ' \t=1+1'];
     check('safeCell_ prefixes formula starters',
@@ -4298,6 +6375,17 @@ function runTests() {
     check('formula-injection string stored as text', cell.getFormula() === '' && String(cell.getDisplayValue()).indexOf('=1+1') !== -1,
       { formula: cell.getFormula(), display: cell.getDisplayValue() });
     check('label sanitized to 60 chars', sanitizeLabel_(new Array(100).join('ab') + '\n<x>').length <= LABEL_MAX);
+    // Security batch 1 (L1): updateRow_ writes the whole row in one setValues, every value through safeCell_.
+    var injT = readTable_('People');
+    var injR = findById_(injT.rows, TEST_PREFIX + 'inj');
+    updateRow_(injT, injR, { name: '@SUM(A1)', roles: 'design' });
+    var injFresh = findById_(readTable_('People').rows, TEST_PREFIX + 'inj');
+    var injNameCell = getSheet_('People').getRange(injR._row, TABS.People.indexOf('name') + 1);
+    var injEmailCell = getSheet_('People').getRange(injR._row, TABS.People.indexOf('email') + 1);
+    check('updateRow_: one-row write keeps other columns, escapes formulas in patched and unpatched cells',
+      injFresh.roles === 'design' && injFresh.email === TEST_PREFIX + 'inj@example.test' && injFresh.active === 'FALSE' &&
+      injNameCell.getFormula() === '' && String(injNameCell.getDisplayValue()).indexOf('@SUM(A1)') !== -1 &&
+      injEmailCell.getFormula() === '' && injR.name === "'@SUM(A1)", injFresh);
 
     /* ---------------- Step 2: Home, preferences, People and roles ---------------- */
     // The last-elder guard only counts __test__ people while TEST_MODE is on (see otherActiveElders_).
@@ -4547,13 +6635,34 @@ function runTests() {
     var devN1 = readTable_('Devices').rows.filter(function (d) { return d.personId === n1Id && !bool_(d.revoked); })[0];
     var rv = devN1 ? revokeDevice_({ token: tokP1, deviceId: devN1.id }) : { ok: false, error: 'no device' };
     check('revokeDevice signs that device out', !!tokN1 && rv.ok && rv.device.revoked === true && me_({ token: tokN1 }).error === 'signed-out', rv);
-    var rvLogs = devN1 ? readTable_('Log').rows.filter(function (r) { return r.targetId === devN1.id; }) : [];
+    // (Security batch 1: the device's auth.signin row has the same targetId, so filter on the action.)
+    var rvLogs = devN1 ? readTable_('Log').rows.filter(function (r) { return r.targetId === devN1.id && r.action === 'device.revoke'; }) : [];
     check('revokeDevice logged as targetType device', rvLogs.length === 1 && rvLogs[0].targetType === 'device' &&
       rvLogs[0].affectedPersonId === n1Id, rvLogs);
     check('revokeDevice on unknown id → not-found', revokeDevice_({ token: tokP1, deviceId: TEST_PREFIX + 'ghost' }).error === 'not-found');
 
+    // Security batch 1 (L6): self-service devices. N1 has the calendar role only (not an elder).
+    var tokN1b = signIn(emailN1).verify.token;
+    check('revoked device rows are pruned on the next sign-in', !!devN1 && !findById_(readTable_('Devices').rows, devN1.id));
+    var tokN1c = signIn(emailN1).verify.token;
+    var myDev = listMyDevices_({ token: tokN1b });
+    var otherN1 = myDev.ok ? myDev.devices.filter(function (x) { return !x.current; })[0] : null;
+    check('listMyDevices: own live devices only, this device first, no token hashes',
+      myDev.ok && myDev.devices.length === 2 && myDev.devices[0].current === true && !!otherN1 &&
+      JSON.stringify(myDev).indexOf('tokenHash') === -1 && myDev.devices.every(function (x) { return !x.revoked; }), myDev);
+    check('listMyDevices without a valid token → signed-out', listMyDevices_({ token: 'nope' }).error === 'signed-out');
+    var p1Dev = devOf(pP1);
+    var rvOther = revokeDevice_({ token: tokN1b, deviceId: p1Dev.id });
+    check('non-elder cannot sign out someone else\'s device (forbidden, same as an unknown id)',
+      rvOther.error === 'forbidden' && me_({ token: tokP1 }).ok &&
+      revokeDevice_({ token: tokN1b, deviceId: TEST_PREFIX + 'ghost' }).error === 'forbidden', rvOther);
+    var rvOwn = otherN1 ? revokeDevice_({ token: tokN1b, deviceId: otherN1.id }) : { ok: false };
+    check('anyone can sign out their own other device from Me',
+      rvOwn.ok && rvOwn.signedOutSelf === false && me_({ token: tokN1c }).error === 'signed-out' && me_({ token: tokN1b }).ok, rvOwn);
+
     /* ---------------- Part 4: Projects invitation-only, Design requests, Calendar ---------------- */
-    var pG = TEST_PREFIX + 'pG', pDs = TEST_PREFIX + 'pDs', pDs2 = TEST_PREFIX + 'pDs2';
+    var pG = TEST_PREFIX + 'pG', pDs = TEST_PREFIX + 'pDs', pDs2 = TEST_PREFIX + 'pDs2', pDs3 = TEST_PREFIX + 'pDs3';
+    var emailDs3 = TEST_PREFIX + 'design.ds3@example.test';
     var pCal = TEST_PREFIX + 'pCal', pE = TEST_PREFIX + 'pE';
     var emailG = TEST_PREFIX + 'leader.g@example.test';
     var emailDs = TEST_PREFIX + 'design.ds@example.test';
@@ -4565,6 +6674,7 @@ function runTests() {
       { id: pG, name: TEST_PREFIX + 'Leader G', email: emailG, roles: 'group_leader' },
       { id: pDs, name: TEST_PREFIX + 'Design Ds', email: emailDs, roles: 'design' },
       { id: pDs2, name: TEST_PREFIX + 'Design Ds2', email: emailDs2, roles: 'design' },
+      { id: pDs3, name: TEST_PREFIX + 'Design Ds3', email: emailDs3, roles: 'design' },
       { id: pCal, name: TEST_PREFIX + 'Calendar Cal', email: emailCal, roles: 'calendar' },
       { id: pE, name: TEST_PREFIX + 'Elder E', email: emailE, roles: 'elder' }
     ].forEach(function (p) {
@@ -4576,6 +6686,7 @@ function runTests() {
     var tokG = sG.verify.token;
     var tokDs = signIn(emailDs).verify.token;
     var tokDs2 = signIn(emailDs2).verify.token;
+    var tokDs3 = signIn(emailDs3).verify.token;
     var tokCal = signIn(emailCal).verify.token;
     var tokE = signIn(emailE).verify.token;
     check('part 4 test people signed in', !!(tokG && tokDs && tokDs2 && tokCal && tokE));
@@ -4666,6 +6777,38 @@ function runTests() {
       dStatusBad.error === 'validation-error' && dNothing.error === 'validation-error', [dStatusBad, dNothing]);
     var dReopen = updateDesignStatus_({ token: tokE, id: dId, status: 'open', assigneeId: '' });
     check('elder can change status and unassign', dReopen.ok && dReopen.request.status === 'open' && dReopen.request.assigneeId === '', dReopen);
+
+    // Security batch 1 (M2): outsiders (design, not requester / assignee / elder) may only take open + unassigned requests.
+    var dM = saveDesignRequest_({ token: tokDs, title: TEST_PREFIX + 'Poster' });
+    var dmId = dM.ok ? dM.request.id : TEST_PREFIX + 'missing';
+    var dmTake = updateDesignStatus_({ token: tokDs2, id: dmId, take: true });
+    var dmGrab = [
+      updateDesignStatus_({ token: tokDs3, id: dmId, take: true }),
+      updateDesignStatus_({ token: tokDs3, id: dmId, assigneeId: pDs3 }),
+      updateDesignStatus_({ token: tokDs3, id: dmId, assigneeId: '' }),
+      updateDesignStatus_({ token: tokDs3, id: dmId, status: 'done' })
+    ];
+    var dmRow = findById_(readTable_('DesignRequests').rows, dmId) || {};
+    check('outsider cannot take, reassign, unassign or change status of a request someone has (forbidden; row unchanged)',
+      dmTake.ok && dmGrab.every(function (r) { return r.error === 'forbidden'; }) && dmRow.assigneeId === pDs2 &&
+      dmRow.status === 'taken', dmGrab);
+    var dmReq = updateDesignStatus_({ token: tokDs, id: dmId, assigneeId: pDs3 });          // requester reassigns
+    var dmAsg = updateDesignStatus_({ token: tokDs3, id: dmId, assigneeId: pDs2 });         // current assignee hands on
+    check('requester and current assignee may reassign',
+      dmReq.ok && dmReq.request.assigneeId === pDs3 && dmAsg.ok && dmAsg.request.assigneeId === pDs2, [dmReq, dmAsg]);
+    var dmOpenAssigned = updateDesignStatus_({ token: tokE, id: dmId, status: 'open' });     // open but still assigned
+    var dmTake2 = updateDesignStatus_({ token: tokDs3, id: dmId, take: true });
+    var dmDone = updateDesignStatus_({ token: tokE, id: dmId, status: 'done', assigneeId: '' });   // unassigned but done
+    var dmTake3 = updateDesignStatus_({ token: tokDs3, id: dmId, take: true });
+    var dmReopen = updateDesignStatus_({ token: tokE, id: dmId, status: 'open' });             // open and unassigned
+    var dmTake4 = updateDesignStatus_({ token: tokDs3, id: dmId, take: true });
+    check('outsider take needs open AND unassigned (assigned-but-open and unassigned-but-done refused)',
+      dmOpenAssigned.ok && dmTake2.error === 'forbidden' && dmDone.ok && dmTake3.error === 'forbidden' &&
+      dmReopen.ok && dmTake4.ok && dmTake4.request.assigneeId === pDs3 && dmTake4.request.status === 'taken',
+      [dmTake2, dmTake3, dmTake4]);
+    deleteDesignRequest_({ token: tokE, id: dmId });
+    var dHttp = saveDesignRequest_({ token: tokDs, title: TEST_PREFIX + 'x', fileLinks: 'http://example.org/plain' });
+    check('design links must be https:// (plain http refused)', dHttp.error === 'validation-error' && dHttp.field === 'fileLinks', dHttp);
 
     // List.
     var dList = listDesignRequests_({ token: tokE });
@@ -5121,11 +7264,15 @@ function runTests() {
     check('archived project: elders can still open it (to restore), others cannot; its tasks are frozen',
       getProject_({ token: tok3E, id: p1 }).ok && getProject_({ token: tok3A, id: p1 }).error === 'forbidden' &&
       saveTask_({ token: tok3E, projectId: p1, title: TEST_PREFIX + 'x' }).error === 'validation-error');
+    var delArch = deleteTask_({ token: tok3E, id: t2 });
+    check('archived project: deleteTask is frozen too (validation-error, task not deleted)',
+      delArch.error === 'validation-error' && !taskRow(t2).deletedAt, delArch);
 
     /* ---------------- Part 2: Community Groups ---------------- */
     // Live Cg* rows may exist (after the real import): every check below is relative to __test__ rows only.
     var cE1 = TEST_PREFIX + 'cgE1', cE2 = TEST_PREFIX + 'cgE2', cE3 = TEST_PREFIX + 'cgE3', cL1 = TEST_PREFIX + 'cgL1';
     var cL2 = TEST_PREFIX + 'cgL2', cGL0 = TEST_PREFIX + 'cgGL0', cNo = TEST_PREFIX + 'cgNo', cOff = TEST_PREFIX + 'cgOff';
+    var cM = TEST_PREFIX + 'cgM';                                                                     // plain member of G1
     var cgEmail = function (n) { return TEST_PREFIX + 'cg.' + n + '@example.test'; };
     var nowCg = isoNow_();
     [
@@ -5136,6 +7283,7 @@ function runTests() {
       { id: cL2, name: TEST_PREFIX + 'CG Support Two', email: cgEmail('l2'), roles: 'group_leader' }, // support in G2
       { id: cGL0, name: TEST_PREFIX + 'CG Leader Zero', email: cgEmail('gl0'), roles: 'design' },     // gets group_leader below
       { id: cNo, name: TEST_PREFIX + 'CG No Role', email: cgEmail('none'), roles: '' },
+      { id: cM, name: TEST_PREFIX + 'CG Member', email: cgEmail('m1'), roles: 'group_leader' },       // team role member in G1
       { id: cOff, name: TEST_PREFIX + 'CG Inactive', email: cgEmail('off'), roles: 'group_leader', active: false }
     ].forEach(function (p) {
       if (p.active === undefined) p.active = true;
@@ -5149,7 +7297,8 @@ function runTests() {
     var tkL2 = signIn(cgEmail('l2')).verify.token;
     var tkGL0 = signIn(cgEmail('gl0')).verify.token;
     var tkNo = signIn(cgEmail('none')).verify.token;
-    check('cg: test people signed in', !!(tkE1 && tkE2 && tkE3 && tkL1 && tkL2 && tkGL0 && tkNo));
+    var tkM = signIn(cgEmail('m1')).verify.token;
+    check('cg: test people signed in', !!(tkE1 && tkE2 && tkE3 && tkL1 && tkL2 && tkGL0 && tkNo && tkM));
     var cgMemberRowsFor = function (pid) {
       return readTable_('CgMembers').rows.filter(function (m) { return m.personId === pid; }).length;
     };
@@ -5228,9 +7377,11 @@ function runTests() {
     var mL2 = cgSaveMember_({ token: tkE1, groupId: g2, personId: cL2, teamRole: 'support' });
     var mE3 = cgSaveMember_({ token: tkE1, groupId: g3, personId: cE3, teamRole: 'member' });
     var mNo = cgSaveMember_({ token: tkE1, groupId: g3, personId: cNo, teamRole: 'connector' });
+    var mM = cgSaveMember_({ token: tkE1, groupId: g1, personId: cM, teamRole: 'member' });
     check('cg: elder assigns leaders / support / plain members',
-      mL1.ok && mE2.ok && mL2.ok && mE3.ok && mNo.ok && mL1.member.teamRole === 'leader' && mL2.member.teamRole === 'support' &&
-      mE3.member.teamRole === 'member', [mL1, mE2, mL2, mE3]);
+      mL1.ok && mE2.ok && mL2.ok && mE3.ok && mNo.ok && mM.ok && mL1.member.teamRole === 'leader' &&
+      mL2.member.teamRole === 'support' && mE3.member.teamRole === 'member' && mM.member.teamRole === 'member',
+      [mL1, mE2, mL2, mE3, mM]);
     check('cg: assigning someone without an area role says so (and changes no roles)',
       mNo.ok && mNo.hasAreaRole === false && mL1.hasAreaRole === true &&
       parseRoles_(findById_(readTable_('People').rows, cNo).roles).length === 0);
@@ -5281,82 +7432,42 @@ function runTests() {
     check('cg: support cannot edit group details; leaders cannot edit other groups',
       cgSaveGroup_({ token: tkL2, id: g2, name: TEST_PREFIX + 'South', meets: 'x', area: '' }).error === 'forbidden' &&
       cgSaveGroup_({ token: tkL1, id: g2, name: TEST_PREFIX + 'South', meets: 'x', area: '' }).error === 'forbidden');
+    // Security batch 1 (L4): existence and permission come before the name check (no learning other groups' names).
+    var clashOther = cgSaveGroup_({ token: tkL1, id: g2, name: TEST_PREFIX + 'North', meets: '', area: '' });
+    var clashGhost = cgSaveGroup_({ token: tkE1, id: TEST_PREFIX + 'nogroup', name: TEST_PREFIX + 'North', meets: '', area: '' });
+    check('cg: cgSaveGroup checks the group and the permission before the name (forbidden / not-found, not "name taken")',
+      clashOther.error === 'forbidden' && clashGhost.error === 'not-found', [clashOther, clashGhost]);
 
-    // Families: picker (no contact details), place, status, remove, one group at a time. Fixture via the import.
-    TEST_CG_SOURCE = [
-      { name: 'groups', values: [['id', 'name', 'meets', 'area', 'order', 'color'],
-        [TEST_PREFIX + 'og1', TEST_PREFIX + 'Old North', 'Fri 7pm', 'Old area', 1, 'blue'],
-        [TEST_PREFIX + 'og2', TEST_PREFIX + 'Old South', 'Sat 9am', '', 2, 'red']] },
-      { name: 'Leaders', values: [['id', 'name', 'groupId', 'teamRole', 'isAdmin', 'code'],
-        [TEST_PREFIX + 'ol1', TEST_PREFIX + 'Old Leader', TEST_PREFIX + 'og1', 'leader', false, '123456'],
-        [TEST_PREFIX + 'ol2', TEST_PREFIX + 'Old Admin', TEST_PREFIX + 'og2', 'leader', true, '654321'],
-        [TEST_PREFIX + 'ol3', TEST_PREFIX + 'Old Owner', '', '', true, '111111']] },
-      { name: 'pool', values: [['id', 'data'],
-        [TEST_PREFIX + 'oh1', JSON.stringify({ kind: 'family', last: TEST_PREFIX + 'Rivera', people: [
-          { name: TEST_PREFIX + 'Ana Rivera', phone: '555-0100', email: 'ana@example.test' },
-          { name: TEST_PREFIX + 'Leo Rivera', kid: true, age: '7' }] })],
-        [TEST_PREFIX + 'oh2', JSON.stringify({ kind: 'person', status: 'visitor', people: [{ name: TEST_PREFIX + 'Sam Park' }] })],
-        [TEST_PREFIX + 'oh3', JSON.stringify({ kind: 'person', people: [{ name: TEST_PREFIX + 'Jo Kim' }] })]] },
-      { name: 'placements', values: [['id', 'groupId', 'status', 'by', 'at'],
-        [TEST_PREFIX + 'oh1', TEST_PREFIX + 'og1', 'committed', TEST_PREFIX + 'ol1', '2026-11-01T12:00:00.000Z']] },
-      { name: 'guests', values: [['id', 'groupId', 'name', 'contact', 'sunday', 'usher', 'status', 'by'],
-        [TEST_PREFIX + 'ou1', TEST_PREFIX + 'og1', TEST_PREFIX + 'Old Guest', 'text only', '2026-11-29', 'Pat', 'new', TEST_PREFIX + 'ol1']] },
-      { name: 'materials', values: [['id', 'title', 'note', 'url', 'assetId', 'featured'],
-        [TEST_PREFIX + 'om1', TEST_PREFIX + 'Leader guide', 'PDF', 'https://example.test/guide', '', true],
-        [TEST_PREFIX + 'om2', TEST_PREFIX + 'Uploaded slides', '', '', 'asset123', false]] },
-      { name: 'lessons', values: [['id', 'title', 'sub', 'body', 'order', 'minutes', 'quiz'],
-        [TEST_PREFIX + 'olsn1', TEST_PREFIX + 'Why groups', 'Start here', '## Why\nBecause.', 1, 10, '[{"q":"?"}]']] },
-      { name: 'progress', values: [['id', 'leaderId', 'lessonId'], [TEST_PREFIX + 'opr1', TEST_PREFIX + 'ol1', TEST_PREFIX + 'olsn1']] },
-      { name: 'Unrelated', values: [['a', 'b'], ['1', '2']] }
-    ];
-    var membersBeforeImport = readTable_('CgMembers').rows.length;
-    var peopleBeforeImport = readTable_('People').rows.length;
-    var imp1 = importCommunityGroups();
-    var tGroups = readTable_('CgGroups').rows.filter(function (r) { return String(r.legacyId).indexOf(TEST_PREFIX) === 0; });
-    var oldNorth = tGroups.filter(function (r) { return r.legacyId === TEST_PREFIX + 'og1'; })[0];
-    var tHh = readTable_('CgHouseholds').rows.filter(function (r) { return String(r.legacyId).indexOf(TEST_PREFIX) === 0; });
-    var tHp = readTable_('CgHouseholdPeople').rows.filter(function (r) { return String(r.legacyId).indexOf(TEST_PREFIX) === 0; });
-    var tPl = readTable_('CgPlacements').rows.filter(function (r) { return String(r.legacyId).indexOf(TEST_PREFIX) === 0; });
-    var tGu = readTable_('CgGuests').rows.filter(function (r) { return String(r.legacyId).indexOf(TEST_PREFIX) === 0; });
-    var tGd = readTable_('CgGuide').rows.filter(function (r) { return String(r.legacyId).indexOf('material:' + TEST_PREFIX) === 0 ||
-      String(r.legacyId).indexOf('lesson:' + TEST_PREFIX) === 0; });
-    var tLL = readTable_('CgLegacyLeaders').rows.filter(function (r) { return String(r.legacyId).indexOf(TEST_PREFIX) === 0; });
-    check('cg import: groups, families, people, placements, guests, materials mapped',
-      imp1.ok && tGroups.length === 2 && oldNorth && oldNorth.meets === 'Fri 7pm' && tHh.length === 3 && tHp.length === 4 &&
-      tPl.length === 1 && tPl[0].status === 'committed' && tPl[0].groupId === oldNorth.id && tPl[0].addedByName === TEST_PREFIX + 'Old Leader' &&
-      tGu.length === 1 && tGu[0].sunday === '2026-11-29' && tGu[0].groupId === oldNorth.id, imp1.lines);
-    check('cg import: never creates memberships or People from old leaders / admin flags; no codes copied',
-      readTable_('CgMembers').rows.length === membersBeforeImport && readTable_('People').rows.length === peopleBeforeImport &&
-      tLL.length === 3 && JSON.stringify(tLL).indexOf('123456') === -1 && JSON.stringify(tLL).indexOf('654321') === -1 &&
-      tLL.filter(function (r) { return r.legacyId === TEST_PREFIX + 'ol2'; })[0].note.indexOf('Ambiguous') === 0 &&
-      imp1.lines.some(function (l) { return /ATTENTION: 1 old leader/.test(l); }), tLL);
-    var tPage = tGd.filter(function (r) { return r.kind === 'page'; })[0];
-    var tUpl = tGd.filter(function (r) { return r.legacyId === 'material:' + TEST_PREFIX + 'om2'; })[0];
-    check('cg import: lesson text → read-only guide page (no quiz); uploaded file → link flagged for a Drive link',
-      tPage && tPage.title === TEST_PREFIX + 'Why groups' && tPage.subtitle === 'Start here' && tPage.body === '## Why\nBecause.' &&
-      JSON.stringify(tPage).indexOf('"q"') === -1 && tUpl && tUpl.url === '' &&
-      imp1.lines.some(function (l) { return /quiz set\(s\) were dropped/.test(l); }) &&
-      imp1.lines.some(function (l) { return /material\(s\) were uploaded files/.test(l); }), imp1.lines);
-    check('cg import: logs skipped columns and tabs',
-      imp1.lines.some(function (l) { return /old groups: unknown columns skipped: color/.test(l); }) &&
-      imp1.lines.some(function (l) { return /code \(old sign-in code\)/.test(l); }) &&
-      imp1.lines.some(function (l) { return /"Unrelated": not a Community Groups collection/.test(l); }), imp1.lines);
-    var imp2 = importCommunityGroups();
-    var c2 = imp2.counts || {};
-    check('cg import: re-run is idempotent (upsert by old id, nothing added twice)',
-      imp2.ok && c2.CgGroups.added === 0 && c2.CgHouseholds.added === 0 && c2.CgPlacements.added === 0 &&
-      c2.CgGuests.added === 0 && readTable_('CgGroups').rows.filter(function (r) {
-        return String(r.legacyId).indexOf(TEST_PREFIX) === 0; }).length === 2, imp2.lines);
-    // A group renamed in the hub is kept on re-import.
-    cgSaveGroup_({ token: tkE1, id: oldNorth.id, name: TEST_PREFIX + 'Old North Renamed', meets: 'Fri 7pm', area: 'Old area' });
-    TEST_CG_SOURCE[0].values[1][3] = 'Changed area';
-    var imp3 = importCommunityGroups();
-    check('cg import: rows edited in the hub are kept on re-run',
-      imp3.ok && imp3.counts.CgGroups.kept === 1 &&
-      findById_(readTable_('CgGroups').rows, oldNorth.id).name === TEST_PREFIX + 'Old North Renamed', imp3.lines);
+    // Families: picker (no contact details), place, status, remove, one group at a time. The church list (households)
+    // came from the one-time import, which is gone (security batch 1), so the fixture rows are written directly.
+    // Household ids are UUIDs, as Log.detail now carries them.
+    var Gold = cgSaveGroup_({ token: tkE1, name: TEST_PREFIX + 'Old North', meets: 'Fri 7pm', area: 'Old area' });
+    var oldNorthId = Gold.ok ? Gold.group.id : TEST_PREFIX + 'missing';
+    var hhRivera = Utilities.getUuid(), hhPark = Utilities.getUuid(), hhKim = Utilities.getUuid();
+    var hhExtra = [Utilities.getUuid(), Utilities.getUuid()];
+    var nowHh = isoNow_();
+    var hhRow = function (id, kind, last, status) {
+      return { id: id, kind: kind, lastName: last, status: status, ownHousehold: false, adultChild: false, fromHousehold: '',
+        createdAt: nowHh, updatedAt: nowHh, removedAt: '', legacyId: '' };
+    };
+    appendRows_('CgHouseholds', [hhRow(hhRivera, 'family', TEST_PREFIX + 'Rivera', ''), hhRow(hhPark, 'person', '', 'visitor'),
+      hhRow(hhKim, 'person', '', ''), hhRow(hhExtra[0], 'person', '', ''), hhRow(hhExtra[1], 'person', '', '')]);
+    var hpRow = function (hid, name, phone, email, child, age, order) {
+      return { id: Utilities.getUuid(), householdId: hid, name: name, isChild: !!child, age: age || '', phone: phone || '',
+        email: email || '', order: order, createdAt: nowHh, updatedAt: nowHh, removedAt: '', legacyId: '' };
+    };
+    appendRows_('CgHouseholdPeople', [
+      hpRow(hhRivera, TEST_PREFIX + 'Ana Rivera', '555-0100', 'ana@example.test', false, '', 1),
+      hpRow(hhRivera, TEST_PREFIX + 'Leo Rivera', '', '', true, '7', 2),
+      hpRow(hhPark, TEST_PREFIX + 'Sam Park', '555-0199', 'sam.park@example.test', false, '', 1),
+      hpRow(hhKim, TEST_PREFIX + 'Jo Kim', '', '', false, '', 1),
+      hpRow(hhExtra[0], TEST_PREFIX + 'Extra One', '', '', false, '', 1),
+      hpRow(hhExtra[1], TEST_PREFIX + 'Extra Two', '', '', false, '', 1)]);
+    appendRow_('CgPlacements', { id: Utilities.getUuid(), householdId: hhRivera, groupId: oldNorthId, status: 'committed',
+      addedBy: cE1, addedByName: '', createdAt: nowHh, updatedAt: nowHh, removedAt: '', legacyId: '' });
+    appendRow_('CgGuide', { id: Utilities.getUuid(), kind: 'link', title: TEST_PREFIX + 'Uploaded slides', subtitle: '', body: '',
+      url: '', note: '', featured: false, order: 0, createdBy: '', createdAt: nowHh, updatedAt: nowHh, deletedAt: '', legacyId: '' });
 
-    var hhRivera = tHh.filter(function (r) { return r.legacyId === TEST_PREFIX + 'oh1'; })[0].id;
-    var hhPark = tHh.filter(function (r) { return r.legacyId === TEST_PREFIX + 'oh2'; })[0].id;
     var pick = cgListHouseholds_({ token: tkL1, groupId: g1 });
     var pickPark = pick.ok ? findById_(pick.households, hhPark) : null;
     var pickRivera = pick.ok ? findById_(pick.households, hhRivera) : null;
@@ -5364,6 +7475,9 @@ function runTests() {
       pick.ok && pickPark && !pickPark.placement && pickRivera && pickRivera.placement && !pickRivera.placement.here &&
       pickRivera.name === TEST_PREFIX + 'Rivera family' && JSON.stringify(pick).indexOf('555-0100') === -1 &&
       JSON.stringify(pick).indexOf('ana@example.test') === -1, pickRivera);
+    check('cg: picker shows only the other group\'s name for a family placed elsewhere (no status, no placement id)',
+      pickRivera && pickRivera.placement.groupName === TEST_PREFIX + 'Old North' && pickRivera.placement.status === undefined &&
+      pickRivera.placement.placementId === '', pickRivera);
     var pl1 = cgPlace_({ token: tkL1, groupId: g1, householdId: hhPark });
     check('cg: leader adds a family to their group (status reached)',
       pl1.ok && pl1.placements.some(function (x) { return x.householdId === hhPark && x.status === 'reached'; }) &&
@@ -5377,10 +7491,414 @@ function runTests() {
     check('cg: leader updates a member status', st1.ok && st1.group.counts.committed === 1 &&
       cgUpdatePlacement_({ token: tkL1, id: plId, status: 'gone' }).error === 'validation-error' &&
       cgUpdatePlacement_({ token: tkL2, id: plId, status: 'notnow' }).error === 'forbidden');
-    var vDet = cgGetGroup_({ token: tkE1, groupId: oldNorth.id });
+    var vDet = cgGetGroup_({ token: tkE1, groupId: oldNorthId });
     check('cg: group screen shows contact details to the group (family members, kids)',
-      vDet.ok && vDet.placements.length === 1 && vDet.placements[0].household.people.length === 2 &&
+      vDet.ok && vDet.canManage === true && vDet.placements.length === 1 && vDet.placements[0].household.people.length === 2 &&
       vDet.placements[0].household.people[0].phone === '555-0100' && vDet.placements[0].household.people[1].child === true, vDet);
+    var vL1 = cgGetGroup_({ token: tkL1, groupId: g1 });
+    check('cg: the group\'s leader can manage it (canManage true, contact details shown)',
+      vL1.ok && vL1.canManage === true && vL1.group.canManage === true &&
+      vL1.placements.some(function (x) { return x.household.people[0].phone === '555-0199'; }), vL1);
+
+    // Security batch 1 (H2/M1): a plain team "member" views the group but cannot manage it or see contact details.
+    var vM = cgGetGroup_({ token: tkM, groupId: g1 });
+    var vMtxt = JSON.stringify(vM);
+    check('cg: a plain member sees the group without phones / emails (canManage false)',
+      vM.ok && vM.canManage === false && vM.group.canManage === false && vM.group.myTeamRole === 'member' &&
+      vM.placements.some(function (x) { return x.householdId === hhPark; }) &&
+      vM.placements.every(function (x) {
+        return x.household.people.every(function (pp) { return !('phone' in pp) && !('email' in pp); });
+      }) && vMtxt.indexOf('555-0199') === -1 && vMtxt.indexOf('sam.park@example.test') === -1, vM);
+    check('cg: a plain member cannot list the church families or place / move / remove anyone',
+      cgListHouseholds_({ token: tkM, groupId: g1 }).error === 'forbidden' &&
+      cgPlace_({ token: tkM, groupId: g1, householdId: hhKim }).error === 'forbidden' &&
+      cgUpdatePlacement_({ token: tkM, id: plId, status: 'notnow' }).error === 'forbidden' &&
+      cgUpdatePlacement_({ token: tkM, id: plId, remove: true }).error === 'forbidden' &&
+      !findById_(readTable_('CgPlacements').rows, plId).removedAt);
+
+    // Security batch 1 (H2): non-elders may add at most CG_PLACE_MAX_PER_HOUR families an hour; elders are not limited.
+    CG_PLACE_MAX_PER_HOUR = 3;                                      // L1 already added Park (1) in this hour
+    var rl1 = cgPlace_({ token: tkL1, groupId: g1, householdId: hhKim });
+    var rl2 = cgPlace_({ token: tkL1, groupId: g1, householdId: hhExtra[0] });
+    var rl3 = cgPlace_({ token: tkL1, groupId: g1, householdId: hhExtra[1] });
+    check('cg: placing is rate-limited per person per hour (non-elders)',
+      rl1.ok && rl2.ok && rl3.error === 'rate-limited' && rl3.retryAfterSec >= 60 &&
+      !readTable_('CgPlacements').rows.some(function (r) { return r.householdId === hhExtra[1] && !r.removedAt; }), rl3);
+    var rlKim = rl1.ok ? rl1.placementId : '';
+    var unKim = cgUpdatePlacement_({ token: tkL1, id: rlKim, remove: true });
+    check('cg: removing a family does not give the hourly allowance back',
+      unKim.ok && cgPlace_({ token: tkL1, groupId: g1, householdId: hhKim }).error === 'rate-limited');
+    var rlE = cgPlace_({ token: tkE1, groupId: g1, householdId: hhExtra[1] });
+    check('cg: elders are not rate-limited', rlE.ok, rlE);
+    advance(CODE_HOUR_MS + 60 * 1000);
+    var rlLater = cgPlace_({ token: tkL1, groupId: g1, householdId: hhKim });
+    check('cg: the limit clears after an hour', rlLater.ok, rlLater);
+    CG_PLACE_MAX_PER_HOUR = savedPlaceMax;
+    var plLogs = readTable_('Log').rows.filter(function (r) { return r.targetType === 'cg' && r.actorId === cL1; });
+    var plLogPark = plLogs.filter(function (r) { return r.action === 'cg.place' && r.targetId === plId; })[0];
+    var unLogKim = plLogs.filter(function (r) { return r.action === 'cg.unplace' && r.targetId === rlKim; })[0];
+    check('cg: place / unplace Log rows carry the household id (UUID only, no names)',
+      plLogPark && plLogPark.detail.indexOf('householdId=' + hhPark) !== -1 &&
+      unLogKim && unLogKim.detail.indexOf('householdId=' + hhKim) !== -1 &&
+      plLogPark.detail.indexOf('Park') === -1, [plLogPark, unLogKim]);
+
+    /* ---- People linking + team roles from the family list (Dec 16, 2026) ---- */
+    // Own groups, people and families, so none of the checks above or below are affected. Fixture rows are written
+    // directly (the church list is frozen); every account the actions create is registered for cleanup by appendRow_.
+    var fEmail = function (n) { return TEST_PREFIX + 'fl.' + n + '@example.test'; };
+    var cA = TEST_PREFIX + 'flA', cS = TEST_PREFIX + 'flS', cB = TEST_PREFIX + 'flB', cLd = TEST_PREFIX + 'flLd';
+    var cEx = TEST_PREFIX + 'flEx', cExOff = TEST_PREFIX + 'flOff', cDup = TEST_PREFIX + 'flDup', cR = TEST_PREFIX + 'flR';
+    var cBob = TEST_PREFIX + 'flBob', cBulk = TEST_PREFIX + 'flBulk', cBulkSh = TEST_PREFIX + 'flBulkSh', cBulkKid = TEST_PREFIX + 'flBulkKid';
+    var nowFl = isoNow_();
+    [
+      { id: cA, name: TEST_PREFIX + 'FL Leader', email: fEmail('a'), roles: 'group_leader' },       // leads GA
+      { id: cS, name: TEST_PREFIX + 'FL Support', email: fEmail('s'), roles: 'group_leader' },      // support in GA
+      { id: cB, name: TEST_PREFIX + 'FL Member', email: fEmail('b'), roles: 'group_leader' },       // plain member of GA
+      { id: cLd, name: TEST_PREFIX + 'FL Other Leader', email: fEmail('ld'), roles: 'group_leader' },// second leader of GA
+      { id: cEx, name: TEST_PREFIX + 'FL Existing', email: fEmail('ex'), roles: 'design' },
+      { id: cExOff, name: TEST_PREFIX + 'FL Switched Off', email: fEmail('off'), roles: '', active: false },
+      { id: cDup, name: TEST_PREFIX + 'Dana Duplicate', email: fEmail('dup-account'), roles: '' },
+      { id: cR, name: TEST_PREFIX + 'FL Rate Leader', email: fEmail('r'), roles: 'group_leader' },
+      { id: cBob, name: TEST_PREFIX + 'Bobby Linkable', email: fEmail('bobby-acct'), roles: '' },   // same person, other email
+      { id: cBulk, name: TEST_PREFIX + 'FL Bulk', email: fEmail('bulk-match'), roles: '' },
+      { id: cBulkSh, name: TEST_PREFIX + 'FL Bulk Shared', email: fEmail('bulk-shared'), roles: '' },
+      { id: cBulkKid, name: TEST_PREFIX + 'FL Bulk Kid', email: fEmail('bulk-kid'), roles: '' }
+    ].forEach(function (p) {
+      if (p.active === undefined) p.active = true;
+      p.assignmentEmails = true; p.createdAt = nowFl; p.updatedAt = nowFl;
+      appendRow_('People', p);
+    });
+    var tkA = signIn(fEmail('a')).verify.token;
+    var tkS = signIn(fEmail('s')).verify.token;
+    var tkB = signIn(fEmail('b')).verify.token;
+    var tkR = signIn(fEmail('r')).verify.token;
+    check('cg link: test people signed in', !!(tkA && tkS && tkB && tkR));
+    var GA = cgSaveGroup_({ token: tkE1, name: TEST_PREFIX + 'Link Group' });
+    var GR = cgSaveGroup_({ token: tkE1, name: TEST_PREFIX + 'Rate Group' });
+    var ga = GA.ok ? GA.group.id : '', gr = GR.ok ? GR.group.id : '';
+    var mA = cgSaveMember_({ token: tkE1, groupId: ga, personId: cA, teamRole: 'leader' });
+    cgSaveMember_({ token: tkE1, groupId: ga, personId: cS, teamRole: 'support' });
+    cgSaveMember_({ token: tkE1, groupId: ga, personId: cB, teamRole: 'member' });
+    cgSaveMember_({ token: tkE1, groupId: ga, personId: cLd, teamRole: 'leader' });
+    cgSaveMember_({ token: tkE1, groupId: gr, personId: cR, teamRole: 'leader' });
+    var flHh = {};     // household ids by key
+    var flHpIds = {};  // household-person ids by key
+    var flHhRows = [], flHpRows = [], flPlRows = [];
+    var flHousehold = function (key, kind, gid, removed) {
+      var id = Utilities.getUuid();
+      flHh[key] = id;
+      var r = hhRow(id, kind, kind === 'family' ? TEST_PREFIX + 'Linkable' : '', '');
+      if (removed) r.removedAt = nowFl;
+      flHhRows.push(r);
+      if (gid) flPlRows.push({ id: Utilities.getUuid(), householdId: id, groupId: gid, status: 'reached', addedBy: cE1,
+        addedByName: '', createdAt: nowFl, updatedAt: nowFl, removedAt: '', legacyId: '' });
+      return id;
+    };
+    var flPerson_ = function (key, hid, name, email, child, age, removed) {
+      var r = hpRow(hid, TEST_PREFIX + name, '', email, child, age, flHpRows.length + 1);
+      if (removed) r.removedAt = nowFl;
+      flHpIds[key] = r.id;
+      flHpRows.push(r);
+    };
+    var hFam = flHousehold('fam', 'family', ga);
+    flPerson_('bobby', hFam, 'Bobby Linkable', fEmail('bobby-list'), false, '');
+    flPerson_('katie', hFam, 'Katie Linkable', fEmail('katie'), false, '');
+    flPerson_('tim', hFam, 'Tim Linkable', fEmail('tim'), true, '7');
+    flPerson_('teen', hFam, 'Teen Linkable', fEmail('teen'), false, '16');
+    flPerson_('remy', hFam, 'Remy Removed', fEmail('remy'), false, '', true);
+    flPerson_('nomail', flHousehold('nomail', 'person', ga), 'Nia Nomail', '', false, '');
+    var hShare = flHousehold('share', 'family', ga);
+    flPerson_('sharA', hShare, 'Shar One', fEmail('shared'), false, '');
+    flPerson_('sharB', hShare, 'Shar Two', fEmail('shared'), false, '');
+    flPerson_('exist', flHousehold('exist', 'person', ga), 'Exie Existing', fEmail('ex'), false, '');
+    flPerson_('off', flHousehold('off', 'person', ga), 'Olly Off', fEmail('off'), false, '');
+    flPerson_('elder', flHousehold('elder', 'person', ga), 'Elda Elder', cgEmail('e3'), false, '');
+    flPerson_('self', flHousehold('self', 'person', ga), 'Self Leader', fEmail('a'), false, '');
+    flPerson_('lead', flHousehold('lead', 'person', ga), 'Lead Other', fEmail('ld'), false, '');
+    flPerson_('dup', flHousehold('dup', 'person', ga), 'Dana Duplicate', fEmail('dup-new'), false, '');
+    flPerson_('lee', flHousehold('lee', 'person', ga), 'Lee Newcomer', fEmail('lee'), false, '');
+    flPerson_('gone', flHousehold('gone', 'person', ga, true), 'Gina Gone', fEmail('gone'), false, '');
+    flPerson_('out', flHousehold('out', 'person', ''), 'Otto Out', fEmail('out'), false, '');
+    var rateKeys = [];
+    for (var ri = 0; ri < 11; ri++) {
+      rateKeys.push('rate' + ri);
+      flPerson_('rate' + ri, flHousehold('rate' + ri, 'person', gr), 'Rate Person ' + ri, fEmail('rate' + ri), false, '');
+    }
+    // Rows for the one-time linker below (not placed in any group).
+    var hBulk = flHousehold('bulk', 'family', '');
+    flPerson_('bulkMatch', hBulk, 'Bulk Match', fEmail('bulk-match'), false, '');
+    flPerson_('bulkShA', hBulk, 'Bulk Shared A', fEmail('bulk-shared'), false, '');
+    flPerson_('bulkShB', hBulk, 'Bulk Shared B', fEmail('bulk-shared'), false, '');
+    flPerson_('bulkNone', hBulk, 'Bulk No Account', fEmail('bulk-none'), false, '');
+    flPerson_('bulkKid', hBulk, 'Bulk Kid', fEmail('bulk-kid'), true, '9');
+    appendRows_('CgHouseholds', flHhRows);
+    appendRows_('CgHouseholdPeople', flHpRows);
+    appendRows_('CgPlacements', flPlRows);
+    var hpOf = function (key) { return flHpIds[key]; };
+    var flHp = function (key) { return findById_(readTable_('CgHouseholdPeople').rows, flHpIds[key]); };
+    var flPeopleCount = function () { return readTable_('People').rows.length; };
+    var flMembers = function (gid, pid) {
+      return readTable_('CgMembers').rows.filter(function (m) { return m.groupId === gid && m.personId === pid && !m.removedAt; });
+    };
+    var setRole = function (tok, gid, key, role) {
+      return cgSetFamilyRole_({ token: tok, groupId: gid, householdPersonId: flHpIds[key], teamRole: role });
+    };
+    var flFind = function (res, name) {
+      var out = null;
+      (res.placements || []).forEach(function (pl) {
+        pl.household.people.forEach(function (x) { if (x.name === TEST_PREFIX + name) out = x; });
+      });
+      return out;
+    };
+    var accountByEmail = function (em) {
+      return readTable_('People').rows.filter(function (r) { return normEmail_(r.email) === em; })[0] || null;
+    };
+    check('cg link: fixtures in place', GA.ok && GR.ok && mA.ok && flHp('bobby') && flHp('katie') && !flHp('bobby').personId, [GA, GR]);
+    check('cg link: personId is a trailing column of CgHouseholdPeople and starts blank',
+      TABS.CgHouseholdPeople[TABS.CgHouseholdPeople.length - 1] === 'personId' && readTable_('CgHouseholdPeople').rows.every(function (r) {
+        return !testCreated_('CgHouseholdPeople', r.id) || r.personId === '';
+      }));
+    check('cg link: both actions are in the allowlist',
+      typeof ACTIONS.cgLinkHouseholdPerson === 'function' && typeof ACTIONS.cgSetFamilyRole === 'function');
+
+    // --- Stop point 1: elder ---
+    var people0 = flPeopleCount();
+    var lkBob = cgLinkHouseholdPerson_({ token: tkE1, householdPersonId: hpOf('bobby'), personId: cBob });
+    var bobAcct = findById_(readTable_('People').rows, cBob);
+    check('cg link: elder links a church-list person to an existing account by hand (a pointer only: no email, role or membership change)',
+      lkBob.ok && lkBob.linked === true && flHp('bobby').personId === cBob && bobAcct.email === fEmail('bobby-acct') &&
+      bobAcct.roles === '' && flMembers(ga, cBob).length === 0 && cgMemberRowsFor(cBob) === 0 && flPeopleCount() === people0, lkBob);
+    check('cg link: linking is elder-only; children, inactive and unknown accounts, unknown people refused',
+      cgLinkHouseholdPerson_({ token: tkA, householdPersonId: hpOf('katie'), personId: cBob }).error === 'forbidden' &&
+      cgLinkHouseholdPerson_({ token: tkNo, householdPersonId: hpOf('katie'), personId: cBob }).error === 'forbidden' &&
+      cgLinkHouseholdPerson_({ token: tkE1, householdPersonId: hpOf('tim'), personId: cBob }).error === 'validation-error' &&
+      cgLinkHouseholdPerson_({ token: tkE1, householdPersonId: hpOf('teen'), personId: cBob }).error === 'validation-error' &&
+      cgLinkHouseholdPerson_({ token: tkE1, householdPersonId: hpOf('katie'), personId: cExOff }).error === 'validation-error' &&
+      cgLinkHouseholdPerson_({ token: tkE1, householdPersonId: hpOf('katie'), personId: TEST_PREFIX + 'nobody' }).error === 'not-found' &&
+      cgLinkHouseholdPerson_({ token: tkE1, householdPersonId: hpOf('remy'), personId: cBob }).error === 'not-found' &&
+      cgLinkHouseholdPerson_({ token: tkE1, householdPersonId: hpOf('gone'), personId: cBob }).error === 'not-found' &&
+      cgLinkHouseholdPerson_({ token: tkE1, householdPersonId: TEST_PREFIX + 'nohp', personId: cBob }).error === 'not-found' &&
+      !flHp('katie').personId && !flHp('tim').personId && !flHp('teen').personId);
+    var unBob = cgLinkHouseholdPerson_({ token: tkE1, householdPersonId: hpOf('bobby'), personId: '' });
+    var reBob = cgLinkHouseholdPerson_({ token: tkE1, householdPersonId: hpOf('bobby'), personId: cBob });
+    check('cg link: elder unlinks and relinks', unBob.ok && unBob.linked === false && reBob.ok && flHp('bobby').personId === cBob);
+
+    var peopleBeforeRoles = flPeopleCount();
+    var rKidE = setRole(tkE1, ga, 'tim', 'support');
+    var rTeenE = setRole(tkE1, ga, 'teen', 'support');
+    check('cg role: a child (isChild, or an age under 18) is refused, even for elders; nothing is created',
+      rKidE.error === 'validation-error' && rTeenE.error === 'validation-error' && flPeopleCount() === peopleBeforeRoles &&
+      !flHp('tim').personId && !flHp('teen').personId);
+    check('cg role: removed person, removed household and a family not placed in this group are refused',
+      setRole(tkE1, ga, 'remy', 'support').error === 'validation-error' &&
+      setRole(tkE1, ga, 'gone', 'support').error === 'validation-error' &&
+      setRole(tkE1, ga, 'out', 'support').error === 'validation-error' &&
+      setRole(tkE1, gr, 'katie', 'support').error === 'validation-error' &&
+      flPeopleCount() === peopleBeforeRoles);
+    check('cg role: validation (unknown role, ids, group)',
+      cgSetFamilyRole_({ token: tkE1, groupId: ga, householdPersonId: hpOf('katie'), teamRole: 'boss' }).error === 'validation-error' &&
+      cgSetFamilyRole_({ token: tkE1, groupId: ga, householdPersonId: hpOf('katie') }).error === 'validation-error' &&
+      cgSetFamilyRole_({ token: tkE1, groupId: ga, householdPersonId: 5, teamRole: 'support' }).error === 'validation-error' &&
+      cgSetFamilyRole_({ token: tkE1, groupId: TEST_PREFIX + 'nogroup', householdPersonId: hpOf('katie'), teamRole: 'support' }).error === 'not-found' &&
+      cgSetFamilyRole_({ token: 'nope', groupId: ga, householdPersonId: hpOf('katie'), teamRole: 'support' }).error === 'signed-out' &&
+      cgSetFamilyRole_({ token: tkNo, groupId: ga, householdPersonId: hpOf('katie'), teamRole: 'support' }).error === 'forbidden');
+    var rNoMail = setRole(tkE1, ga, 'nomail', 'support');
+    var rShareA = setRole(tkE1, ga, 'sharA', 'support');
+    var rShareB = setRole(tkE1, ga, 'sharB', 'support');
+    check('cg role: no email, or an email shared by two people on the list, is refused (no account created)',
+      rNoMail.error === 'validation-error' && rShareA.error === 'validation-error' && rShareB.error === 'validation-error' &&
+      flPeopleCount() === peopleBeforeRoles && !accountByEmail(fEmail('shared')) && !flHp('sharA').personId, [rNoMail, rShareA]);
+    var rOffE = setRole(tkE1, ga, 'off', 'support');
+    check('cg role: an inactive account is refused, even for elders', rOffE.error === 'forbidden' &&
+      flMembers(ga, cExOff).length === 0 && !flHp('off').personId && !bool_(findById_(readTable_('People').rows, cExOff).active));
+    var rDupE = setRole(tkE1, ga, 'dup', 'support');
+    check('cg role: a name that already has an unlinked hub account gets the link picker instead (elder), nothing created',
+      rDupE.error === 'validation-error' && rDupE.duplicateName === true && flPeopleCount() === peopleBeforeRoles &&
+      !accountByEmail(fEmail('dup-new')) && !flHp('dup').personId, rDupE);
+
+    var rEx = setRole(tkE1, ga, 'exist', 'support');
+    var exAcct = findById_(readTable_('People').rows, cEx);
+    check('cg role: an existing email links to that account instead of creating one; its roles are kept and group_leader is added',
+      rEx.ok && rEx.account === 'existing' && rEx.grantedAreaRole === true && flPeopleCount() === peopleBeforeRoles &&
+      flHp('exist').personId === cEx && parseRoles_(exAcct.roles).join(',') === 'group_leader,design' &&
+      flMembers(ga, cEx).length === 1 && flMembers(ga, cEx)[0].teamRole === 'support' &&
+      flFind(rEx, 'Exie Existing').teamRole === 'support', rEx);
+    var rBobS = setRole(tkE1, ga, 'bobby', 'support');
+    check('cg role: a linked person uses the linked account (the email on the list is not used), and gets group_leader only',
+      rBobS.ok && rBobS.account === 'linked' && flMembers(ga, cBob).length === 1 && flPeopleCount() === peopleBeforeRoles &&
+      findById_(readTable_('People').rows, cBob).roles === 'group_leader' && !accountByEmail(fEmail('bobby-list')), rBobS);
+
+    var rKatie = setRole(tkE1, ga, 'katie', 'support');
+    var katieAcct = accountByEmail(fEmail('katie'));
+    check('cg role: no account yet → one is created from the church list (name + email from the server), with ONLY group_leader',
+      rKatie.ok && rKatie.account === 'created' && rKatie.grantedAreaRole === true && katieAcct &&
+      katieAcct.name === TEST_PREFIX + 'Katie Linkable' && katieAcct.roles === 'group_leader' && bool_(katieAcct.active) &&
+      flPeopleCount() === peopleBeforeRoles + 1 && flHp('katie').personId === katieAcct.id &&
+      flMembers(ga, katieAcct.id).length === 1 && flMembers(ga, katieAcct.id)[0].teamRole === 'support', rKatie);
+    var katieId = katieAcct ? katieAcct.id : '';
+    var rKatie2 = setRole(tkE1, ga, 'katie', 'connector');
+    var katieRows = readTable_('CgMembers').rows.filter(function (m) { return m.groupId === ga && m.personId === katieId; });
+    check('cg role: saving again updates the same CgMembers row (no duplicate) and creates no second account',
+      rKatie2.ok && rKatie2.account === 'linked' && rKatie2.grantedAreaRole === false && katieRows.length === 1 &&
+      katieRows[0].teamRole === 'connector' && flPeopleCount() === peopleBeforeRoles + 1, rKatie2);
+    var rKatieDup = setRole(tkE1, ga, 'katie', 'connector');
+    check('cg role: re-saving the same role changes nothing',
+      rKatieDup.ok && readTable_('CgMembers').rows.filter(function (m) { return m.personId === katieId; }).length === 1);
+    var rKatieLeader = setRole(tkE1, ga, 'katie', 'leader');
+    check('cg role: elders may make someone a leader', rKatieLeader.ok && flMembers(ga, katieId)[0].teamRole === 'leader');
+    setRole(tkE1, ga, 'katie', 'support');
+    // The area role is only ever added to: an elder-role account keeps exactly its roles.
+    var rElderE = setRole(tkE1, ga, 'elder', 'member');
+    check('cg role: an account that is already an elder keeps its roles untouched',
+      rElderE.ok && parseRoles_(findById_(readTable_('People').rows, cE3).roles).join(',') === 'elder' && rElderE.grantedAreaRole === false, rElderE);
+    var rElderBack = setRole(tkE1, ga, 'elder', 'none');
+    check('cg role: "none" soft-removes the membership, keeps the account, the roles and the link',
+      rElderBack.ok && flMembers(ga, cE3).length === 0 &&
+      readTable_('CgMembers').rows.filter(function (m) { return m.groupId === ga && m.personId === cE3 && m.removedAt; }).length === 1 &&
+      bool_(findById_(readTable_('People').rows, cE3).active) && flHp('elder').personId === cE3, rElderBack);
+    var rNoneNobody = setRole(tkE1, ga, 'lee', 'none');
+    check('cg role: "none" for someone with no account creates nothing',
+      rNoneNobody.ok && rNoneNobody.account === 'none' && !accountByEmail(fEmail('lee')));
+
+    check('cg role: a link on its own never creates a membership or a badge',
+      cgMemberRowsFor(cBob) === 1 /* from the role above only */ && (function () {
+        var linkedOnly = cgLinkHouseholdPerson_({ token: tkE1, householdPersonId: hpOf('self'), personId: cS });
+        var back = cgLinkHouseholdPerson_({ token: tkE1, householdPersonId: hpOf('self'), personId: '' });
+        return linkedOnly.ok && back.ok && flMembers(ga, cS).length === 1;   // cS is a member through its own explicit row only
+      })());
+    var vBadge = cgGetGroup_({ token: tkE1, groupId: ga });
+    check('cg role: badges come from link + live membership + active account (Katie support, Bobby support, unlinked people none)',
+      vBadge.ok && flFind(vBadge, 'Katie Linkable').teamRole === 'support' && flFind(vBadge, 'Bobby Linkable').teamRole === 'support' &&
+      flFind(vBadge, 'Tim Linkable').teamRole === '' && flFind(vBadge, 'Lee Newcomer').teamRole === '' &&
+      flFind(vBadge, 'Katie Linkable').linked === true && !!flFind(vBadge, 'Katie Linkable').id &&
+      flFind(vBadge, 'Lee Newcomer').linked === false && vBadge.group.canAssignRoles === true, vBadge);
+    // A switched-off account shows no badge, and assigning is refused.
+    savePerson_({ token: tkE1, id: cEx, name: TEST_PREFIX + 'FL Existing', email: fEmail('ex'), roles: ['group_leader', 'design'], active: false });
+    var vOffBadge = cgGetGroup_({ token: tkE1, groupId: ga });
+    check('cg role: a deactivated account shows no badge and cannot be assigned from the family',
+      flFind(vOffBadge, 'Exie Existing').teamRole === '' && setRole(tkE1, ga, 'exist', 'connector').error === 'forbidden' &&
+      flMembers(ga, cEx).length === 1);
+    savePerson_({ token: tkE1, id: cEx, name: TEST_PREFIX + 'FL Existing', email: fEmail('ex'), roles: ['group_leader', 'design'], active: true });
+
+    // --- Plain member and non-managers ---
+    var vMemFl = cgGetGroup_({ token: tkB, groupId: ga });
+    var vMemFlTxt = JSON.stringify(vMemFl);
+    var memKatie = vMemFl.ok ? flFind(vMemFl, 'Katie Linkable') : null;
+    check('cg role: a plain member sees the team badge but no id, link flag, phone or email',
+      vMemFl.ok && vMemFl.canManage === false && vMemFl.group.canAssignRoles === false && memKatie && memKatie.teamRole === 'support' &&
+      !('id' in memKatie) && !('linked' in memKatie) && !('phone' in memKatie) && !('email' in memKatie) &&
+      vMemFlTxt.indexOf('@') === -1, memKatie);
+    check('cg role: a plain member cannot assign or link',
+      setRole(tkB, ga, 'lee', 'member').error === 'forbidden' &&
+      cgLinkHouseholdPerson_({ token: tkB, householdPersonId: hpOf('lee'), personId: cBob }).error === 'forbidden');
+    var vLeadFl = cgGetGroup_({ token: tkA, groupId: ga });
+    var leadKatie = vLeadFl.ok ? flFind(vLeadFl, 'Katie Linkable') : null;
+    check('cg role: the group\'s leader sees ids and link flags (canAssignRoles true); support and member do not get canAssignRoles',
+      vLeadFl.ok && vLeadFl.group.canAssignRoles === true && leadKatie && !!leadKatie.id && leadKatie.linked === true &&
+      leadKatie.teamRole === 'support' && cgGetGroup_({ token: tkS, groupId: ga }).group.canAssignRoles === false &&
+      cgOverview_({ token: tkA }).myGroups[0].canAssignRoles === true && !JSON.stringify(vLeadFl).match(/fl\.katie@/), vLeadFl.ok ? vLeadFl.group : vLeadFl);
+
+    // --- Stop point 2: leader delegation ---
+    var peopleBeforeLead = flPeopleCount();
+    var lLeader = setRole(tkA, ga, 'lee', 'leader');
+    check('cg role (leader): cannot assign the leader role; nothing is created',
+      lLeader.error === 'forbidden' && flPeopleCount() === peopleBeforeLead && !accountByEmail(fEmail('lee')));
+    check('cg role (leader): support and connector cannot assign roles (even to a plain member)',
+      setRole(tkS, ga, 'lee', 'member').error === 'forbidden' && setRole(tkS, ga, 'lee', 'none').error === 'forbidden' &&
+      flPeopleCount() === peopleBeforeLead);
+    cgSaveMember_({ token: tkE1, groupId: ga, personId: cB, teamRole: 'connector' });
+    check('cg role (leader): a connector cannot assign roles either',
+      setRole(tkB, ga, 'lee', 'member').error === 'forbidden' && flPeopleCount() === peopleBeforeLead);
+    check('cg role (leader): cannot touch a leader\'s row, their own row or an elder\'s row',
+      setRole(tkA, ga, 'lead', 'support').error === 'forbidden' && setRole(tkA, ga, 'lead', 'none').error === 'forbidden' &&
+      setRole(tkA, ga, 'self', 'none').error === 'forbidden' && setRole(tkA, ga, 'self', 'member').error === 'forbidden' &&
+      setRole(tkA, ga, 'elder', 'member').error === 'forbidden' && setRole(tkA, ga, 'elder', 'none').error === 'forbidden' &&
+      flMembers(ga, cLd)[0].teamRole === 'leader' && flMembers(ga, cA)[0].teamRole === 'leader' && !flHp('lead').personId &&
+      !flHp('self').personId && flHp('elder').personId === cE3);
+    check('cg role (leader): cannot link to or reactivate an inactive account; cannot link by hand',
+      setRole(tkA, ga, 'off', 'member').error === 'forbidden' && flMembers(ga, cExOff).length === 0 &&
+      !bool_(findById_(readTable_('People').rows, cExOff).active) &&
+      cgLinkHouseholdPerson_({ token: tkA, householdPersonId: hpOf('lee'), personId: cBob }).error === 'forbidden');
+    var rDupL = setRole(tkA, ga, 'dup', 'member');
+    check('cg role (leader): a name that already has an unlinked hub account is refused (ask an elder), nothing created',
+      rDupL.error === 'forbidden' && rDupL.message === CG_DUPLICATE_NAME && flPeopleCount() === peopleBeforeLead &&
+      !accountByEmail(fEmail('dup-new')), rDupL);
+    check('cg role (leader): cannot assign in a group they do not lead, or to someone not placed in their group',
+      cgSetFamilyRole_({ token: tkA, groupId: g2, householdPersonId: hpOf('lee'), teamRole: 'member' }).error === 'forbidden' &&
+      cgSetFamilyRole_({ token: tkA, groupId: gr, householdPersonId: hpOf('rate0'), teamRole: 'member' }).error === 'forbidden' &&
+      setRole(tkA, ga, 'out', 'member').error === 'validation-error' && setRole(tkA, ga, 'tim', 'member').error === 'validation-error' &&
+      setRole(tkA, ga, 'nomail', 'member').error === 'validation-error' && setRole(tkA, ga, 'sharA', 'member').error === 'validation-error' &&
+      flPeopleCount() === peopleBeforeLead);
+    var rLee = setRole(tkA, ga, 'lee', 'member');
+    var leeAcct = accountByEmail(fEmail('lee'));
+    check('cg role (leader): can add a plain member from the family (account created with only group_leader, no email field in the request)',
+      rLee.ok && rLee.account === 'created' && leeAcct && leeAcct.roles === 'group_leader' && flMembers(ga, leeAcct.id).length === 1 &&
+      flMembers(ga, leeAcct.id)[0].createdBy === cA && flPeopleCount() === peopleBeforeLead + 1 && !('email' in rLee), rLee);
+    var rLee2 = setRole(tkA, ga, 'lee', 'connector');
+    var rLee3 = setRole(tkA, ga, 'lee', 'support');
+    check('cg role (leader): can set support / connector / member and change them again',
+      rLee2.ok && rLee3.ok && flMembers(ga, leeAcct.id).length === 1 && flMembers(ga, leeAcct.id)[0].teamRole === 'support');
+    var rLeeNone = setRole(tkA, ga, 'lee', 'none');
+    check('cg role (leader): can remove a non-leader (soft; the account and roles stay)',
+      rLeeNone.ok && flMembers(ga, leeAcct.id).length === 0 && bool_(findById_(readTable_('People').rows, leeAcct.id).active) &&
+      findById_(readTable_('People').rows, leeAcct.id).roles === 'group_leader');
+    check('cg role: leaders can only add to roles; an elder\'s later change to roles is never undone by a re-assign',
+      (function () {
+        savePerson_({ token: tkE1, id: leeAcct.id, name: TEST_PREFIX + 'Lee Newcomer', email: fEmail('lee'), roles: ['group_leader', 'calendar'] });
+        var again = setRole(tkA, ga, 'lee', 'member');
+        return again.ok && parseRoles_(findById_(readTable_('People').rows, leeAcct.id).roles).join(',') === 'group_leader,calendar';
+      })());
+
+    // Rate limit (non-elders): CG_MEMBER_MAX_PER_HOUR new CgMembers rows an hour; removed rows still count.
+    var rateOk = 0, rateRes = [];
+    for (var rj = 0; rj < 10; rj++) { var rr = setRole(tkR, gr, 'rate' + rj, 'member'); rateRes.push(rr); if (rr.ok) rateOk++; }
+    var peopleBeforeRate = flPeopleCount();
+    var rate11 = setRole(tkR, gr, 'rate10', 'member');
+    check('cg role (leader): the 11th new role in an hour is rate-limited (CG_MEMBER_MAX_PER_HOUR = 10), nothing is created',
+      CG_MEMBER_MAX_PER_HOUR === 10 && rateOk === 10 && rate11.error === 'rate-limited' && rate11.retryAfterSec >= 60 &&
+      flPeopleCount() === peopleBeforeRate && !accountByEmail(fEmail('rate10')), [rateOk, rate11]);
+    var rateRemove = setRole(tkR, gr, 'rate0', 'none');
+    check('cg role (leader): removing someone does not give the hourly allowance back; changing an existing role is not limited',
+      rateRemove.ok && setRole(tkR, gr, 'rate10', 'member').error === 'rate-limited' && setRole(tkR, gr, 'rate1', 'support').ok);
+    var rateElder = setRole(tkE1, gr, 'rate10', 'member');
+    check('cg role: elders are not rate-limited', rateElder.ok && !!accountByEmail(fEmail('rate10')), rateElder);
+    advance(CODE_HOUR_MS + 60 * 1000);
+    check('cg role (leader): the limit clears after an hour', setRole(tkR, gr, 'rate0', 'member').ok);
+
+    // One-time linker (editor function): dry run writes nothing; the real run links only unambiguous adults.
+    var bulkDry = linkCgPeopleByEmail();
+    check('cg link: linkCgPeopleByEmail() with no argument is a dry run (nothing written; counts only)',
+      /dryRun=true/.test(bulkDry) && /linked=0/.test(bulkDry) && !flHp('bulkMatch').personId && bulkDry.indexOf('@') === -1 &&
+      bulkDry.indexOf(TEST_PREFIX) === -1, bulkDry);
+    var bulkReal = linkCgPeopleByEmailApply();
+    check('cg link: the real run links only a unique adult match; shared email, no account, children and inactive accounts are left alone',
+      /dryRun=false/.test(bulkReal) && flHp('bulkMatch').personId === cBulk && !flHp('bulkShA').personId && !flHp('bulkShB').personId &&
+      !flHp('bulkNone').personId && !flHp('bulkKid').personId && !flHp('off').personId && bulkReal.indexOf('@') === -1, bulkReal);
+    var bulkAgain = linkCgPeopleByEmail(false);
+    check('cg link: the real run is repeatable (nothing more to link), and People are untouched',
+      /linked=0/.test(bulkAgain) && flMembers(ga, cBulk).length === 0 && findById_(readTable_('People').rows, cBulk).roles === '');
+
+    // Logs: ids and roles only.
+    var flActors = [cE1, cA, cR];
+    var flLogs = readTable_('Log').rows.filter(function (r) {
+      return flActors.indexOf(r.actorId) !== -1 && (r.targetType === 'cg' || r.action === 'person.add' || r.action === 'person.update') &&
+        /^(cg\.(link|unlink|member\.(add|update|remove))|person\.(add|update))$/.test(r.action);
+    });
+    var flNames = ['Bobby', 'Katie', 'Linkable', 'Newcomer', 'Duplicate', 'Existing', 'Rate Person', 'Exie', 'example.test'];
+    var addLog = flLogs.filter(function (r) { return r.action === 'person.add' && r.actorId === cA; })[0];
+    check('cg role: Log rows carry ids and roles only (no names, no emails); person.add says roles=group_leader; via=cg',
+      flLogs.length >= 20 && flLogs.every(function (r) {
+        var det = String(r.detail).replace(/(householdId|householdPersonId)=[0-9a-f-]{36}/gi, '$1=');
+        return det.indexOf('@') === -1 && flNames.every(function (n) { return det.indexOf(n) === -1; });
+      }) && addLog && addLog.detail === 'roles=group_leader; via=cg' && addLog.affectedPersonId === addLog.targetId &&
+      flLogs.some(function (r) { return r.action === 'cg.link' && r.detail === 'via=family'; }) &&
+      flLogs.some(function (r) { return r.action === 'cg.link' && r.detail === 'via=elder'; }) &&
+      flLogs.some(function (r) { return r.action === 'cg.unlink'; }) &&
+      flLogs.some(function (r) { return r.action === 'cg.member.add' && /householdPersonId=[0-9a-f-]{36}$/.test(r.detail); }) &&
+      flLogs.some(function (r) { return r.action === 'cg.member.update'; }) && flLogs.some(function (r) { return r.action === 'cg.member.remove'; }),
+      flLogs.length);
+    var bulkLog = readTable_('Log').rows.filter(function (r) { return r.action === 'cg.link.bulk' && testCreated_('Log', r.id); })[0];
+    check('cg link: the bulk linker logs a count only', bulkLog && /^linked=\d+; via=email$/.test(bulkLog.detail), bulkLog);
 
     // Guests (new-guest handoff).
     check('cg: guest validation', cgSaveGuest_({ token: tkL1, groupId: g1, name: '' }).error === 'validation-error' &&
@@ -5397,6 +7915,16 @@ function runTests() {
     check('cg: leader updates the guest; moving a guest to another group is elders only',
       gu2.ok && gu2.guest.status === 'reached' &&
       cgSaveGuest_({ token: tkL1, id: guId, groupId: g2, name: TEST_PREFIX + 'Guest One' }).error === 'forbidden');
+    var vMg = cgGetGroup_({ token: tkM, groupId: g1 });
+    var vMgGuest = vMg.ok ? findById_(vMg.guests, guId) : null;
+    check('cg: a plain member sees guest names but not their contact or notes',
+      vMgGuest && vMgGuest.name === TEST_PREFIX + 'Guest One' && vMgGuest.contact === '' && vMgGuest.note === '' &&
+      JSON.stringify(vMg).indexOf('Has kids') === -1, vMgGuest);
+    check('cg: a plain member cannot log, edit or delete guests',
+      cgSaveGuest_({ token: tkM, groupId: g1, name: TEST_PREFIX + 'Member Guest' }).error === 'forbidden' &&
+      cgSaveGuest_({ token: tkM, id: guId, groupId: g1, name: TEST_PREFIX + 'Guest One', status: 'new' }).error === 'forbidden' &&
+      cgDeleteGuest_({ token: tkM, id: guId }).error === 'forbidden' &&
+      !findById_(readTable_('CgGuests').rows, guId).deletedAt);
     var gu3 = cgSaveGuest_({ token: tkE1, id: guId, groupId: g2, name: TEST_PREFIX + 'Guest One', status: 'new' });
     check('cg: elder hands a guest to another group', gu3.ok && gu3.guest.groupId === g2 &&
       cgOverview_({ token: tkE2 }).myGroups[0].counts.newGuests === 1, gu3);
@@ -5479,28 +8007,498 @@ function runTests() {
     var cgLogs = readTable_('Log').rows.filter(function (r) { return r.targetType === 'cg' && cgActors.indexOf(r.actorId) !== -1; });
     check('cg: changes logged (targetType cg) without family / guest names or contact details',
       cgLogs.length >= 10 && cgLogs.every(function (r) {
-        return r.detail.indexOf('Guest One') === -1 && r.detail.indexOf('Rivera') === -1 && r.detail.indexOf('Park') === -1 &&
-          r.detail.indexOf('555') === -1 && r.detail.indexOf('@') === -1;
+        var det = String(r.detail).replace(/(householdId|householdPersonId)=[0-9a-f-]{36}/gi, '$1=');   // a UUID may contain "555"
+        return det.indexOf('Guest One') === -1 && det.indexOf('Rivera') === -1 && det.indexOf('Park') === -1 &&
+          det.indexOf('555') === -1 && det.indexOf('@') === -1;
       }), cgLogs.length);
     var uCg = getUpdates_({ token: tkE1 });
     check('cg: Updates feed never shows Community Groups rows',
       uCg.ok && uCg.updates.every(function (u) { return u.kind === 'project' || u.kind === 'task'; }), uCg);
-    TEST_CG_SOURCE = null;
+
+    /* ---------------- Journey Class ---------------- */
+    // Live Jc* rows (demo or real) may exist: every check below is relative to the __test__ rows this run creates.
+    var jE1 = TEST_PREFIX + 'jcE1', jE2 = TEST_PREFIX + 'jcE2', jL = TEST_PREFIX + 'jcL', jNo = TEST_PREFIX + 'jcNo';
+    var jcEmail = function (n) { return TEST_PREFIX + 'jc.' + n + '@example.test'; };
+    var nowJc = isoNow_();
+    [
+      { id: jE1, name: TEST_PREFIX + 'JC Elder One', email: jcEmail('e1'), roles: 'elder' },
+      { id: jE2, name: TEST_PREFIX + 'JC Elder Two', email: jcEmail('e2'), roles: 'elder' },
+      { id: jL, name: TEST_PREFIX + 'JC Group Leader', email: jcEmail('l'), roles: 'group_leader' },
+      { id: jNo, name: TEST_PREFIX + 'JC No Role', email: jcEmail('none'), roles: '' }
+    ].forEach(function (p) {
+      p.active = true; p.assignmentEmails = true; p.createdAt = nowJc; p.updatedAt = nowJc;
+      appendRow_('People', p);
+    });
+    var tjE1 = signIn(jcEmail('e1')).verify.token;
+    var tjE2 = signIn(jcEmail('e2')).verify.token;
+    var tjL = signIn(jcEmail('l')).verify.token;
+    var tjNo = signIn(jcEmail('none')).verify.token;
+    check('jc: test people signed in', !!(tjE1 && tjE2 && tjL && tjNo));
+    var todayJ = todayIn_(hubTimezone_());
+    var pv = function (res, id) { return res && Array.isArray(res.prospects) ? findById_(res.prospects, id) : null; };
+    var sv = function (res, id) { return res && Array.isArray(res.students) ? findById_(res.students, id) : null; };
+    var isInvalid = function (r, field) { return !!r && r.error === 'validation-error' && (field === undefined || r.field === field); };
+
+    // Access: elders only, on every action; the tile is live.
+    check('jc: signed out → signed-out', journeyGet_({ token: 'nope' }).error === 'signed-out' &&
+      jcSaveTerm_({ token: 'nope', name: 'x', startDate: '2027-01-14' }).error === 'signed-out');
+    var jcWrites = [
+      function (t) { return jcSaveTerm_({ token: t, name: TEST_PREFIX + 'T', startDate: '2027-01-14' }); },
+      function (t) { return jcSaveWeek_({ token: t, id: 'x', milestone: 'm' }); },
+      function (t) { return jcSaveProspect_({ token: t, name: TEST_PREFIX + 'P' }); },
+      function (t) { return jcClaimProspect_({ token: t, id: 'x', op: 'claim' }); },
+      function (t) { return jcSetProspectStatus_({ token: t, id: 'x', status: 'reached_out' }); },
+      function (t) { return jcSaveStudent_({ token: t, termId: 'x', name: TEST_PREFIX + 'S' }); },
+      function (t) { return jcSaveInterview_({ token: t, id: 'x', joining: 'yes' }); },
+      function (t) { return jcSaveChild_({ token: t, studentId: 'x', name: TEST_PREFIX + 'C' }); },
+      function (t) { return jcSaveVolunteer_({ token: t, name: TEST_PREFIX + 'V' }); },
+      function (t) { return jcDelete_({ token: t, kind: 'prospect', id: 'x' }); },
+      function (t) { return jcSetAttendance_({ token: t, termId: 'x', week: 1, personType: 'student', personId: 'x', present: true }); },
+      function (t) { return jcSetAttendance_({ token: t, termId: 'x', week: 1, personType: 'child', personId: 'x', present: true }); },
+      function (t) { return jcSaveChildcare_({ token: t, termId: 'x', week: 1, room: 'r' }); }
+    ];
+    var jcTermsBefore = readTable_('JcTerms').rows.length;
+    var jcProspectsBefore = readTable_('JcProspects').rows.length;
+    check('jc: not an elder (group leader, no role) → forbidden on every Journey action, nothing written',
+      [tjL, tjNo].every(function (t) {
+        return journeyGet_({ token: t }).error === 'forbidden' && jcWrites.every(function (f) { return f(t).error === 'forbidden'; });
+      }) && readTable_('JcTerms').rows.length === jcTermsBefore && readTable_('JcProspects').rows.length === jcProspectsBefore);
+    var jcArea = (me_({ token: tjE1 }).areas || []).filter(function (a) { return a.key === 'journey_class'; })[0];
+    check('jc: Journey Class tile is live for elders and absent for everyone else',
+      !!jcArea && jcArea.state === 'built' && keysOf(me_({ token: tjL }).areas).indexOf('journey_class') === -1 &&
+      keysOf(me_({ token: tjNo }).areas).indexOf('journey_class') === -1);
+    check('jc: every Journey action is in the allowlist',
+      ['journeyGet', 'jcSaveTerm', 'jcSaveWeek', 'jcSaveProspect', 'jcClaimProspect', 'jcSetProspectStatus', 'jcSaveStudent',
+        'jcSaveInterview', 'jcSaveChild', 'jcSaveVolunteer', 'jcDelete', 'jcSetAttendance', 'jcSaveChildcare']
+        .every(function (k) { return typeof ACTIONS[k] === 'function'; }));
+
+    // Terms: a first-class record with the curriculum and milestones.
+    check('jc: term validation (name, date, weeks, sessions ≤ weeks, status)',
+      isInvalid(jcSaveTerm_({ token: tjE1, name: ' ', startDate: '2027-01-14' }), 'name') &&
+      isInvalid(jcSaveTerm_({ token: tjE1, name: TEST_PREFIX + 'Bad', startDate: '2027-02-30' }), 'startDate') &&
+      isInvalid(jcSaveTerm_({ token: tjE1, name: TEST_PREFIX + 'Bad', startDate: '2027-01-14', weeks: 0 }), 'weeks') &&
+      isInvalid(jcSaveTerm_({ token: tjE1, name: TEST_PREFIX + 'Bad', startDate: '2027-01-14', weeks: 4, sessionsRequired: 5 }), 'sessionsRequired') &&
+      isInvalid(jcSaveTerm_({ token: tjE1, name: TEST_PREFIX + 'Bad', startDate: '2027-01-14', status: 'gone' }), 'status'));
+    var startJ = addDaysYmd_(todayJ, -14);   // weeks 1-2 held, week 3 is today
+    var T1 = jcSaveTerm_({ token: tjE1, name: TEST_PREFIX + 'Spring', startDate: startJ, classRoom: 'Room 3', childcareRoom: 'Room 2' });
+    var t1 = T1.ok && T1.term ? T1.term.id : '';
+    check('jc: elder adds a term with the defaults (8 weeks, 5 sessions, questionnaire due week 7)',
+      T1.ok && T1.term.weeks === 8 && T1.term.sessionsRequired === 5 && T1.term.questionnaireDueWeek === 7 &&
+      T1.term.status === 'active' && !T1.term.demo && T1.term.childcareRoom === 'Room 2', T1);
+    check('jc: a new term gets one week row each with the curriculum (Ch. 1 Chosen by God, Ch. 3 & 4, Ch. 9 untitled)',
+      T1.ok && T1.weeks.length === 8 && T1.weeks[0].chapter === '1' && T1.weeks[0].chapterTitle === 'Chosen by God' &&
+      T1.weeks[2].chapter === '3 & 4' && T1.weeks[2].chapterTitle === 'The Church & Membership' &&
+      T1.weeks[7].chapter === '9' && T1.weeks[7].chapterTitle === '' &&
+      readTable_('JcWeeks').rows.filter(function (w) { return w.termId === t1; }).length === 8, T1.weeks);
+    check('jc: milestones seeded (questionnaires due in week 7, core) and dates a week apart',
+      T1.ok && /questionnaire/i.test(T1.weeks[6].milestone) && T1.weeks[6].milestoneCore && T1.weeks[6].questionnaireDue &&
+      T1.weeks[0].milestone !== '' && T1.weeks[1].date === addDaysYmd_(startJ, 7));
+    check('jc: week status comes from the date (done / this week / upcoming); attendance opens on this week',
+      T1.ok && T1.weeks[0].status === 'done' && T1.weeks[1].status === 'done' && T1.weeks[2].status === 'this_week' &&
+      T1.weeks[3].status === 'upcoming' && T1.currentWeek === 3 && T1.dashboard.weeksDone === 3 && T1.dashboard.weeksTotal === 8,
+      T1.ok ? T1.weeks.map(function (w) { return w.date + ' ' + w.status; }) : T1);
+
+    // Schedule.
+    var W1 = jcSaveWeek_({ token: tjE1, id: T1.weeks[0].id, teacherId: jE2, chapterTitle: '=HYPERLINK("x")',
+      announcements: 'Bring a Bible.', milestoneCore: false, termId: t1 });
+    var w1row = findById_(readTable_('JcWeeks').rows, T1.weeks[0].id);
+    check('jc: schedule: teacher picked from the elders, chapter title stored as text, announcements kept',
+      W1.ok && W1.weeks[0].teacherName === TEST_PREFIX + 'JC Elder Two' && W1.weeks[0].chapterTitle === '=HYPERLINK("x")' &&
+      cgNoFormula('JcWeeks', w1row, 'chapterTitle') && W1.weeks[0].announcements === 'Bring a Bible.' && !W1.weeks[0].milestoneCore, W1);
+    check('jc: schedule: the teacher must be an active elder; bad date refused',
+      isInvalid(jcSaveWeek_({ token: tjE1, id: T1.weeks[0].id, teacherId: jL }), 'teacherId') &&
+      isInvalid(jcSaveWeek_({ token: tjE1, id: T1.weeks[0].id, date: '2027-13-01' }), 'date') &&
+      jcSaveWeek_({ token: tjE1, id: 'nope', milestone: 'x' }).error === 'not-found');
+
+    // Invite: prospects, manual add.
+    var P1 = jcSaveProspect_({ token: tjE1, name: TEST_PREFIX + 'Prospect One', phone: '555-0101',
+      email: TEST_PREFIX + 'P1@Example.test', household: TEST_PREFIX + 'House', notes: 'Met at the door',
+      firstSeen: addDaysYmd_(todayJ, -250), termId: t1 });
+    var p1 = P1.ok ? P1.prospectId : '';
+    var P1v = pv(P1, p1);
+    check('jc: elder adds a prospect by hand (contact, household, months at church, no marker yet, unclaimed)',
+      P1.ok && !!P1v && P1v.phone === '555-0101' && P1v.email === TEST_PREFIX + 'p1@example.test' &&
+      P1v.household === TEST_PREFIX + 'House' && P1v.monthsAt >= 7 && P1v.status === '' && !P1v.claimedBy &&
+      P1v.source === 'manual' && !P1v.demo, P1v || P1);
+    check('jc: prospect validation (name, email, future first-seen date, same name twice)',
+      isInvalid(jcSaveProspect_({ token: tjE1, name: '' }), 'name') &&
+      isInvalid(jcSaveProspect_({ token: tjE1, name: TEST_PREFIX + 'X', email: 'not-an-email' }), 'email') &&
+      isInvalid(jcSaveProspect_({ token: tjE1, name: TEST_PREFIX + 'X', firstSeen: addDaysYmd_(todayJ, 3) }), 'firstSeen') &&
+      isInvalid(jcSaveProspect_({ token: tjE1, name: TEST_PREFIX + 'prospect ONE' }), 'name'));
+    var P2 = jcSaveProspect_({ token: tjE1, name: TEST_PREFIX + 'Prospect Two' });
+    var p2 = P2.ok ? P2.prospectId : '';
+
+    // Claims: no doubling up; claimer or elder can release / hand on.
+    var c1 = jcClaimProspect_({ token: tjE1, id: p1, op: 'claim' });
+    check('jc: claiming shows who claimed', c1.ok && pv(c1, p1).claimedBy === jE1 &&
+      pv(c1, p1).claimedByName === TEST_PREFIX + 'JC Elder One' && pv(c1, p1).mine, pv(c1, p1));
+    var c2 = jcClaimProspect_({ token: tjE2, id: p1, op: 'claim' });
+    check('jc: someone already claimed can’t be claimed by a second elder (no doubling up)',
+      isInvalid(c2) && String(c2.message).indexOf('JC Elder One') !== -1 &&
+      findById_(readTable_('JcProspects').rows, p1).claimedBy === jE1, c2);
+    var c3 = jcClaimProspect_({ token: tjE2, id: p1, op: 'assign', personId: jE2 });
+    check('jc: an elder can reassign a claim', c3.ok && pv(c3, p1).claimedBy === jE2 && pv(c3, p1).claimedByName === TEST_PREFIX + 'JC Elder Two');
+    check('jc: assign needs an active person who may invite (a group leader is refused); bad op refused',
+      isInvalid(jcClaimProspect_({ token: tjE1, id: p1, op: 'assign', personId: jL }), 'personId') &&
+      isInvalid(jcClaimProspect_({ token: tjE1, id: p1, op: 'steal' }), 'op'));
+    var c5 = jcClaimProspect_({ token: tjE2, id: p1, op: 'unclaim' });
+    check('jc: the claimer releases the claim', c5.ok && !pv(c5, p1).claimedBy && !pv(c5, p1).claimedByName);
+
+    // Widening later is one array: give group leaders the area + invite (not contact, students or claimsAdmin).
+    var widened = JSON.parse(JSON.stringify(savedJcCaps));
+    widened.invite = ['elder', 'group_leader'];
+    JC_AREA_ROLES = ['elder', 'group_leader'];
+    JC_CAPS = widened;
+    var glGet = journeyGet_({ token: tjL });
+    var glP1 = pv(glGet, p1);
+    jcClaimProspect_({ token: tjE1, id: p1, op: 'claim' });
+    var glClaim = jcClaimProspect_({ token: tjL, id: p2, op: 'claim' });
+    var glUn = jcClaimProspect_({ token: tjL, id: p1, op: 'unclaim' });
+    var glContact = jcSaveProspect_({ token: tjL, id: p2, phone: '555-0199' });
+    var glStudent = jcSaveStudent_({ token: tjL, termId: t1, name: TEST_PREFIX + 'Nope' });
+    var glCommit = jcSetProspectStatus_({ token: tjL, id: p2, status: 'committed', termId: t1 });
+    JC_AREA_ROLES = savedJcArea;
+    JC_CAPS = savedJcCaps;
+    check('jc: widened later: invite without contact sees prospects without phone, email or household',
+      glGet.ok && !!glP1 && glP1.phone === undefined && glP1.email === undefined && glP1.household === '' &&
+      glGet.can.invite && !glGet.can.contact && !glGet.can.students, glP1 || glGet);
+    check('jc: widened later: can claim, but not release an elder’s claim, send contact details, add students or commit',
+      glClaim.ok && pv(glClaim, p2).claimedBy === jL && glUn.error === 'forbidden' && glContact.error === 'forbidden' &&
+      glStudent.error === 'forbidden' && glCommit.error === 'forbidden', [glClaim.error, glUn, glContact, glStudent, glCommit]);
+    check('jc: back to elder-only, the group leader is forbidden again', journeyGet_({ token: tjL }).error === 'forbidden');
+    jcClaimProspect_({ token: tjE1, id: p2, op: 'unclaim' });   // an elder may release anyone's claim
+
+    // Status markers; committed rolls into the term's students; not_now parks.
+    var s1 = jcSetProspectStatus_({ token: tjE1, id: p1, status: 'going_to_reach_out', termId: t1 });
+    check('jc: status marker records who changed it and when', s1.ok && pv(s1, p1).status === 'going_to_reach_out' &&
+      pv(s1, p1).statusByName === TEST_PREFIX + 'JC Elder One' && !!pv(s1, p1).statusAt, pv(s1, p1));
+    check('jc: unknown status refused', isInvalid(jcSetProspectStatus_({ token: tjE1, id: p1, status: 'maybe' }), 'status'));
+    var s2 = jcSetProspectStatus_({ token: tjE1, id: p1, status: 'committed', termId: t1 });
+    var stP1 = s2.ok ? sv(s2, s2.studentId) : null;
+    check('jc: committed puts the person on the term’s students (linked, contact copied)',
+      s2.ok && !!stP1 && stP1.name === TEST_PREFIX + 'Prospect One' && stP1.phone === '555-0101' && stP1.source === 'prospect' &&
+      stP1.prospectId === p1 && pv(s2, p1).studentId === stP1.id && s2.term.id === t1, s2.ok ? stP1 : s2);
+    jcSetProspectStatus_({ token: tjE1, id: p1, status: 'committed', termId: t1 });
+    check('jc: committing again adds no second student',
+      readTable_('JcStudents').rows.filter(function (r) { return r.prospectId === p1 && !r.deletedAt; }).length === 1);
+    var s3 = jcSetProspectStatus_({ token: tjE1, id: p1, status: 'not_now', termId: t1 });
+    check('jc: moving off committed before anything was recorded takes the student off (soft) and parks the person',
+      s3.ok && s3.studentRemoved === true && !!stP1 && !sv(s3, stP1.id) && pv(s3, p1).status === 'not_now' &&
+      !!findById_(readTable_('JcStudents').rows, stP1.id).deletedAt, s3.ok ? pv(s3, p1) : s3);
+    var s4 = jcSetProspectStatus_({ token: tjE1, id: p1, status: '', termId: t1 });
+    check('jc: a parked person is reset by hand', s4.ok && pv(s4, p1).status === '');
+
+    // Students and children.
+    var S1 = jcSaveStudent_({ token: tjE1, termId: t1, name: TEST_PREFIX + 'Student One', phone: '555-0111',
+      email: TEST_PREFIX + 's1@example.test', household: TEST_PREFIX + 'House One' });
+    var sid1 = S1.ok ? S1.studentId : '';
+    var S2 = jcSaveStudent_({ token: tjE1, termId: t1, name: TEST_PREFIX + 'Student Two' });
+    var sid2 = S2.ok ? S2.studentId : '';
+    check('jc: elder adds students; completeness flags a missing phone / email',
+      S1.ok && S2.ok && sv(S2, sid1).complete && !sv(S2, sid2).complete && sv(S2, sid2).missing.join(',') === 'phone,email' &&
+      S2.dashboard.enrolled === 2 && S2.dashboard.incompleteContact === 1, S2.ok ? sv(S2, sid2) : S2);
+    check('jc: same student name twice in a term refused; unknown term → not-found',
+      isInvalid(jcSaveStudent_({ token: tjE1, termId: t1, name: TEST_PREFIX + 'student one' }), 'name') &&
+      jcSaveStudent_({ token: tjE1, termId: 'nope', name: TEST_PREFIX + 'Z' }).error === 'not-found');
+    var C1 = jcSaveChild_({ token: tjE1, studentId: sid1, name: TEST_PREFIX + 'Child One', age: '4' });
+    var cid1 = C1.ok ? C1.childId : '';
+    check('jc: a child is linked to the student (and household) for childcare',
+      C1.ok && sv(C1, sid1).children.length === 1 && sv(C1, sid1).children[0].age === '4' &&
+      findById_(C1.children, cid1).household === TEST_PREFIX + 'House One', C1.ok ? C1.children : C1);
+
+    // Attendance: server-confirmed taps, counts, rate, eligibility and pace.
+    var a1 = jcSetAttendance_({ token: tjE1, termId: t1, week: 1, personType: 'student', personId: sid1, present: true });
+    jcSetAttendance_({ token: tjE1, termId: t1, week: 2, personType: 'student', personId: sid1, present: true });
+    var a3 = jcSetAttendance_({ token: tjE1, termId: t1, week: 1, personType: 'student', personId: sid2, present: true });
+    var a4 = jcSetAttendance_({ token: tjE1, termId: t1, week: 1, personType: 'student', personId: sid2, present: false });
+    check('jc: an attendance tap is confirmed with the week’s present count',
+      a1.ok && a1.present === true && a1.presentCount === 1 && a3.presentCount === 2 && a4.ok && a4.present === false &&
+      a4.presentCount === 1 && a4.total === 2, [a1, a3, a4]);
+    check('jc: one attendance row per person per week (the second tap updates it)',
+      readTable_('JcAttendance').rows.filter(function (r) { return r.termId === t1 && r.personId === sid2 && toInt_(r.week) === 1; }).length === 1);
+    check('jc: attendance validation (week range, present flag, person type, person not in the term)',
+      isInvalid(jcSetAttendance_({ token: tjE1, termId: t1, week: 9, personType: 'student', personId: sid1, present: true }), 'week') &&
+      isInvalid(jcSetAttendance_({ token: tjE1, termId: t1, week: 0, personType: 'student', personId: sid1, present: true }), 'week') &&
+      isInvalid(jcSetAttendance_({ token: tjE1, termId: t1, week: 1, personType: 'student', personId: sid1, present: 'yes' }), 'present') &&
+      isInvalid(jcSetAttendance_({ token: tjE1, termId: t1, week: 1, personType: 'guest', personId: sid1, present: true }), 'personType') &&
+      jcSetAttendance_({ token: tjE1, termId: t1, week: 1, personType: 'student', personId: stP1 ? stP1.id : 'x', present: true }).error === 'not-found' &&
+      jcSetAttendance_({ token: tjE1, termId: t1, week: 1, personType: 'student', personId: cid1, present: true }).error === 'not-found');
+    var g1 = journeyGet_({ token: tjE1, termId: t1 });
+    check('jc: attended, rate and pace per student (2 of 3 held → on track; 0 of 3 with 5 left of 5 needed → at risk)',
+      g1.ok && sv(g1, sid1).attended === 2 && sv(g1, sid1).rate === 67 && sv(g1, sid1).pace === 'on_track' &&
+      !sv(g1, sid1).eligible && sv(g1, sid2).attended === 0 && sv(g1, sid2).pace === 'at_risk', g1.ok ? g1.students : g1);
+    check('jc: week present count + %, and average attendance over the weeks held',
+      g1.ok && g1.weeks[0].presentCount === 1 && g1.weeks[0].attendancePct === 50 && g1.weeks[3].attendancePct === null &&
+      g1.dashboard.avgAttendance === 33 && g1.attendance.student['1'].indexOf(sid1) !== -1, g1.ok ? g1.dashboard : g1);
+    var gReq2 = jcSaveTerm_({ token: tjE1, id: t1, sessionsRequired: 2 });
+    var gReq8 = jcSaveTerm_({ token: tjE1, id: t1, sessionsRequired: 8 });
+    check('jc: eligibility follows the term’s sessions required (2 → met; 8 → below pace for both)',
+      gReq2.ok && sv(gReq2, sid1).eligible && sv(gReq2, sid1).pace === 'met' && gReq2.dashboard.metRequirement === 1 &&
+      gReq8.ok && sv(gReq8, sid1).pace === 'below' && gReq8.dashboard.belowPace === 2, [gReq2.dashboard, gReq8.dashboard]);
+    jcSaveTerm_({ token: tjE1, id: t1, sessionsRequired: 5 });
+
+    // Interviews: the membership pipeline status.
+    var i0 = sv(journeyGet_({ token: tjE1, termId: t1 }), sid1);
+    var i1 = jcSaveInterview_({ token: tjE1, id: sid1, questionnaireReceived: true });
+    var i2 = jcSaveInterview_({ token: tjE1, id: sid1, interviewDate: addDaysYmd_(todayJ, 5), interviewTime: '18:30',
+      interviewElderId: jE2, interviewLocation: 'Church office', bgStatus: 'not_required' });
+    var i3 = jcSaveInterview_({ token: tjE1, id: sid1, interviewDate: addDaysYmd_(todayJ, -1), joining: 'yes' });
+    check('jc: interview status: needs questionnaire → needs interview date → scheduled (days out) → needs sessions',
+      i0.interviewStatus === 'needs_questionnaire' && i1.ok && sv(i1, sid1).interviewStatus === 'needs_interview_date' &&
+      sv(i1, sid1).questionnaireDate === todayJ && i2.ok && sv(i2, sid1).interviewStatus === 'scheduled' &&
+      sv(i2, sid1).daysOut === 5 && sv(i2, sid1).interviewElderName === TEST_PREFIX + 'JC Elder Two' &&
+      sv(i2, sid1).interviewTime === '18:30' && i3.ok && sv(i3, sid1).interviewStatus === 'needs_sessions',
+      [i0.interviewStatus, i1.ok && sv(i1, sid1), i2.ok && sv(i2, sid1), i3.ok && sv(i3, sid1)]);
+    var i4 = jcSaveTerm_({ token: tjE1, id: t1, sessionsRequired: 2 });
+    check('jc: interview held + joining yes + attendance met → Ready (dashboard counts it)',
+      i4.ok && sv(i4, sid1).interviewStatus === 'ready' && i4.dashboard.ready === 1 && i4.dashboard.questionnairesIn === 1 &&
+      i4.dashboard.questionnairesOut === 1 && i4.dashboard.interviewsScheduled === 1 && i4.dashboard.joining.yes === 1, i4.dashboard);
+    var i5 = jcSaveInterview_({ token: tjE1, id: sid1, joining: 'no' });
+    check('jc: joining no → Not joining', i5.ok && sv(i5, sid1).interviewStatus === 'not_joining' && i5.dashboard.joining.no === 1);
+    jcSaveTerm_({ token: tjE1, id: t1, sessionsRequired: 5 });
+    check('jc: interview validation (background check, elder, time, joining)',
+      isInvalid(jcSaveInterview_({ token: tjE1, id: sid1, bgStatus: 'ok' }), 'bgStatus') &&
+      isInvalid(jcSaveInterview_({ token: tjE1, id: sid1, interviewElderId: jL }), 'interviewElderId') &&
+      isInvalid(jcSaveInterview_({ token: tjE1, id: sid1, interviewTime: '25:00' }), 'interviewTime') &&
+      isInvalid(jcSaveInterview_({ token: tjE1, id: sid1, joining: 'maybe' }), 'joining'));
+    var longNote = new Array(400).join('n');
+    var i6 = jcSaveInterview_({ token: tjE1, id: sid1, notes: longNote });
+    check('jc: interview notes stay light (capped at 300 characters)', i6.ok && sv(i6, sid1).notes.length === 300);
+
+    // Childcare: volunteers, background-check lookup, warnings, child attendance.
+    var V1 = jcSaveVolunteer_({ token: tjE1, name: TEST_PREFIX + 'Vol Cleared', bgStatus: 'cleared', bgDate: addDaysYmd_(todayJ, -30), termId: t1 });
+    var V2 = jcSaveVolunteer_({ token: tjE1, name: TEST_PREFIX + 'Vol Pending', bgStatus: 'pending', termId: t1 });
+    check('jc: childcare volunteers saved; a second volunteer with the same name and a bad status are refused',
+      V1.ok && V2.ok && findById_(V2.volunteers, V1.volunteerId).cleared && !findById_(V2.volunteers, V2.volunteerId).cleared &&
+      isInvalid(jcSaveVolunteer_({ token: tjE1, name: TEST_PREFIX + 'vol cleared' }), 'name') &&
+      isInvalid(jcSaveVolunteer_({ token: tjE1, name: TEST_PREFIX + 'Vol X', bgStatus: 'done' }), 'bgStatus'));
+    var CC = jcSaveChildcare_({ token: tjE1, termId: t1, week: 4,
+      volunteers: [TEST_PREFIX + 'vol cleared', TEST_PREFIX + 'Vol Pending', TEST_PREFIX + 'Nobody'], confirmed: false, notes: 'Snack time' });
+    var cc4 = CC.ok ? CC.childcare[3] : null;
+    check('jc: childcare volunteers matched by name: cleared / not cleared / unmatched; room from the term',
+      CC.ok && cc4.volunteers.map(function (v) { return v.match; }).join(',') === 'cleared,not_cleared,unmatched' &&
+      cc4.room === 'Room 2' && cc4.notes === 'Snack time' && cc4.warnings.indexOf('unmatched') !== -1, cc4 || CC);
+    check('jc: dashboard childcare warnings: unstaffed weeks ahead, volunteers not cleared, not confirmed (past weeks ignored)',
+      CC.ok && CC.dashboard.childcare.unstaffed.indexOf(5) !== -1 && CC.dashboard.childcare.unstaffed.indexOf(4) === -1 &&
+      CC.dashboard.childcare.unstaffed.indexOf(1) === -1 && CC.dashboard.childcare.notCleared.length === 2 &&
+      CC.dashboard.childcare.unconfirmed.indexOf(4) !== -1, CC.ok ? CC.dashboard.childcare : CC);
+    check('jc: at most 3 volunteers a week; week outside the term refused',
+      isInvalid(jcSaveChildcare_({ token: tjE1, termId: t1, week: 4, volunteers: ['a', 'b', 'c', 'd'] }), 'volunteers') &&
+      isInvalid(jcSaveChildcare_({ token: tjE1, termId: t1, week: 9, room: 'x' }), 'week'));
+    var ca = jcSetAttendance_({ token: tjE1, termId: t1, week: 3, personType: 'child', personId: cid1, present: true });
+    var gC = journeyGet_({ token: tjE1, termId: t1 });
+    check('jc: child attendance → kids in for that week (children are never students)',
+      ca.ok && ca.presentCount === 1 && gC.ok && gC.childcare[2].kidsIn === 1 && gC.attendance.child['3'].indexOf(cid1) !== -1 &&
+      sv(gC, sid1).attended === 2, ca);
+
+    // Soft delete.
+    var dP = jcDelete_({ token: tjE1, kind: 'prospect', id: p2, termId: t1 });
+    check('jc: delete is soft (row kept with deletedAt, gone from the list)',
+      dP.ok && !pv(dP, p2) && !!findById_(readTable_('JcProspects').rows, p2).deletedAt && dP.term.id === t1);
+    check('jc: deleting again → not-found; unknown kind → validation-error',
+      jcDelete_({ token: tjE1, kind: 'prospect', id: p2 }).error === 'not-found' &&
+      isInvalid(jcDelete_({ token: tjE1, kind: 'people', id: p2 }), 'kind'));
+
+    // Archived terms stay readable as history and are frozen.
+    var arc = jcSaveTerm_({ token: tjE1, id: t1, status: 'archived' });
+    var arcGet = journeyGet_({ token: tjE1, termId: t1 });
+    check('jc: an archived term stays readable as history', arc.ok && arc.term.status === 'archived' && arcGet.ok &&
+      arcGet.students.length === 2 && !arcGet.terms.filter(function (t) { return t.id === t1; })[0].current);
+    check('jc: an archived term is frozen (schedule, attendance, students, interviews, childcare, commit)',
+      isInvalid(jcSaveWeek_({ token: tjE1, id: T1.weeks[1].id, milestone: 'x' })) &&
+      isInvalid(jcSetAttendance_({ token: tjE1, termId: t1, week: 1, personType: 'student', personId: sid2, present: true })) &&
+      isInvalid(jcSaveStudent_({ token: tjE1, termId: t1, name: TEST_PREFIX + 'Late' })) &&
+      isInvalid(jcSaveInterview_({ token: tjE1, id: sid1, joining: 'yes' })) &&
+      isInvalid(jcSaveChildcare_({ token: tjE1, termId: t1, week: 5, room: 'x' })) &&
+      isInvalid(jcSetProspectStatus_({ token: tjE1, id: p1, status: 'committed', termId: t1 }), 'termId'));
+    var rst = jcSaveTerm_({ token: tjE1, id: t1, status: 'active' });
+    check('jc: restoring the term opens it again', rst.ok && rst.term.status === 'active');
+
+    // Planning Center: built but OFF unless switched on (fetch seam: fixture pages + fake credentials, no network).
+    TEST_PC_FETCHES = [];
+    TEST_PC_CREDS = { appId: 'fake-app-id', secret: 'fake-secret' };
+    TEST_JC_PC = null;
+    var pcOff = syncJourneyPlanningCenter_();
+    check('jc pc: off by default → skipped, no Planning Center call, nothing written',
+      pcOff.ok && /disabled/.test(String(pcOff.skipped)) && TEST_PC_FETCHES.length === 0, pcOff);
+    check('jc pc: the app reports the sync as off', journeyGet_({ token: tjE1 }).pcSync === false);
+    TEST_JC_PC = { enabled: true };
+    TEST_PC_CREDS = null;
+    var pcNoCreds = syncJourneyPlanningCenter_();
+    check('jc pc: on but no credentials → skipped, no call', pcNoCreds.ok && !!pcNoCreds.skipped && TEST_PC_FETCHES.length === 0);
+    TEST_PC_CREDS = { appId: 'fake-app-id', secret: 'fake-secret' };
+    var oldCreated = addDaysYmd_(todayJ, -400) + 'T15:00:00Z';
+    TEST_PC_PAGES = [{
+      data: [
+        { type: 'Person', id: TEST_PREFIX + 'pc1', attributes: { name: TEST_PREFIX + 'PC Person One', membership: 'Regular Attender',
+          created_at: oldCreated }, relationships: { emails: { data: [{ type: 'Email', id: 'e1' }] },
+          phone_numbers: { data: [{ type: 'PhoneNumber', id: 'ph1' }] } } },
+        { type: 'Person', id: TEST_PREFIX + 'pc2', attributes: { name: TEST_PREFIX + 'PC Member', membership: 'Member', created_at: oldCreated } },
+        { type: 'Person', id: TEST_PREFIX + 'pc3', attributes: { name: TEST_PREFIX + 'PC Child', child: true, created_at: oldCreated } },
+        { type: 'Person', id: TEST_PREFIX + 'pc4', attributes: { name: TEST_PREFIX + 'PC Newcomer', created_at: todayJ + 'T12:00:00Z' } }
+      ],
+      included: [{ type: 'Email', id: 'e1', attributes: { address: TEST_PREFIX + 'pc1@example.test', primary: true } },
+        { type: 'PhoneNumber', id: 'ph1', attributes: { number: '555-0177', primary: true } }],
+      links: {}
+    }];
+    var pcRows = function () {
+      return readTable_('JcProspects').rows.filter(function (r) { return String(r.externalId).indexOf(TEST_PREFIX) === 0 && !r.deletedAt; });
+    };
+    var pcRun1 = syncJourneyPlanningCenter_();
+    var pcFirst = pcRows()[0] || {};
+    check('jc pc: switched on: People → prospects (6+ months, not members, not children) with email and phone',
+      pcRun1.ok && pcRun1.prospects.inserted === 1 && pcRows().length === 1 && pcFirst.name === TEST_PREFIX + 'PC Person One' &&
+      pcFirst.email === TEST_PREFIX + 'pc1@example.test' && pcFirst.phone === '555-0177' && pcFirst.source === 'planningcenter' &&
+      TEST_PC_FETCHES[0].indexOf('https://api.planningcenteronline.com/people/v2/people?') === 0 &&
+      TEST_PC_FETCHES[0].indexOf(encodeURIComponent('where[created_at][lte]')) !== -1, [pcRun1, pcRows()]);
+    var pcId = pcFirst.id;
+    jcClaimProspect_({ token: tjE1, id: pcId, op: 'claim' });
+    jcSetProspectStatus_({ token: tjE1, id: pcId, status: 'reached_out' });
+    TEST_PC_PAGES[0].data[0].attributes.name = TEST_PREFIX + 'PC Person Renamed';
+    var pcRun2 = syncJourneyPlanningCenter_();
+    var pcRow = findById_(readTable_('JcProspects').rows, pcId) || {};
+    check('jc pc: the next sync updates the name and keeps the claim and marker (no duplicate)',
+      pcRun2.ok && pcRun2.prospects.updated === 1 && pcRun2.prospects.inserted === 0 && pcRow.name === TEST_PREFIX + 'PC Person Renamed' &&
+      pcRow.claimedBy === jE1 && pcRow.status === 'reached_out' && pcRows().length === 1, [pcRun2, pcRow]);
+    TEST_PC_PAGES = [{ data: [{ type: 'Person', id: TEST_PREFIX + 'pc5', attributes: { name: TEST_PREFIX + 'PC Five', created_at: oldCreated } }], links: {} }];
+    syncJourneyPlanningCenter_();
+    TEST_PC_PAGES = [{ data: [], links: {} }];
+    var pcRun4 = syncJourneyPlanningCenter_();
+    check('jc pc: someone no longer returned is removed only while nobody has claimed or marked them',
+      pcRun4.ok && pcRun4.prospects.removed === 1 && pcRows().length === 1 && pcRows()[0].id === pcId, [pcRun4, pcRows()]);
+    TEST_JC_PC = { enabled: true, registrationId: 'signup-1', termId: t1 };
+    TEST_PC_PAGES = [{ data: [
+      { type: 'Attendee', id: TEST_PREFIX + 'att1', attributes: { first_name: TEST_PREFIX + 'Signup', last_name: 'One',
+        email_address: TEST_PREFIX + 'att1@example.test', phone_number: '555-0188' } },
+      { type: 'Attendee', id: TEST_PREFIX + 'att2', attributes: { name: TEST_PREFIX + 'Canceled Signup', canceled: true } }
+    ], links: {} }];
+    var pcReg = syncJourneyPlanningCenter_();
+    var regRows = function () {
+      return readTable_('JcStudents').rows.filter(function (r) { return r.termId === t1 && String(r.externalId).indexOf(TEST_PREFIX) === 0 && !r.deletedAt; });
+    };
+    check('jc pc: signups → students of the term (Planning Center profile set), canceled skipped',
+      pcReg.ok && pcReg.students && pcReg.students.inserted === 1 && regRows().length === 1 &&
+      regRows()[0].name === TEST_PREFIX + 'Signup One' && bool_(regRows()[0].pcProfile) &&
+      TEST_PC_FETCHES.some(function (u) { return u.indexOf('/registrations/v2/signups/signup-1/attendees?') !== -1; }), [pcReg, regRows()]);
+    var pcReg2 = syncJourneyPlanningCenter_();
+    check('jc pc: signups upsert by Planning Center id (no duplicate on the next run)',
+      pcReg2.ok && pcReg2.students.inserted === 0 && regRows().length === 1);
+    TEST_JC_PC = null;
+    TEST_PC_PAGES = [];
+    TEST_PC_CREDS = null;
+
+    // Logging.
+    var jcLogs = readTable_('Log').rows.filter(function (r) { return r.targetType === 'journey' && [jE1, jE2, jL].indexOf(r.actorId) !== -1; });
+    var uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+    check('jc: changes logged (targetType journey) with ids only: no names, phones, emails or notes',
+      jcLogs.length >= 15 && jcLogs.every(function (r) {
+        var det = String(r.detail).replace(uuidRe, '');
+        return det.indexOf(TEST_PREFIX) === -1 && det.indexOf('555') === -1 && det.indexOf('@') === -1 &&
+          det.indexOf('Met at the door') === -1 && det.indexOf('Snack') === -1;
+      }), jcLogs.length);
+    check('jc: attendance taps write no Log rows (each attendance row keeps markedBy + updatedAt)',
+      !readTable_('Log').rows.some(function (r) { return /^jc\.attendance/.test(r.action) && [jE1, jE2].indexOf(r.actorId) !== -1; }) &&
+      readTable_('JcAttendance').rows.some(function (r) { return r.termId === t1 && r.markedBy === jE1 && !!r.updatedAt; }));
+    var uJc = getUpdates_({ token: tjE1 });
+    check('jc: Updates feed never shows Journey rows',
+      uJc.ok && uJc.updates.every(function (u) { return u.kind === 'project' || u.kind === 'task'; }));
+
+    // Demo seed + purge (in runTests they only see this run's own rows).
+    var seedBlocked = seedJourneyDemo_();
+    check('jc demo: seeding refuses while a real (non-demo) term is active', !seedBlocked.ok && /real Journey term/.test(String(seedBlocked.message)), seedBlocked);
+    jcSaveTerm_({ token: tjE1, id: t1, status: 'archived' });
+    var seeded = seedJourneyDemo_();
+    var demoGet = seeded.ok ? journeyGet_({ token: tjE1, termId: seeded.termId }) : {};
+    check('jc demo: seed adds one demo term with made-up people, every row flagged demo, banner on',
+      seeded.ok && seeded.prospects === 8 && seeded.students === 7 && demoGet.ok && demoGet.demo === true && demoGet.term.demo &&
+      demoGet.students.length === 7 && demoGet.students.every(function (s) { return s.demo && /^Demo /.test(s.name); }) &&
+      demoGet.prospects.filter(function (x) { return x.demo && /^Demo Prospect /.test(x.name); }).length >= 8 &&
+      demoGet.volunteers.filter(function (v) { return v.demo; }).length >= 3, seeded);
+    check('jc demo: the demo term has a story to show (weeks held, ready students, childcare warnings, claims)',
+      demoGet.ok && demoGet.dashboard.weeksDone >= 6 && demoGet.dashboard.ready >= 1 &&
+      demoGet.dashboard.childcare.unstaffed.indexOf(8) !== -1 && demoGet.dashboard.childcare.notCleared.length >= 1 &&
+      demoGet.prospects.some(function (x) { return x.demo && x.claimedByName === 'Demo Elder One'; }), demoGet.dashboard);
+    check('jc demo: seeding twice is refused', !seedJourneyDemo_().ok);
+    var purged = seeded.ok ? purgeJourneyDemo_() : { ok: false };
+    var expectRemoved = 1 + 8 + 7 + 8 + 3 + (seeded.attendance || 0) + 3 + 7;
+    check('jc demo: purge removes exactly the demo rows and keeps everything else',
+      purged.ok && purged.removed === expectRemoved && !findById_(readTable_('JcTerms').rows, seeded.termId) &&
+      !!findById_(readTable_('JcProspects').rows, p1) && !!findById_(readTable_('JcTerms').rows, t1) &&
+      !!findById_(readTable_('JcStudents').rows, sid1), [purged, expectRemoved]);
+
+    // Security batch 1 (M4): outside runTests, __test__ names / emails / titles are refused everywhere they can be saved.
+    TEST_ALLOW_RESERVED_ = false;
+    var rsv = TEST_PREFIX + 'Reserved';
+    var isReserved = function (r, field) { return r.error === 'validation-error' && r.field === field &&
+      String(r.message).indexOf('reserved') !== -1; };
+    var rsvResults = [
+      isReserved(savePerson_({ token: tkE1, name: rsv, email: 'reserved.person@example.test', roles: [] }), 'name'),
+      isReserved(savePerson_({ token: tkE1, name: 'Plain Name', email: TEST_PREFIX + 'x@example.test', roles: [] }), 'email'),
+      isReserved(savePerson_({ token: tkE1, name: '  ' + rsv, email: 'reserved.person@example.test', roles: [] }), 'name'),
+      isReserved(saveProject_({ token: tkE1, title: rsv }), 'title'),
+      isReserved(saveTask_({ token: tkE1, projectId: 'p', title: rsv }), 'title'),
+      isReserved(saveDesignRequest_({ token: tkE1, title: rsv }), 'title'),
+      isReserved(saveEvent_({ token: tkE1, title: rsv, date: '2026-12-20' }), 'title'),
+      isReserved(cgSaveGroup_({ token: tkE1, name: rsv }), 'name'),
+      isReserved(cgSaveGuest_({ token: tkE1, groupId: g2, name: rsv }), 'name'),
+      isReserved(cgSaveGuide_({ token: tkE1, kind: 'page', title: rsv, body: 'x' }), 'title'),
+      isReserved(jcSaveTerm_({ token: tkE1, name: rsv, startDate: '2027-01-14' }), 'name'),
+      isReserved(jcSaveProspect_({ token: tkE1, name: rsv }), 'name'),
+      isReserved(jcSaveProspect_({ token: tkE1, name: 'Plain Name', email: TEST_PREFIX + 'x@example.test' }), 'email'),
+      isReserved(jcSaveStudent_({ token: tkE1, termId: 'x', name: rsv }), 'name'),
+      isReserved(jcSaveChild_({ token: tkE1, studentId: 'x', name: rsv }), 'name'),
+      isReserved(jcSaveVolunteer_({ token: tkE1, name: rsv }), 'name')
+    ];
+    TEST_ALLOW_RESERVED_ = true;
+    check('reserved: __test__ names, emails and titles are refused outside runTests (validation-error)',
+      rsvResults.every(function (x) { return x === true; }) &&
+      !readTable_('People').rows.some(function (r) { return normEmail_(r.email) === 'reserved.person@example.test'; }), rsvResults);
+
+    // Security batch 1 (M4): cleanup deletes exactly the registered ids, never a row that only looks like test data.
+    var decoyId = Utilities.getUuid(), regId = Utilities.getUuid();
+    var savedCreated = TEST_CREATED_;
+    TEST_CREATED_ = null;                                            // not registered: stands in for a real row
+    appendRow_('Log', { id: decoyId, at: isoNow_(), actorId: TEST_PREFIX + 'decoy', action: TEST_PREFIX + 'decoy',
+      targetType: 'test', targetId: TEST_PREFIX + 'decoy', projectId: '', affectedPersonId: '', detail: TEST_PREFIX + 'decoy' });
+    TEST_CREATED_ = savedCreated;
+    appendRow_('Log', { id: regId, at: isoNow_(), actorId: TEST_PREFIX + 'reg', action: TEST_PREFIX + 'reg',
+      targetType: 'test', targetId: '', projectId: '', affectedPersonId: '', detail: '' });
+    var oneReg = { Log: {} };
+    oneReg.Log[regId] = true;
+    cleanupTestData_(oneReg);
+    var logAfterCleanup = readTable_('Log').rows;
+    var decoyKept = !!findById_(logAfterCleanup, decoyId);
+    var regGone = !findById_(logAfterCleanup, regId);
+    deleteWhere_('Log', function (r) { return r.id === decoyId; });  // remove the decoy by its exact id
+    check('cleanup: deletes registered ids only (an unregistered __test__-looking row is left alone)',
+      decoyKept && regGone && !findById_(readTable_('Log').rows, decoyId), { decoyKept: decoyKept, regGone: regGone });
 
     // Safety: no real mail was sent.
     check('all emails captured in TEST_MODE', sentEmails.every(function (m) { return m.to.indexOf(TEST_PREFIX) === 0; }));
   } catch (err) {
     results.push({ name: 'test harness', pass: false, detail: String(err && err.stack ? err.stack : err) });
   } finally {
-    try { cleanupTestData_(); } finally {
+    try {
+      saveTestRegistry_();
+      cleanupTestData_(TEST_CREATED_);
+      clearTestRegistry_();
+    } finally {
       TEST_MODE = false;
+      TEST_ALLOW_RESERVED_ = false;
+      TEST_CREATED_ = null;
+      TEST_CACHE_ = {};
+      TEST_AUTH_BEFORE_TOUCH_ = null;
       TEST_CLOCK_OFFSET_MS = 0;
       sentEmails = [];
       TEST_PC_PAGES = [];
       TEST_PC_CREDS = null;
       TEST_PC_FETCHES = [];
       TEST_MAIL_QUOTA = 1500;
-      TEST_CG_SOURCE = null;
+      CODE_GLOBAL_MAX = savedGlobalMax;            // two checks below lower these caps for a moment
+      CG_PLACE_MAX_PER_HOUR = savedPlaceMax;
+      JC_AREA_ROLES = savedJcArea;
+      JC_CAPS = savedJcCaps;
+      TEST_JC_PC = null;
       try { SpreadsheetApp.flush(); } finally { runLock.releaseLock(); }
     }
   }
@@ -5515,84 +8513,52 @@ function runTests() {
   return summary;
 }
 
-/** Removes every __test__ row from People, Codes, Devices, Log, Projects, Tasks, DesignRequests and Events. */
-function cleanupTestData_() {
+/**
+ * Deletes exactly the rows a test run created: registry = {tab: {id: true}} (TEST_CREATED_, filled by appendRow_ /
+ * appendRows_ while TEST_MODE is on). Matching is by the exact id only — never by a name, email or __test__ prefix, so
+ * no real row can ever be swept up (security batch 1). Tabs without an id column (Settings, CgLegacyLeaders) are never
+ * touched (tests don't add rows to them).
+ */
+function cleanupTestData_(registry) {
+  if (!registry) return;
   var lock = scriptLock_(30000);   // no-op inside runTests (TEST_MODE), which already holds the script lock
   if (!lock) throw new Error('cleanupTestData_: busy');
   try {
-    var people = readTable_('People');
-    var testIds = {};
-    var testEmailHashes = {};
-    people.rows.forEach(function (r) {
-      if (isTestPerson_(r)) {
-        testIds[r.id] = true;
-        testEmailHashes[hmac_('email:' + normEmail_(r.email))] = true;
-      }
-    });
-    // (pastor.* = names used by runs before the Elder role merge, so their leftover Codes are cleaned too.)
-    ['member.a', 'member.b', 'elder.c', 'pastor.c', 'member.d', 'nobody', 'inj',
-     'elder.p1', 'elder.p1b', 'elder.p2', 'pastor.p1', 'pastor.p1b', 'pastor.p2', 'member.m1', 'member.m2', 'member.m2b', 'new.n1', 'dup.x',
-     'leader.g', 'design.ds', 'design.ds2', 'calendar.cal', 'elder.e',
-     'step3.elder', 'step3.owner', 'step3.assignee', 'step3.design', 'step3.optout',
-     'cg.e1', 'cg.e2', 'cg.e3', 'cg.l1', 'cg.l2', 'cg.gl0', 'cg.none', 'cg.off'].forEach(function (n) {
-      testEmailHashes[hmac_('email:' + TEST_PREFIX + n + '@example.test')] = true;
-    });
-    var isTest = function (v) { return String(v).indexOf(TEST_PREFIX) === 0 || !!testIds[v]; };
-    deleteWhere_('People', function (r) { return !!testIds[r.id]; });
-    deleteWhere_('Codes', function (r) { return !!testEmailHashes[r.emailHash]; });
-    deleteWhere_('Devices', function (r) {
-      return isTest(r.personId) || r.label.indexOf(TEST_PREFIX) === 0;
-    });
-    // Step 3 tests create projects through saveProject (UUID ids, __test__ titles, __test__ owners).
-    var testProjects = {};
-    readTable_('Projects').rows.forEach(function (r) {
-      if (isTest(r.id) || isTest(r.ownerId) || String(r.title).indexOf(TEST_PREFIX) === 0) testProjects[r.id] = true;
-    });
-    deleteWhere_('Log', function (r) {
-      return isTest(r.actorId) || isTest(r.targetId) || isTest(r.affectedPersonId) || !!testProjects[r.projectId];
-    });
-    deleteWhere_('Tasks', function (r) {
-      return isTest(r.id) || isTest(r.projectId) || !!testProjects[r.projectId] || String(r.title).indexOf(TEST_PREFIX) === 0;
-    });
-    deleteWhere_('Projects', function (r) { return !!testProjects[r.id]; });
     var ss = SpreadsheetApp.getActiveSpreadsheet();
-    if (ss.getSheetByName('DesignRequests')) {
-      deleteWhere_('DesignRequests', function (r) {
-        return isTest(r.requesterId) || String(r.title).indexOf(TEST_PREFIX) === 0;
-      });
-    }
-    if (ss.getSheetByName('Events')) {
-      deleteWhere_('Events', function (r) {
-        return isTest(r.createdBy) || String(r.title).indexOf(TEST_PREFIX) === 0 ||
-          String(r.externalId || '').indexOf(TEST_PREFIX) === 0;
-      });
-    }
-    // Part 2 (Community Groups): rows made by test people, __test__ names/titles, or the import fixture (__test__ old ids).
-    if (CG_TABS.every(function (n) { return !!ss.getSheetByName(n); })) {
-      var pre = function (v) { return String(v || '').replace(/^'/, '').indexOf(TEST_PREFIX) === 0; };
-      var legacyTest = function (v) { return /^(material:|lesson:)?__test__/.test(String(v || '')); };
-      var cgGroups = {};
-      readTable_('CgGroups').rows.forEach(function (r) {
-        if (pre(r.name) || isTest(r.createdBy) || legacyTest(r.legacyId)) cgGroups[r.id] = true;
-      });
-      var cgHh = {};
-      readTable_('CgHouseholds').rows.forEach(function (r) { if (legacyTest(r.legacyId)) cgHh[r.id] = true; });
-      deleteWhere_('CgMembers', function (r) { return !!cgGroups[r.groupId] || isTest(r.personId) || isTest(r.createdBy); });
-      deleteWhere_('CgPlacements', function (r) {
-        return !!cgGroups[r.groupId] || !!cgHh[r.householdId] || isTest(r.addedBy) || legacyTest(r.legacyId);
-      });
-      deleteWhere_('CgGuests', function (r) {
-        return !!cgGroups[r.groupId] || isTest(r.loggedBy) || pre(r.name) || legacyTest(r.legacyId);
-      });
-      deleteWhere_('CgHouseholdPeople', function (r) { return !!cgHh[r.householdId] || legacyTest(r.legacyId); });
-      deleteWhere_('CgHouseholds', function (r) { return !!cgHh[r.id]; });
-      deleteWhere_('CgGuide', function (r) { return pre(r.title) || isTest(r.createdBy) || legacyTest(r.legacyId); });
-      deleteWhere_('CgLegacyLeaders', function (r) { return legacyTest(r.legacyId); });
-      deleteWhere_('CgGroups', function (r) { return !!cgGroups[r.id]; });
-    }
+    Object.keys(registry).forEach(function (name) {
+      var ids = registry[name];
+      if (!ids || !TABS[name] || TABS[name].indexOf('id') === -1 || !ss.getSheetByName(name)) return;
+      if (!Object.keys(ids).length) return;
+      deleteWhere_(name, function (r) { return !!r.id && ids[r.id] === true; });
+    });
   } finally {
     try { flush_(); } finally { lock.releaseLock(); }
   }
+}
+
+/** Saves this run's id registry to the cache (only when it changed). Never throws: a cache hiccup must not fail tests. */
+function saveTestRegistry_() {
+  if (!TEST_CREATED_ || !TEST_REGISTRY_DIRTY_) return;
+  try {
+    CacheService.getScriptCache().put(TEST_REGISTRY_KEY, JSON.stringify(TEST_CREATED_), RC_CACHE_TTL_S);
+    TEST_REGISTRY_DIRTY_ = false;
+  } catch (e) {
+    console.error('saveTestRegistry_: ' + e);
+  }
+}
+
+/** The id registry of an earlier run that never reached its cleanup, or null. */
+function loadTestRegistry_() {
+  try {
+    var v = JSON.parse(CacheService.getScriptCache().get(TEST_REGISTRY_KEY) || 'null');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function clearTestRegistry_() {
+  try { CacheService.getScriptCache().remove(TEST_REGISTRY_KEY); } catch (e) { console.error('clearTestRegistry_: ' + e); }
 }
 
 /**

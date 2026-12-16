@@ -585,6 +585,16 @@ button.cg-item-head .chev{transform:rotate(90deg)}
 .cg-item.open .cg-item-body{animation:cgfade .25s var(--ease)}
 @keyframes cgfade{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
 .cg-item-foot{margin-top:8px;gap:8px}
+/* people linking (Dec 16): tappable adult name, team badge, role sheet */
+.cg-people li.cg-has-role{align-items:center}
+.cg-people .cg-person-tap{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px;min-height:44px;padding:0;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.cg-people .cg-person-tap .name{text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:3px}
+.cg-people .cg-badge{flex:none}
+.cg-seg-roles{flex-wrap:wrap;border-radius:22px}
+.cg-seg-roles button{flex:1 1 30%;min-width:0;min-height:44px;font-size:0.875rem;padding:0 6px;line-height:1.2}
+.cg-seg-roles.busy{opacity:.7}
+.cg-role-note{margin:12px 0 0;overflow-wrap:anywhere}
+#cgrLinkWrap .btn{margin-top:8px}
 .cg-item-edit{display:flex;justify-content:flex-end;padding:0 16px 12px}
 .cg-item .cg-people{margin:0 0 16px}
 .cg-kid{font-weight:500}

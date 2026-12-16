@@ -889,18 +889,27 @@
   ]).map(function (m) { return { id: m[0], groupId: m[1], personId: m[2], teamRole: m[3], removedAt: "" }; });
   const mockCgHouseholds = [
     { id: "mock-hh-1", kind: "family", lastName: "Sample", people: [
-      { name: "Alex Sample", phone: "555-0101", email: "alex.sample@example.org" },
+      { name: "Alex Sample", phone: "555-0101", email: "alex.sample@example.org", personId: "mock-person-8" },   // linked: shows a Member badge
       { name: "Jordan Sample", phone: "555-0102", email: "" }, { name: "Casey Sample", child: true, age: "8" }] },
     { id: "mock-hh-2", kind: "family", lastName: "Example", people: [
       { name: "Riley Example", phone: "555-0103", email: "riley@example.org" }, { name: "Sky Example", child: true, age: "5" },
       { name: "Lee Example", child: true, age: "3" }] },
     { id: "mock-hh-3", kind: "person", status: "visitor", people: [{ name: "Pat Placeholder", phone: "", email: "pat@example.org" }] },
     { id: "mock-hh-4", kind: "family", lastName: "Demo", people: [
-      { name: "Drew Demo", phone: "555-0104", email: "" }, { name: "Quinn Demo", phone: "555-0105", email: "" }] },
+      { name: "Drew Demo", phone: "555-0104", email: "" }, { name: "Quinn Demo", phone: "555-0105", email: "member@example.org" }] },
     { id: "mock-hh-5", kind: "person", status: "member", people: [{ name: "Robin Mockup", phone: "555-0106", email: "" }] },
     { id: "mock-hh-6", kind: "family", lastName: "Model", people: [
       { name: "Avery Model", phone: "", email: "avery@example.org" }, { name: "Blake Model", child: true, age: "11" }] }
   ];
+  // Each church-list person gets an id and a personId link ("" = not linked), like CgHouseholdPeople on the server.
+  mockCgHouseholds.forEach(function (h) {
+    h.people.forEach(function (x, i) { x.id = h.id + "-p" + (i + 1); x.householdId = h.id; x.personId = x.personId || ""; });
+  });
+  function mockCgPerson(id) {
+    let out = null;
+    mockCgHouseholds.forEach(function (h) { h.people.forEach(function (x) { if (x.id === id) out = x; }); });
+    return out;
+  }
   const mockCgPlacements = (MOCK_EMPTY ? [] : [
     ["mock-pl-1", "mock-hh-1", "mock-group-1", "committed"], ["mock-pl-2", "mock-hh-2", "mock-group-1", "reached"],
     ["mock-pl-3", "mock-hh-3", "mock-group-1", "notnow"], ["mock-pl-4", "mock-hh-4", "mock-group-2", "committed"]
@@ -1474,6 +1483,9 @@
     const MANAGE_ONLY = { ok: false, error: "forbidden",
       message: "Only the group’s leaders, support leaders and connectors (and elders) can change who is in the group or its guests." };
     const manageErr = function (gid) { return !canSee(gid) ? NOT_YOURS : !canManage(gid) ? MANAGE_ONLY : null; };
+    // Giving roles from the family list: elders, or the group's own leader (never support / connector).
+    const canAssign = function (gid) { return elder || mine[gid] === "leader"; };
+    const forbid = function (message) { return { ok: false, error: "forbidden", message: message }; };
     const placements = function () { return mockCgPlacements.filter(function (p) { return !p.removedAt && !!live(p.groupId); }); };
     const guests = function () { return mockCgGuests.filter(function (x) { return !x.deletedAt && !!live(x.groupId); }); };
     const areaRole = function (p) { return !!p && mockHas(p.roles, ["elder", "group_leader"]); };
@@ -1489,12 +1501,23 @@
       return { id: g.id, name: g.name, meets: g.meets, area: g.area, order: g.order, archived: !!g.archivedAt, archivedAt: g.archivedAt,
         team: team, counts: counts, mine: isMine, myTeamRole: isMine ? mine[g.id] : "",
         canEditDetails: !g.archivedAt && (elder || mine[g.id] === "leader"), canManage: !g.archivedAt && canManage(g.id),
+        canAssignRoles: !g.archivedAt && canAssign(g.id),
         label: isMine ? "My group" : g.name };
     }
-    function household(h, withContact) {
+    // Team badge: linked + active account + live membership in THIS group (never from the link or the placement alone).
+    function teamBadge(x, gid) {
+      const acct = x.personId ? mockPerson(x.personId) : null;
+      if (!acct || !acct.active) return "";
+      const m = members().filter(function (y) { return y.groupId === gid && y.personId === acct.id; })
+        .sort(function (a, b) { return MOCK_CG_RANK[a.teamRole] - MOCK_CG_RANK[b.teamRole]; })[0];
+      return m ? m.teamRole : "";
+    }
+    function household(h, withContact, gid) {
       const people = h.people.map(function (x) {
         const o = { name: x.name, child: !!x.child, age: x.age || "" };
         if (withContact) { o.phone = x.phone || ""; o.email = x.email || ""; }
+        if (gid) o.teamRole = teamBadge(x, gid);                                   // group screen only
+        if (withContact) { o.id = x.id; o.linked = !!(x.personId && mockPerson(x.personId)); }   // managers only
         return o;
       });
       let sub;
@@ -1514,7 +1537,7 @@
       const pls = placements().filter(function (p) { return p.groupId === g.id; }).map(function (p) {
         const h = mockCgHouseholds.filter(function (x) { return x.id === p.householdId; })[0];
         return { id: p.id, householdId: p.householdId, status: p.status, addedByName: mockRef(p.addedBy).name, addedAt: p.createdAt,
-          household: household(h, manage) };
+          household: household(h, manage, g.id) };
       }).sort(function (a, b) { return a.household.name.localeCompare(b.household.name); });
       const gs = guests().filter(function (x) { return x.groupId === g.id; }).map(function (x) {
         const o = guest(x);
@@ -1687,6 +1710,89 @@
         if (!m) return { ok: false, error: "not-found", message: "That assignment was not found. It may have been removed." };
         m.removedAt = now;
         return { ok: true, id: m.id };
+      }
+      case "cgLinkHouseholdPerson": {
+        if (!elder) return ADMIN_ONLY;
+        const hp = mockCgPerson(body.householdPersonId);
+        if (!hp) return { ok: false, error: "not-found", message: "That person was not found on the church list." };
+        if (!body.personId) { hp.personId = ""; return { ok: true, householdPersonId: hp.id, linked: false }; }
+        if (hp.child || parseInt(hp.age, 10) < 18) return bad("Children don’t get hub accounts or roles.", "householdPersonId");
+        const acct = mockPerson(body.personId);
+        if (!acct) return { ok: false, error: "not-found", message: "That hub account was not found." };
+        if (!acct.active) return bad("Their hub account is turned off. An elder can turn it back on in Admin.", "personId");
+        hp.personId = acct.id;
+        return { ok: true, householdPersonId: hp.id, linked: true };
+      }
+      case "cgSetFamilyRole": {
+        const g = live(body.groupId);
+        if (!g) return GROUP_GONE;
+        if (["leader", "support", "connector", "member", "none"].indexOf(body.teamRole) === -1) {
+          return bad("Role must be leader, support, connector, member or none.", "teamRole");
+        }
+        const role = body.teamRole;
+        const denied = manageErr(g.id);
+        if (denied) return denied;
+        if (!canAssign(g.id)) return forbid("Only elders and the group’s leader can give people a role in the group.");
+        if (!elder && role === "leader") return forbid("Only elders can make someone a leader, or change a leader.");
+        const hp = mockCgPerson(body.householdPersonId);
+        const placedHere = !!hp && placements().some(function (pl) { return pl.groupId === g.id && pl.householdId === hp.householdId; });
+        if (!placedHere) return bad("That person is not in this group’s family list.", "householdPersonId");
+        if (hp.child || parseInt(hp.age, 10) < 18) return bad("Children don’t get hub accounts or roles.", "householdPersonId");
+        const done = function (account, granted) { return detail(g, { account: account, grantedAreaRole: granted }); };
+        const email = String(hp.email || "").trim().toLowerCase();
+        let acct = hp.personId ? mockPerson(hp.personId) : null;
+        let how = "linked";
+        if (!acct) {
+          if (!email) return role === "none" ? done("none", false) : bad("There is no email for them on the church list. Ask an elder to link their hub account.", "householdPersonId");
+          const sharing = mockCgHouseholds.reduce(function (n, h) {
+            return n + h.people.filter(function (y) { return String(y.email || "").trim().toLowerCase() === email; }).length;
+          }, 0);
+          if (sharing > 1) return role === "none" ? done("none", false) : bad("That email is shared by more than one person on the church list. Ask an elder to link their hub account.", "householdPersonId");
+          acct = mockPeople.filter(function (y) { return y.email.toLowerCase() === email; })[0] || null;
+          how = acct ? "existing" : "created";
+        }
+        if (!acct && role === "none") return done("none", false);
+        if (acct && !acct.active && role !== "none") return forbid("Their hub account is turned off. An elder can turn it back on in Admin.");
+        if (acct && !elder) {
+          if (acct.id === me.id) return forbid("You can’t change your own role. Ask an elder.");
+          if (acct.roles.indexOf("elder") !== -1) return forbid("Elders’ roles can only be changed by an elder.");
+          if (members().some(function (m) { return m.groupId === g.id && m.personId === acct.id && m.teamRole === "leader"; })) {
+            return forbid("Only elders can make someone a leader, or change a leader.");
+          }
+        }
+        if (!acct) {
+          const nameKey = hp.name.trim().toLowerCase();
+          const linkedIds = {};
+          mockCgHouseholds.forEach(function (h) { h.people.forEach(function (y) { if (y.personId) linkedIds[y.personId] = true; }); });
+          if (mockPeople.some(function (y) { return y.active && !linkedIds[y.id] && y.name.toLowerCase() === nameKey; })) {
+            if (!elder) return Object.assign(forbid("There’s already a hub account with this name; ask an elder to link it."), { duplicateName: true });
+            return Object.assign(bad("There’s already a hub account with this name. Use “Link to hub account” to connect it.", "householdPersonId"), { duplicateName: true });
+          }
+        }
+        let live1 = acct ? members().filter(function (m) { return m.groupId === g.id && m.personId === acct.id; }) : [];
+        if (!elder && role !== "none" && !live1.length) {
+          const hourAgo = Date.now() - 60 * 60 * 1000;
+          const recent = mockCgMembers.filter(function (m) { return m.createdBy === me.id && m.createdMs > hourAgo; }).length;
+          if (recent >= 10) return { ok: false, error: "rate-limited", retryAfterSec: 600,
+            message: "You’ve given a lot of roles in the last hour. Please wait a little and try again." };
+        }
+        let granted = false;
+        if (!acct) {
+          acct = { id: "mock-person-" + (++mockSeq), name: hp.name, email: email, roles: ["group_leader"], active: true,
+            assignmentEmails: true, createdAt: now, updatedAt: now, devices: [] };
+          mockPeople.push(acct);
+          granted = true;
+        } else if (role !== "none" && !mockHas(acct.roles, ["elder", "group_leader"])) {
+          acct.roles = acct.roles.concat(["group_leader"]);
+          granted = true;
+        }
+        if (role !== "none" && !hp.personId) hp.personId = acct.id;
+        live1 = members().filter(function (m) { return m.groupId === g.id && m.personId === acct.id; });
+        if (role === "none") live1.forEach(function (m) { m.removedAt = now; });
+        else if (live1.length) live1[0].teamRole = role;
+        else mockCgMembers.push({ id: "mock-cgm-" + (++mockSeq), groupId: g.id, personId: acct.id, teamRole: role, removedAt: "",
+          createdBy: me.id, createdMs: Date.now() });
+        return done(how, granted);
       }
       case "cgListGuide": {
         const rows = liveGuide().map(publicGuide);
@@ -4523,6 +4629,12 @@
 
   function cgRoleLine(role) { return role && role !== "member" ? " · " + (CG_ROLE_LABELS[role] || "") : ""; }
 
+  /** Team badge next to a church-list name (server sends teamRole only for a linked, active, live team member). */
+  function cgRoleBadge(role) {
+    if (!role || !CG_ROLE_LABELS[role]) return null;
+    return el("span", "pill ok sm cg-badge", CG_ROLE_LABELS[role]);
+  }
+
   function cgLeaders(g) {
     const names = (g.team || []).filter(function (m) { return m.teamRole === "leader"; }).map(function (m) { return m.name; });
     return names.length ? "Led by " + names.join(" & ") : "No leader assigned yet";
@@ -5129,9 +5241,27 @@
       else delete state.cgOpen[p.id];
     });
     const ul = el("ul", "cg-people");
+    // Roles from the family list: only for people who may assign (elders, the group's leader). The server decides;
+    // hiding the tap target for children is presentation only. Everyone who can see the group sees the team badge.
+    const canAssign = !!(manage && state.cgGroup && state.cgGroup.group && state.cgGroup.group.canAssignRoles);
     (h.people || []).forEach(function (x) {
       const li = el("li");
-      li.appendChild(el("span", "name" + (x.child ? " cg-kid" : ""), x.name + (x.child ? (x.age ? " · age " + x.age : " · child") : "")));
+      const label = x.name + (x.child ? (x.age ? " · age " + x.age : " · child") : "");
+      if (canAssign && !x.child && x.id) {
+        li.className = "cg-has-role";
+        const tap = el("button", "cg-person-tap");
+        tap.type = "button";
+        tap.setAttribute("aria-label", "Role in the group for " + x.name);
+        tap.appendChild(el("span", "name", label));
+        const badge = cgRoleBadge(x.teamRole);
+        if (badge) tap.appendChild(badge);
+        tap.addEventListener("click", function () { openRoleSheet(h, x); });
+        li.appendChild(tap);
+      } else {
+        li.appendChild(el("span", "name" + (x.child ? " cg-kid" : ""), label));
+        const badge = cgRoleBadge(x.teamRole);
+        if (badge) li.appendChild(badge);
+      }
       const c = cgContact(x);
       if (c) li.appendChild(c);
       ul.appendChild(li);
@@ -5359,6 +5489,167 @@
     if (handleSignedOut(res)) return;
     toast(messageFor(res));
   }
+
+  /* ---- role sheet: team role + hub-account link for one adult on the church list (people linking, Dec 16) ---- */
+  // The request carries only ids and the role: the server takes the name and email from the church list itself.
+
+  let cgRoleTarget = null;   // { groupId, hhName, person } for the open role sheet
+  let cgRoleSeq = 0;
+
+  function cgRoleFirst(x) { return String(x.name || "").split(/\s+/)[0] || "them"; }
+
+  function openRoleSheet(h, x) {
+    const d = state.cgGroup;
+    if (!d || !d.group) return;
+    cgRoleTarget = { groupId: d.group.id, hhName: h.name, person: x };
+    renderRoleSheet();
+    openSheet($("cgRoleSheet"), $("cgRoleSheet"));
+  }
+
+  function renderRoleSheet() {
+    const t = cgRoleTarget;
+    if (!t || !state.cgGroup) return;
+    const x = t.person;
+    const first = cgRoleFirst(x);
+    $("cgRoleSheetTitle").textContent = x.name;
+    $("cgrContext").textContent = t.hhName + " · " + state.cgGroup.group.name;
+    setError($("cgrErr"), "");
+    const roles = $("cgrRoles");
+    roles.textContent = "";
+    // Presentation only: the server refuses "Leader" for anyone but an elder.
+    const opts = [["leader", "Leader"], ["support", "Support"], ["connector", "Connector"], ["member", "Member"], ["none", "None"]]
+      .filter(function (o) { return o[0] !== "leader" || cgIsAdmin(); });
+    const seg = cgStatusSeg("Role in the group for " + x.name, opts, x.teamRole || "none", function (v) { return cgSetRole(v); });
+    seg.classList.add("cg-seg-roles");
+    roles.appendChild(seg);
+    $("cgrNote").textContent = x.linked
+      ? "Uses " + first + "’s linked hub account. A role lets them see this group’s families and contact details."
+      : "Gives " + first + " a hub sign-in using the email on the church list. Nothing is emailed: they sign in on their own phone with that email.";
+    const adm = cgIsAdmin();
+    $("cgrLinkWrap").hidden = !adm;
+    $("cgrPicker").hidden = true;
+    if (adm) {
+      $("cgrLinkState").textContent = x.linked ? "Linked to a hub account." : "Not linked to a hub account yet. Link one if their hub email is different from the church list.";
+      $("cgrLinkBtn").hidden = !!x.linked;
+      $("cgrUnlinkBtn").hidden = !x.linked;
+    }
+  }
+
+  async function cgSetRole(role) {
+    const t = cgRoleTarget;
+    if (!t) return false;
+    setError($("cgrErr"), "");
+    const x = t.person;
+    const res = await api("cgSetFamilyRole", { token: token(), groupId: t.groupId, householdPersonId: x.id, teamRole: role });
+    if (res.ok) {
+      state.cgGroup = res;
+      if (!$("viewGroup").hidden) renderGroup();
+      closeAllSheets();
+      cgRoleTarget = null;
+      const first = cgRoleFirst(x);
+      let msg = role === "none" ? first + " is no longer on the team." : first + " is now " + (CG_ROLE_LABELS[role] || "on the team").toLowerCase() + ".";
+      if (res.account === "created") { msg += " A hub account was made from the church list email."; state.cgAdmin = null; }
+      else if (res.grantedAreaRole) msg += " They can now open Community Groups.";
+      toast(msg);
+      cgRefreshOverview();   // an elder assigning themselves changes My group
+      return true;
+    }
+    if (handleSignedOut(res)) return true;
+    if (res.error === "not-found") { closeAllSheets(); cgRoleTarget = null; toast(messageFor(res)); loadGroup(routeParam("group")); return true; }
+    setError($("cgrErr"), messageFor(res));
+    if (res.duplicateName && cgIsAdmin()) cgRoleReveal();   // "There's already a hub account with this name": pick it
+    return false;
+  }
+
+  /** Re-reads the group (so badges and link flags are current) and re-points the open sheet at the fresh person. */
+  async function cgRoleRefresh() {
+    const t = cgRoleTarget;
+    if (!t) return;
+    const res = await api("cgGetGroup", { token: token(), groupId: t.groupId });
+    if (!res.ok) { if (!handleSignedOut(res)) toast(messageFor(res)); return; }
+    state.cgGroup = res;
+    if (!$("viewGroup").hidden) renderGroup();
+    (res.placements || []).forEach(function (pl) {
+      ((pl.household && pl.household.people) || []).forEach(function (y) { if (y.id === t.person.id) t.person = y; });
+    });
+    if (!$("cgRoleSheet").hidden) renderRoleSheet();
+  }
+
+  async function cgRoleReveal() {
+    $("cgrPicker").hidden = false;
+    $("cgrSearch").value = "";
+    const list = $("cgrList");
+    list.textContent = "";
+    list.appendChild(el("p", "list-empty", "Loading…"));
+    const seq = ++cgRoleSeq;
+    if (!state.cgAdmin) {
+      const res = await api("cgAdmin", { token: token() });
+      if (seq !== cgRoleSeq || $("cgRoleSheet").hidden) return;
+      if (!res.ok) {
+        if (handleSignedOut(res)) return;
+        list.textContent = "";
+        list.appendChild(el("p", "list-empty", messageFor(res)));
+        return;
+      }
+      state.cgAdmin = res;
+    }
+    renderRolePicker();
+  }
+
+  function renderRolePicker() {
+    const list = $("cgrList");
+    list.textContent = "";
+    const q = $("cgrSearch").value.trim().toLowerCase();
+    const rows = ((state.cgAdmin && state.cgAdmin.people) || []).filter(function (p) {
+      return !q || String(p.name).toLowerCase().indexOf(q) !== -1;
+    });
+    if (!rows.length) { list.appendChild(el("p", "list-empty", q ? "No one matches “" + $("cgrSearch").value.trim() + "”." : "No one on the hub yet.")); return; }
+    rows.slice(0, 100).forEach(function (p) {
+      const row = el("div", "person cg-pick-row");
+      const ini = el("span", "ini", initials(p.name));
+      ini.setAttribute("aria-hidden", "true");
+      row.appendChild(ini);
+      const t = el("span", "grow");
+      t.appendChild(el("span", "name", p.name));
+      t.appendChild(el("span", "sub", p.elder ? "Elder" : p.groupLeader ? "Group leader" : "Hub account"));
+      row.appendChild(t);
+      row.appendChild(actionBtn("btn sage sm", "Link", function (b) { cgRoleLink(p, b); }));
+      list.appendChild(row);
+    });
+    if (rows.length > 100) list.appendChild(el("p", "list-empty", "Showing 100 of " + rows.length + ". Search to narrow it down."));
+  }
+
+  async function cgRoleLink(person, btn) {
+    const t = cgRoleTarget;
+    if (!t) return;
+    setBusy(btn, true);
+    setError($("cgrErr"), "");
+    const res = await api("cgLinkHouseholdPerson", { token: token(), householdPersonId: t.person.id, personId: person.id });
+    setBusy(btn, false);
+    if (res.ok) {
+      t.person.linked = true;
+      toast("Linked to " + person.name + ". Now choose a role.");
+      await cgRoleRefresh();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    setError($("cgrErr"), messageFor(res));
+  }
+
+  $("cgrSearch").addEventListener("input", renderRolePicker);
+  $("cgrLinkBtn").addEventListener("click", cgRoleReveal);
+  $("cgrUnlinkBtn").addEventListener("click", async function () {
+    const t = cgRoleTarget;
+    if (!t) return;
+    const btn = $("cgrUnlinkBtn");
+    setBusy(btn, true);
+    setError($("cgrErr"), "");
+    const res = await api("cgLinkHouseholdPerson", { token: token(), householdPersonId: t.person.id, personId: "" });
+    setBusy(btn, false);
+    if (res.ok) { toast("Unlinked. Their team role stays, but the badge is hidden until they are linked again."); await cgRoleRefresh(); return; }
+    if (handleSignedOut(res)) return;
+    setError($("cgrErr"), messageFor(res));
+  });
 
   /* ---- group sheet (elders add / edit / remove; a group's own leader edits details) ---- */
 
@@ -7167,7 +7458,7 @@
   let confirmBusy = false;
   // Content sheets (one at a time) + the confirm sheet that can stack on top of them.
   const CONTENT_SHEETS = ["personSheet", "designSheet", "eventSheet", "projectSheet", "taskSheet",
-    "cgGroupSheet", "cgMemberSheet", "cgGuestSheet", "cgGuideSheet", "cgPickerSheet", "jcSheet"];
+    "cgGroupSheet", "cgMemberSheet", "cgGuestSheet", "cgGuideSheet", "cgPickerSheet", "cgRoleSheet", "jcSheet"];
 
   CONTENT_SHEETS.concat(["confirmSheet"]).forEach(function (id) { $(id).tabIndex = -1; });
 
