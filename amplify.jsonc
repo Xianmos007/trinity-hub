@@ -1,0 +1,8 @@
+{
+  "name": "trinity-hub",
+  "deploy": {
+    "install": "echo no dependencies to install",
+    "build": "mkdir -p dist && cp index.html app.js styles.css config.js sw.js manifest.webmanifest dist/ && cp -r fonts icons dist/",
+    "output_directory": "dist"
+  }
+}
