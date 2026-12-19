@@ -26,6 +26,16 @@
  * Journey Class (Dec 11, 2026; docs/journey-handoff.md): journeyGet + jc* actions over the Jc* tabs. setupJourney()
  *   creates the tabs; seedJourneyDemo() / purgeJourneyDemo() add / remove made-up demo rows (demo = TRUE). The
  *   Planning Center sync (syncJourneyPlanningCenter) is built but does nothing unless JOURNEY_PC_SYNC_ENABLED is "true".
+ * Shepherding (Dec 18, 2026; docs/shepherding-handoff.md): shepherdingGet, shSetCare, shSaveNote, shSavePrayer, shSetInvite
+ *   over the Sh* tabs, elder-only on every action, every read and write recorded in ShAudit. setupShepherding() creates the
+ *   tabs; seedShepherdingDemo() / purgeShepherdingDemo() add / remove made-up demo rows. The Planning Center roster sync
+ *   (syncShepherdingPlanningCenter) and Elder Notes / Prayer Request push-back (pushShepherdingToPlanningCenter) are built
+ *   but do nothing unless SHEPHERDING_PC_SYNC_ENABLED / SHEPHERDING_PC_PUSH_ENABLED are "true".
+ * Preaching Calendar (Dec 19, 2026; docs/preaching-calendar-handoff.md): getPreaching (elders only, read-only) over the
+ *   PreachingCalendar tab. syncPreachingCalendar (hourly trigger; run setupPreachingSync once) copies the owner's
+ *   "Preaching_Calendar" Google Sheet into that tab (source "preaching_sheet"). It does nothing unless the Script
+ *   Property PREACHING_SHEET_ID is set. Reading ANOTHER spreadsheet needs a wider OAuth scope than the
+ *   spreadsheets.currentonly the project runs on today: the scope is NOT widened in this change (see the handoff).
  */
 
 /* ------------------------------------------------------------------ */
@@ -113,7 +123,33 @@ var TABS = {
   JcAttendance: ['id', 'termId', 'week', 'personType', 'personId', 'present', 'markedBy', 'demo', 'createdAt', 'updatedAt'],
   JcChildcare:  ['id', 'termId', 'week', 'room', 'volunteer1', 'volunteer2', 'volunteer3', 'confirmed', 'notes', 'demo',
                  'createdAt', 'updatedAt'],
-  JcVolunteers: ['id', 'name', 'phone', 'email', 'bgStatus', 'bgDate', 'demo', 'createdAt', 'updatedAt', 'deletedAt']
+  JcVolunteers: ['id', 'name', 'phone', 'email', 'bgStatus', 'bgDate', 'demo', 'createdAt', 'updatedAt', 'deletedAt'],
+  // Shepherding (Dec 18, 2026; docs/shepherding-handoff.md). Elder-only. demo = TRUE marks rows written by
+  // seedShepherdingDemo() (and rows elders add about demo families); purgeShepherdingDemo() removes exactly those.
+  // Names for demo claims live in the *Name columns (no real person is attached to demo data); real rows use the *Id columns.
+  ShFamilies:   ['id', 'name', 'group', 'order', 'primaryPersonId', 'source', 'externalId', 'demo', 'createdAt', 'updatedAt',
+                 'deletedAt'],
+  ShPeople:     ['id', 'familyId', 'name', 'isChild', 'phone', 'email', 'order', 'source', 'externalId', 'demo', 'createdAt',
+                 'updatedAt', 'deletedAt'],
+  ShCare:       ['id', 'familyId', 'cycleKey', 'status', 'elderId', 'elderName', 'claimedAt', 'lastReached', 'prevReached',
+                 'lastReachedById', 'lastReachedByName', 'followup', 'followupNote', 'followupById', 'followupByName',
+                 'followupAt', 'resolvedById', 'resolvedAt', 'demo', 'createdAt', 'updatedAt', 'updatedById'],
+  ShWeeks:      ['id', 'weekKey', 'familyIds', 'carriedIds', 'demo', 'createdAt'],
+  ShPrayer:     ['id', 'familyId', 'personId', 'text', 'byId', 'byName', 'status', 'externalId', 'demo', 'createdAt', 'updatedAt',
+                 'deletedAt'],
+  ShNotes:      ['id', 'familyId', 'personId', 'text', 'kind', 'byId', 'byName', 'toPC', 'status', 'externalId', 'demo',
+                 'createdAt', 'updatedAt', 'deletedAt'],
+  ShRecentPrayer: ['id', 'familyId', 'name', 'date', 'text', 'externalId', 'demo', 'createdAt', 'deletedAt'],
+  ShCandidates: ['id', 'name', 'since', 'household', 'phone', 'email', 'externalId', 'source', 'demo', 'createdAt', 'updatedAt',
+                 'deletedAt'],
+  ShInvites:    ['id', 'candidateId', 'status', 'byId', 'byName', 'demo', 'updatedAt'],
+  // The audit trail: one row per Shepherding read or write (kind read | write). actorId + time + ids only, never note or
+  // prayer text. Never purged, never returned by any action.
+  ShAudit:      ['id', 'at', 'actorId', 'kind', 'action', 'targetId', 'detail'],
+  // Preaching Calendar (Dec 19, 2026). Read-only in the app: every row is a copy made by syncPreachingCalendar
+  // (source "preaching_sheet"; externalId = "YYYY-MM-DD#n", n = 0 for the first row of a date). Nothing in the hub writes it.
+  PreachingCalendar: ['id', 'date', 'passage', 'series', 'preacher', 'notes', 'source', 'externalId', 'createdAt', 'updatedAt',
+                      'deletedAt']
 };
 // Events.source: "" = added in the hub (manual), "planningcenter" = copied by syncPlanningCenter (read-only in the hub).
 // Events.externalId: the Planning Center event instance id for synced rows, "" for manual rows.
@@ -125,7 +161,8 @@ var TABS = {
 var LAZY_TABS = { DesignRequests: true, Events: true, CgGroups: true, CgMembers: true, CgHouseholds: true,
   CgHouseholdPeople: true, CgPlacements: true, CgGuests: true, CgGuide: true, CgLegacyLeaders: true,
   JcTerms: true, JcWeeks: true, JcProspects: true, JcStudents: true, JcChildren: true, JcAttendance: true,
-  JcChildcare: true, JcVolunteers: true };
+  JcChildcare: true, JcVolunteers: true, ShFamilies: true, ShPeople: true, ShCare: true, ShWeeks: true, ShPrayer: true,
+  ShNotes: true, ShRecentPrayer: true, ShCandidates: true, ShInvites: true, ShAudit: true, PreachingCalendar: true };
 
 /**
  * Per-column cell caps for safeCell_ (default 2000). Only Community Groups guide pages need more: a guide page body is
@@ -184,11 +221,12 @@ var PC_READONLY_MESSAGE = 'Planning Center events are edited in Planning Center.
 var AREAS = [
   { key: 'projects',         title: 'Projects',         roles: PROJECT_SEE_ALL_ROLES, invite: true, state: 'built' },
   { key: 'updates',          title: 'Updates',          roles: PROJECT_SEE_ALL_ROLES, invite: true, state: 'built' },
-  { key: 'shepherding',      title: 'Shepherding',      roles: ['elder'],                 state: 'soon' },
+  { key: 'shepherding',      title: 'Shepherding',      roles: ['elder'],                 state: 'built' },
   { key: 'community_groups', title: 'Community Groups', roles: ['elder', 'group_leader'], state: 'built' },
   { key: 'design_requests',  title: 'Design requests',  roles: DESIGN_AREA_ROLES,         state: 'built' },
   { key: 'calendar',         title: 'Calendar',         roles: CALENDAR_AREA_ROLES,       state: 'built' },
-  { key: 'journey_class',    title: 'Journey Class',    roles: ['elder'],                 state: 'built' }
+  { key: 'journey_class',    title: 'Journey Class',    roles: ['elder'],                 state: 'built' },
+  { key: 'preaching',        title: 'Preaching',        roles: ['elder'],                 state: 'built' }   // = PREACHING_AREA_ROLES
 ];
 
 /** Action allowlist. Only requestCode and verifyCode run without a token; every other action calls authenticate(). */
@@ -255,7 +293,16 @@ var ACTIONS = {
   jcSaveVolunteer:     function (p) { return jcSaveVolunteer_(p); },      // childcare: volunteer + background check
   jcDelete:            function (p) { return jcDelete_(p); },             // soft delete (prospect, student, child, volunteer)
   jcSetAttendance:     function (p) { return jcSetAttendance_(p); },      // attendance: one tap (student or child)
-  jcSaveChildcare:     function (p) { return jcSaveChildcare_(p); }       // childcare: one week's room / volunteers
+  jcSaveChildcare:     function (p) { return jcSaveChildcare_(p); },      // childcare: one week's room / volunteers
+  // Shepherding (Dec 18, 2026). Every call: authenticate → SH_AREA_ROLES → the capability in SH_CAPS (all elder) →
+  // an ShAudit row (read or write) before anything is returned or changed.
+  shepherdingGet:      function (p) { return shepherdingGet_(p); },       // the whole bundle (families, week list, prayer, Journey Class tab)
+  shSetCare:           function (p) { return shSetCare_(p); },            // claim / release / reached / undo / flag / resolve
+  shSaveNote:          function (p) { return shSaveNote_(p); },           // quick note (optionally queued for Elder Notes)
+  shSavePrayer:        function (p) { return shSavePrayer_(p); },         // prayer request for the prayer team
+  shSetInvite:         function (p) { return shSetInvite_(p); },          // Journey Class tab: invitation marker
+  // Preaching Calendar (Dec 19, 2026). Elders only; read-only (the calendar is edited in the owner's Google Sheet).
+  getPreaching:        function (p) { return getPreaching_(p); }          // next sermon + this year's list
 };
 
 /* Test hooks. TEST_MODE routes email into sentEmails[] instead of MailApp. */
@@ -282,6 +329,10 @@ var TEST_AUTH_BEFORE_TOUCH_ = null;
 /* Journey Class Planning Center seam: in TEST_MODE jcPcSettings_() returns this instead of the Script Properties
    ({enabled, registrationId, termId, memberValues}); null = switched off. */
 var TEST_JC_PC = null;
+/* Preaching Calendar seams (runTests only; no spreadsheet is ever opened in TEST_MODE). TEST_PREACHING_ID stands in for the
+   PREACHING_SHEET_ID property ('' = unset); TEST_PREACHING_SOURCE = {tz, tabs: [{name: '2031', values: [[A..E], ...]}]}. */
+var TEST_PREACHING_ID = '';
+var TEST_PREACHING_SOURCE = null;
 
 /* ------------------------------------------------------------------ */
 /* Setup                                                                */
@@ -1494,8 +1545,8 @@ function publicDesign_(r, peopleById, auth) {
   var asg = r.assigneeId ? peopleById[r.assigneeId] : null;
   return {
     id: r.id,
-    title: r.title,
-    details: r.details,
+    title: unq_(r.title),
+    details: unq_(r.details),
     neededBy: ymd_(r.neededBy),
     requesterId: r.requesterId,
     requesterName: req ? req.name : 'Unknown',
@@ -5573,6 +5624,1441 @@ function setupJourneyPcSync() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Shepherding (Dec 18, 2026; docs/shepherding-handoff.md)              */
+/* Migrated from the old Claude-side Trinity Shepherding page. Rules:   */
+/*  - ELDER-ONLY on every action, checked on the server (SH_CAPS).      */
+/*  - Fresh start: no import of old data (history lives in Planning     */
+/*    Center). DEMO DATA ONLY until the final subdomain decision and    */
+/*    the Planning Center sync switch-on: seedShepherdingDemo() writes  */
+/*    clearly fake rows (demo = TRUE), purgeShepherdingDemo() deletes   */
+/*    exactly those. No real names, phones, emails or care notes in     */
+/*    code, tests, seed data or docs.                                   */
+/*  - Planning Center roster sync and Elder Notes / Prayer Request      */
+/*    push-back are built but OFF (Script Properties), like Journey.    */
+/*  - Every read and write is recorded in ShAudit (actorId + time +     */
+/*    ids only, NEVER note or prayer text). The audit row is written    */
+/*    BEFORE the data is returned or changed, so a failed audit write   */
+/*    stops the call. ShAudit is never purged.                          */
+/*  - Rotation (groups, anchor, families per week, unclaimed carry over)*/
+/*    is a faithful port of the reference page's logic; see             */
+/*    shComputeWeek_ / shCareOf_.                                       */
+/*  - Shepherding's own "Journey Class" tab (ShCandidates / ShInvites)  */
+/*    is separate from the Hub's Journey Class area (Jc* tabs).         */
+/* ------------------------------------------------------------------ */
+
+var SH_AREA_ROLES = ['elder'];                 // open the area at all (same as AREAS)
+/* Capabilities. Widening later = add a role here (and to SH_AREA_ROLES / AREAS / ROLES if it is a new role). */
+var SH_CAPS = {
+  view:    ['elder'],   // open the area (shepherdingGet)
+  care:    ['elder'],   // claim / release / reached / undo / follow-up flag / follow-up done
+  notes:   ['elder'],   // quick notes (optionally queued for Elder Notes in Planning Center)
+  prayer:  ['elder'],   // prayer requests for the prayer team
+  invites: ['elder'],   // Shepherding's Journey Class invitation markers
+  contact: ['elder']    // phones and emails
+};
+var SH_TABS = ['ShFamilies', 'ShPeople', 'ShCare', 'ShWeeks', 'ShPrayer', 'ShNotes', 'ShRecentPrayer', 'ShCandidates',
+  'ShInvites', 'ShAudit'];
+var SH_DATA_TABS = SH_TABS.filter(function (n) { return n !== 'ShAudit'; });   // the audit trail is never read per call, never purged
+var SH_DEFAULTS = { anchor: '2026-09-28', groups: 9, perWeek: 10 };   // the reference page's config defaults
+var SH_MAX_GROUPS = 52;
+var SH_MAX_PER_WEEK = 50;            // familyIds must fit one cell (50 uuids + commas < 2000 characters)
+var SH_CARE_OPS = ['claim', 'release', 'reached', 'undo', 'flag', 'resolve'];
+var SH_INVITE_STATUSES = ['invited', 'coming', 'notnow'];   // '' = not invited
+var SH_FOLLOWUP_MAX = 140;           // the reference page's follow-up input maxlength
+var SH_NOTE_MAX = 1000;              // … note / prayer textarea maxlength
+var SH_PRAYER_MAX = 1000;
+var SH_NAME_MAX = 80;
+var SH_PHONE_MAX = 40;
+var SH_PRAYER_RECENT_DAYS = 30;      // "Recent prayer request" window on a family card
+var SH_NOTES_SHOWN = 5;              // notes listed on a family card (newest first)
+var SH_PRAYERS_SHOWN = 40;           // prayer requests listed on Follow-ups & prayer
+var SH_PC_MIN_MONTHS = 6;            // Journey Class tab: regular attenders = in Planning Center at least this long
+var SH_PUSH_BATCH = 20;              // Planning Center pushes per run (network calls happen inside the lock)
+var SH_PC_PEOPLE_BASE = 'https://api.planningcenteronline.com/people/v2';
+var SH_FORBIDDEN = 'Shepherding is for elders.';
+var SH_CAP_FORBIDDEN = 'Only elders can do that in Shepherding.';
+var SH_FAMILY_GONE = 'That family was not found. They may have been removed.';
+
+/* Test seams (runTests only): config override, Planning Center switches, and the POST recorder (no network in tests). */
+var TEST_SH_CONFIG = null;           // {anchor, groups, perWeek, startWeek} or null = defaults
+var TEST_SH_PC = null;               // {sync, push, noteCategoryId, prayerCategoryId, memberValues} or null = everything off
+var TEST_PC_POSTS = [];
+var TEST_PC_POST_FAIL = false;
+
+function shCan_(auth, cap) {
+  return hasAnyRole_(auth.roles, SH_AREA_ROLES) && hasAnyRole_(auth.roles, SH_CAPS[cap] || []);
+}
+
+/** Creates any missing Shepherding tab (lock-free once they exist). False only if the lock was busy. */
+function ensureShTabs_() {
+  for (var i = 0; i < SH_TABS.length; i++) if (!ensureTab_(SH_TABS[i])) return false;
+  return true;
+}
+
+/** Authenticates, requires the area (SH_AREA_ROLES) and the capability; makes sure the tabs exist. */
+function requireSh_(p, cap) {
+  var g = requireRoles_(p, SH_AREA_ROLES, SH_FORBIDDEN);
+  if (g.error) return g;
+  if (cap && !shCan_(g.auth, cap)) return { error: fail_('forbidden', SH_CAP_FORBIDDEN) };
+  if (!ensureShTabs_()) return { error: busy_() };
+  return g;
+}
+
+function shIdOk_(v) {
+  return typeof v === 'string' && v.length > 0 && v.length <= 100;
+}
+
+function shList_(v) {
+  return String(v == null ? '' : v).split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+}
+
+/* ---- config (Settings keys shepherding_anchor / _groups / _per_week / _start_week; defaults = the reference page) ---- */
+
+function shConfig_() {
+  var cfg = { anchor: SH_DEFAULTS.anchor, groups: SH_DEFAULTS.groups, perWeek: SH_DEFAULTS.perWeek, startWeek: '' };
+  var raw = {};
+  if (TEST_MODE) {
+    raw = TEST_SH_CONFIG || {};
+  } else {
+    readTable_('Settings').rows.forEach(function (r) {
+      if (r.key === 'shepherding_anchor') raw.anchor = r.value;
+      else if (r.key === 'shepherding_groups') raw.groups = r.value;
+      else if (r.key === 'shepherding_per_week') raw.perWeek = r.value;
+      else if (r.key === 'shepherding_start_week') raw.startWeek = r.value;
+    });
+  }
+  var a = ymd_(raw.anchor);
+  if (a && validYmd_(a)) cfg.anchor = a;
+  var g = toInt_(raw.groups);
+  if (g >= 1 && g <= SH_MAX_GROUPS) cfg.groups = g;
+  var w = toInt_(raw.perWeek);
+  if (w >= 1 && w <= SH_MAX_PER_WEEK) cfg.perWeek = w;
+  var s = ymd_(raw.startWeek);
+  if (s && validYmd_(s)) cfg.startWeek = s;
+  return cfg;
+}
+
+/* ---- calendar helpers (plain YYYY-MM-DD days; weeks start on Sunday, as in the reference page) ---- */
+
+function shDays_(a, b) {
+  return Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / DAY_MS);
+}
+
+function shSunday_(ymd) {
+  return addDaysYmd_(ymd, -new Date(ymd + 'T00:00:00Z').getUTCDay());
+}
+
+/* ---- loading ---- */
+
+/** A row this call may see: it has an id and, in runTests, was created by this run (the suite never reads live families). */
+function shIn_(name, r) {
+  return !!r.id && (!TEST_MODE || testCreated_(name, r.id));
+}
+
+function shRows_(d, name) {
+  return d.t[name].rows.filter(function (r) { return shIn_(name, r) && !r.deletedAt; });
+}
+
+/** One read of every Shepherding data tab + People. Rows are mutated in place by writes (shAppend_ / updateRow_). */
+function shLoad_(auth) {
+  var d = { auth: auth, me: auth.person.id, t: {}, today: todayIn_(hubTimezone_()), cfg: shConfig_() };
+  SH_DATA_TABS.forEach(function (n) { d.t[n] = readTable_(n); });
+  d.people = readTable_('People').rows;
+  d.peopleById = indexById_(d.people);
+  d.thisSun = shSunday_(d.today);
+  shBuildShort_(d);
+  shIndex_(d);
+  return d;
+}
+
+function shOrderCmp_(a, b) {
+  var o = toInt_(a.order) - toInt_(b.order);
+  if (o) return o;
+  var x = unq_(a.name).toLowerCase(), y = unq_(b.name).toLowerCase();
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/** Derived lookups: live families (by order), their people, one care row per family, stored weeks. */
+function shIndex_(d) {
+  d.families = shRows_(d, 'ShFamilies').sort(shOrderCmp_);
+  d.famById = indexById_(d.families);
+  d.pplAllById = indexById_(d.t.ShPeople.rows.filter(function (r) { return shIn_('ShPeople', r); }));   // incl. removed (old notes still name them)
+  d.peopleOf = {};
+  shRows_(d, 'ShPeople').sort(shOrderCmp_).forEach(function (r) {
+    if (!d.famById[r.familyId]) return;
+    (d.peopleOf[r.familyId] = d.peopleOf[r.familyId] || []).push(r);
+  });
+  d.careByFam = {};
+  d.t.ShCare.rows.forEach(function (r) { if (shIn_('ShCare', r) && r.familyId) d.careByFam[r.familyId] = r; });
+  d.weeks = {};
+  d.t.ShWeeks.rows.forEach(function (r) {
+    var k = ymd_(r.weekKey);
+    if (shIn_('ShWeeks', r) && k) d.weeks[k] = { row: r, families: shList_(r.familyIds), carried: shList_(r.carriedIds) };
+  });
+}
+
+/** Short display names for elders (first name; "First L." when two active elders share a first name). */
+function shFirst_(name) {
+  return unq_(name).trim().split(/\s+/)[0] || '';
+}
+
+function shBuildShort_(d) {
+  var count = {};
+  d.people.forEach(function (r) {
+    if (r.id && jcIsElderRow_(r)) { var k = shFirst_(r.name).toLowerCase(); count[k] = (count[k] || 0) + 1; }
+  });
+  d.short = {};
+  d.people.forEach(function (r) {
+    if (!r.id) return;
+    var first = shFirst_(r.name);
+    var rest = unq_(r.name).trim().split(/\s+/).slice(1).join(' ');
+    d.short[r.id] = (jcIsElderRow_(r) && count[first.toLowerCase()] > 1 && rest) ? first + ' ' + rest.charAt(0).toUpperCase() + '.' : first;
+  });
+}
+
+/** A person shown by short name: a hub person by id, else a stored demo name, else "someone" (id set but gone) or "". */
+function shWho_(d, id, storedName) {
+  if (id && d.short[id]) return d.short[id];
+  var n = unq_(storedName);
+  return n || (id ? 'someone' : '');
+}
+
+function shAppend_(d, name, obj) {
+  var rowNum = appendRow_(name, obj);
+  var stored = asStored_(name, obj, rowNum);
+  d.t[name].rows.push(stored);
+  return stored;
+}
+
+/** In runTests only this run's own rows are in scope for demo seed / purge / sync (never a live row). */
+function shDemoInScope_(name, r) {
+  return TEST_MODE ? testCreated_(name, r.id) : true;
+}
+
+function shAnyDemo_(d) {
+  return SH_DATA_TABS.some(function (n) {
+    return d.t[n].rows.some(function (r) { return r.id && bool_(r.demo) && shDemoInScope_(n, r); });
+  });
+}
+
+/** Banner flag: a live demo family or demo Journey Class person exists. */
+function shHasDemo_(d) {
+  return ['ShFamilies', 'ShCandidates'].some(function (n) {
+    return d.t[n].rows.some(function (r) { return shIn_(n, r) && !r.deletedAt && bool_(r.demo); });
+  });
+}
+
+/* ---- audit (every read and write; ids and counts only, never note or prayer text) ---- */
+
+function shAudit_(d, kind, action, targetId, detail) {
+  appendRow_('ShAudit', { id: Utilities.getUuid(), at: isoNow_(), actorId: d.me, kind: kind, action: action,
+    targetId: targetId || '', detail: String(detail || '').slice(0, 200) });
+}
+
+/* ---- rotation: a faithful port of the reference page (weekIdx, turnMon, lastListed, due, computeWeek, careOf) ---- */
+
+/** The current list's key: this week's Sunday, or the configured start week while it is still in the future. */
+function shCurKey_(d) {
+  var k = d.thisSun, st = d.cfg.startWeek;
+  return st && st > k ? st : k;
+}
+
+function shWeekKeys_(d) {
+  return Object.keys(d.weeks).sort();
+}
+
+/** Which group is due this week: whole weeks since the anchor, modulo the number of groups. */
+function shWeekIdx_(d) {
+  var n = d.cfg.groups;
+  var w = Math.round(shDays_(d.cfg.anchor, d.thisSun) / 7);
+  return ((w % n) + n) % n;
+}
+
+/** The latest stored week (up to upto, if given) whose list included the family. '' = never listed. */
+function shLastListed_(d, famId, upto) {
+  var found = '';
+  var keys = shWeekKeys_(d);
+  for (var i = 0; i < keys.length; i++) {
+    var w = keys[i];
+    if (upto && w > upto) break;
+    if (d.weeks[w].families.indexOf(famId) !== -1) found = w;
+  }
+  return found;
+}
+
+function shDue_(d, f) {
+  var l = shLastListed_(d, f.id, '');
+  return l ? addDaysYmd_(l, 7 * d.cfg.groups) : addDaysYmd_(d.cfg.anchor, 7 * toInt_(f.group));
+}
+
+/** The Sunday this family's group last came up in the rotation. */
+function shTurnSun_(d, f) {
+  var n = d.cfg.groups;
+  var off = (((shWeekIdx_(d) - toInt_(f.group)) % n) + n) % n;
+  return addDaysYmd_(d.thisSun, -7 * off);
+}
+
+function shCareStatus_(v) {
+  var s = status_(v);
+  return s === 'claimed' || s === 'reached' ? s : '';
+}
+
+/**
+ * The family's care state for the current round. A claim / reached marker only counts when it was written in the same
+ * round (cycleKey = the week the family was last listed, else its group's turn); the follow-up flag is not round-bound.
+ */
+function shCareOf_(d, f) {
+  var raw = d.careByFam[f.id] || null;
+  var key = shLastListed_(d, f.id, shCurKey_(d)) || shTurnSun_(d, f);
+  var cur = !!raw && raw.cycleKey === key;
+  return { raw: raw, key: key, status: cur ? shCareStatus_(raw.status) : '', elderId: cur ? (raw.elderId || '') : '',
+    elderName: cur ? unq_(raw.elderName) : '', followup: !!raw && bool_(raw.followup) };
+}
+
+/**
+ * The weekly list: a rolling queue of perWeek families. Families nobody claimed stay on next week's list; only the
+ * spots freed by claimed (or reached) families are filled with the next families due in the rotation. With no earlier
+ * list, it is simply the group whose turn it is.
+ */
+function shComputeWeek_(d, key) {
+  var prevKey = '';
+  shWeekKeys_(d).forEach(function (w) { if (w < key) prevKey = w; });
+  if (!prevKey) {
+    var g = shWeekIdx_(d);
+    return { families: d.families.filter(function (f) { return toInt_(f.group) === g; }).map(function (f) { return f.id; }), carried: [] };
+  }
+  var prev = d.weeks[prevKey];
+  var claimed = function (id) {
+    var c = d.careByFam[id];
+    return !!c && c.cycleKey === prevKey && shCareStatus_(c.status) !== '';
+  };
+  var carried = prev.families.filter(function (id) { return !!d.famById[id] && !claimed(id); }).slice(0, d.cfg.perWeek);
+  var inPrev = {};
+  prev.families.forEach(function (id) { inPrev[id] = true; });
+  var due = {};
+  d.families.forEach(function (f) { due[f.id] = shDue_(d, f); });
+  var pool = d.families.filter(function (f) { return !inPrev[f.id]; }).sort(function (a, b) {
+    if (due[a.id] !== due[b.id]) return due[a.id] < due[b.id] ? -1 : 1;
+    return (toInt_(a.group) - toInt_(b.group)) || (toInt_(a.order) - toInt_(b.order));
+  });
+  var fill = pool.slice(0, Math.max(0, d.cfg.perWeek - carried.length)).map(function (f) { return f.id; });
+  return { families: carried.concat(fill), carried: carried };
+}
+
+/** Stores this week's list the first time anyone opens the area (inside the lock; also before every care write). */
+function shEnsureWeek_(d) {
+  var key = shCurKey_(d);
+  if (d.weeks[key] || !d.families.length) return;
+  var wk = shComputeWeek_(d, key);
+  var listed = wk.families.map(function (id) { return d.famById[id]; });
+  var demo = listed.length ? listed.every(function (f) { return bool_(f.demo); }) : d.families.every(function (f) { return bool_(f.demo); });
+  var now = isoNow_();
+  var stored = shAppend_(d, 'ShWeeks', { id: Utilities.getUuid(), weekKey: key, familyIds: wk.families.join(','),
+    carriedIds: wk.carried.join(','), demo: demo, createdAt: now });
+  d.weeks[key] = { row: stored, families: wk.families.slice(), carried: wk.carried.slice() };
+}
+
+/* ---- the bundle (everything the page draws) ---- */
+
+function shPublicPerson_(r, withContact) {
+  var o = { id: r.id, name: unq_(r.name), child: bool_(r.isChild) };
+  if (withContact) { o.phone = unq_(r.phone); o.email = unq_(r.email); }
+  return o;
+}
+
+function shPersonName_(d, id) {
+  var r = id ? d.pplAllById[id] : null;
+  return r ? unq_(r.name) : '';
+}
+
+function shBundle_(d) {
+  var can = {};
+  Object.keys(SH_CAPS).forEach(function (k) { can[k] = shCan_(d.auth, k); });
+  var key = shCurKey_(d);
+  var wk = d.weeks[key] || shComputeWeek_(d, key);
+  var inWeek = {}, carriedSet = {};
+  wk.families.forEach(function (id) { inWeek[id] = true; });
+  wk.carried.forEach(function (id) { carriedSet[id] = true; });
+
+  var notesBy = {};
+  shRows_(d, 'ShNotes').forEach(function (n) { (notesBy[n.familyId] = notesBy[n.familyId] || []).push(n); });
+  var cutoff = addDaysYmd_(d.today, -SH_PRAYER_RECENT_DAYS);
+  var recentBy = {};
+  shRows_(d, 'ShRecentPrayer').forEach(function (r) {
+    var dt = ymd_(r.date);
+    if (dt && dt >= cutoff) (recentBy[r.familyId] = recentBy[r.familyId] || []).push({ date: dt, name: unq_(r.name), text: unq_(r.text) });
+  });
+  var byNewest = function (a, b) { return String(b.createdAt || '').localeCompare(String(a.createdAt || '')); };
+
+  var families = d.families.map(function (f) {
+    var c = shCareOf_(d, f);
+    var raw = c.raw || {};
+    var lastReached = ymd_(raw.lastReached);
+    var notes = (notesBy[f.id] || []).slice().sort(byNewest);
+    var recent = (recentBy[f.id] || []).sort(function (a, b) { return a.date < b.date ? 1 : a.date > b.date ? -1 : 0; });
+    return {
+      id: f.id, name: unq_(f.name), group: toInt_(f.group), order: toInt_(f.order), primaryId: f.primaryPersonId || '',
+      people: (d.peopleOf[f.id] || []).map(function (r) { return shPublicPerson_(r, can.contact); }),
+      status: c.status, elder: c.status ? shWho_(d, c.elderId, c.elderName) : '',
+      mine: !!c.status && !!c.elderId && c.elderId === d.me,
+      followup: c.followup, followupNote: c.followup ? unq_(raw.followupNote) : '',
+      followupBy: c.followup ? shWho_(d, raw.followupById, raw.followupByName) : '',
+      lastReached: lastReached, lastReachedBy: lastReached ? shWho_(d, raw.lastReachedById, raw.lastReachedByName) : '',
+      recentPrayer: recent, noteCount: notes.length,
+      notes: notes.slice(0, SH_NOTES_SHOWN).map(function (n) {
+        return { id: n.id, by: shWho_(d, n.byId, n.byName), about: shFirst_(shPersonName_(d, n.personId)), createdAt: n.createdAt,
+          kind: n.kind === 'followup' ? 'followup' : 'note', toPC: bool_(n.toPC), status: status_(n.status), text: unq_(n.text) };
+      }),
+      inWeek: !!inWeek[f.id], carried: !!carriedSet[f.id]
+    };
+  });
+
+  var prayer = shRows_(d, 'ShPrayer').sort(byNewest).slice(0, SH_PRAYERS_SHOWN).map(function (r) {
+    var fam = d.famById[r.familyId];
+    return { id: r.id, familyId: r.familyId, familyName: fam ? unq_(fam.name) : '', personName: shPersonName_(d, r.personId),
+      by: shWho_(d, r.byId, r.byName), createdAt: r.createdAt, text: unq_(r.text), status: status_(r.status) === 'sent' ? 'sent' : 'queued' };
+  });
+
+  var invites = {};
+  d.t.ShInvites.rows.forEach(function (r) { if (shIn_('ShInvites', r) && r.candidateId) invites[r.candidateId] = r; });
+  var candidates = shRows_(d, 'ShCandidates').map(function (r) {
+    var iv = invites[r.id];
+    var st = iv && SH_INVITE_STATUSES.indexOf(status_(iv.status)) !== -1 ? status_(iv.status) : '';
+    var o = { id: r.id, name: unq_(r.name), since: ymd_(r.since), household: unq_(r.household), status: st,
+      by: st ? shWho_(d, iv.byId, iv.byName) : '', updatedAt: st ? (iv.updatedAt || '') : '' };
+    if (can.contact) { o.phone = unq_(r.phone); o.email = unq_(r.email); }
+    return o;
+  }).sort(function (a, b) { return a.since < b.since ? -1 : a.since > b.since ? 1 : 0; });
+
+  var dow = new Date(d.today + 'T00:00:00Z').getUTCDay();
+  var pc = shPcSettings_();
+  return {
+    ok: true, demo: shHasDemo_(d), pc: { sync: !!pc.sync, push: !!pc.push }, today: d.today, can: can,
+    me: { id: d.me, name: d.short[d.me] || shFirst_(d.auth.person.name) },
+    elders: d.people.filter(jcIsElderRow_).map(function (r) { return { id: r.id, name: d.short[r.id] }; })
+      .sort(function (a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : a.name.toLowerCase() > b.name.toLowerCase() ? 1 : 0; }),
+    config: { anchor: d.cfg.anchor, groups: d.cfg.groups, perWeek: d.cfg.perWeek },
+    week: { key: key, end: addDaysYmd_(key, 6), families: wk.families.filter(function (id) { return !!d.famById[id]; }),
+      carried: wk.carried.filter(function (id) { return !!d.famById[id]; }), lateWeek: dow >= 4 && key === d.thisSun },
+    families: families, prayer: prayer, candidates: candidates
+  };
+}
+
+/* ---- actions ---- */
+
+/** shepherdingGet {token} → the bundle. Elder only. Stores this week's list the first time; records the read in ShAudit. */
+function shepherdingGet_(p) {
+  var g = requireSh_(p, 'view');
+  if (g.error) return g.error;
+  return withLock_(function () {
+    var d = shLoad_(g.auth);
+    shAudit_(d, 'read', 'shepherding.get', '', 'families=' + d.families.length);
+    shEnsureWeek_(d);
+    return shBundle_(d);
+  });
+}
+
+/** Writes a care patch for one family (inside the lock). A new round never inherits the old round's claim. */
+function shWriteCare_(d, f, c, patch) {
+  var now = isoNow_();
+  var full = { cycleKey: c.key, updatedAt: now, updatedById: d.me };
+  if (!c.raw || c.raw.cycleKey !== c.key) { full.status = ''; full.elderId = ''; full.elderName = ''; full.claimedAt = ''; }
+  Object.keys(patch).forEach(function (k) { full[k] = patch[k]; });
+  if (c.raw) {
+    updateRow_(d.t.ShCare, c.raw, full);
+    return;
+  }
+  var row = { id: Utilities.getUuid(), familyId: f.id, demo: bool_(f.demo), createdAt: now };
+  Object.keys(full).forEach(function (k) { row[k] = full[k]; });
+  d.careByFam[f.id] = shAppend_(d, 'ShCare', row);
+}
+
+/** The person a note is about: the one asked for, else the family's primary, else the first adult, else the first. */
+function shPickPerson_(d, f, personId, anyFirst) {
+  var list = d.peopleOf[f.id] || [];
+  var found = personId ? findById_(list, personId) : null;
+  if (found) return found;
+  if (anyFirst) return list[0] || null;
+  var primary = f.primaryPersonId ? findById_(list, f.primaryPersonId) : null;
+  if (primary) return primary;
+  return list.filter(function (x) { return !bool_(x.isChild); })[0] || list[0] || null;
+}
+
+function shNewNote_(d, f, personId, text, kind, toPC) {
+  var person = shPickPerson_(d, f, personId, false);
+  var now = isoNow_();
+  return shAppend_(d, 'ShNotes', { id: Utilities.getUuid(), familyId: f.id, personId: person ? person.id : '', text: text,
+    kind: kind, byId: d.me, byName: '', toPC: toPC, status: toPC ? 'queued' : 'dashboard', externalId: '', demo: bool_(f.demo),
+    createdAt: now, updatedAt: now, deletedAt: '' });
+}
+
+/**
+ * shSetCare {token, familyId, op, note?, personId?} → the bundle. op:
+ *   claim    "I’ll reach out": takes the family for this round (refused if another elder already has it)
+ *   release  gives a claim back (only the elder who claimed it)
+ *   reached  "Mark reached": claimed → reached, stamps today as the last reached date (only the claiming elder)
+ *   undo     "Undo reached": back to claimed, the last reached date goes back to what it was
+ *   flag     "Flag for follow-up": note (≤ 140 chars) about personId; a non-empty note is also queued for Elder Notes
+ *   resolve  "Follow-up done"
+ * Same wording and rules as the reference page; the signed-in elder is always the actor.
+ */
+function shSetCare_(p) {
+  var g = requireSh_(p, 'care');
+  if (g.error) return g.error;
+  if (!shIdOk_(p.familyId)) return invalid_('Unknown family.', 'familyId');
+  if (typeof p.op !== 'string' || SH_CARE_OPS.indexOf(p.op) === -1) {
+    return invalid_('op must be claim, release, reached, undo, flag or resolve.', 'op');
+  }
+  var note = '', personId = '';
+  if (p.op === 'flag') {
+    var nv = optStr_(p.note);
+    if (nv === null) return invalid_('The follow-up note must be text.', 'note');
+    note = cleanLine_(nv, SH_FOLLOWUP_MAX);
+    var pv = optStr_(p.personId);
+    if (pv === null || pv.length > 100) return invalid_('Unknown person.', 'personId');
+    personId = pv;
+  }
+  return withLock_(function () {
+    var d = shLoad_(g.auth);
+    var f = d.famById[p.familyId];
+    if (!f) return fail_('not-found', SH_FAMILY_GONE);
+    shEnsureWeek_(d);
+    var c = shCareOf_(d, f);
+    var me = d.me;
+    var now = isoNow_();
+    var holder = shWho_(d, c.elderId, c.elderName) || 'someone';
+    var raw = c.raw || {};
+    var patch = null;
+    var withNote = false;
+    var out = function () { return shBundle_(d); };
+
+    if (p.op === 'claim') {
+      if (c.status === 'claimed') return c.elderId === me ? out() : invalid_('Already claimed by ' + holder + '.', 'familyId');
+      if (c.status === 'reached') return invalid_(holder + ' already reached out this round.', 'familyId');
+      patch = { status: 'claimed', elderId: me, elderName: '', claimedAt: now };
+    } else if (p.op === 'release') {
+      if (!c.status) return out();
+      if (c.status === 'reached') return invalid_('They were already reached. Use “Undo reached” first.', 'familyId');
+      if (c.elderId !== me) return fail_('forbidden', 'Only ' + holder + ' can release this family.');
+      patch = { status: '', elderId: '', elderName: '' };
+    } else if (p.op === 'reached') {
+      if (c.status === 'reached') return out();
+      if (!c.status) return invalid_('Tap “I’ll reach out” first.', 'familyId');
+      if (c.elderId !== me) return fail_('forbidden', 'Only ' + holder + ' can mark this family reached.');
+      patch = { status: 'reached', prevReached: ymd_(raw.lastReached), elderId: me, elderName: '', lastReached: d.today,
+        lastReachedById: me, lastReachedByName: '' };
+    } else if (p.op === 'undo') {
+      if (c.status !== 'reached') return out();
+      patch = { status: 'claimed', lastReached: ymd_(raw.prevReached) };
+    } else if (p.op === 'flag') {
+      if (c.followup) return out();
+      patch = { followup: true, followupNote: note, followupById: me, followupByName: '', followupAt: now };
+      withNote = !!note;
+    } else {
+      if (!c.followup) return out();
+      patch = { followup: false, followupNote: '', resolvedById: me, resolvedAt: now };
+    }
+    shAudit_(d, 'write', 'shepherding.care.' + p.op, f.id, withNote ? 'op=' + p.op + '; note=1' : 'op=' + p.op);
+    shWriteCare_(d, f, c, patch);
+    if (withNote) shNewNote_(d, f, personId, 'Follow-up: ' + note, 'followup', true);
+    return out();
+  });
+}
+
+/** shSaveNote {token, familyId, personId?, text (≤ 1000), toPC?} → the bundle. toPC queues it for Elder Notes in Planning Center. */
+function shSaveNote_(p) {
+  var g = requireSh_(p, 'notes');
+  if (g.error) return g.error;
+  if (!shIdOk_(p.familyId)) return invalid_('Unknown family.', 'familyId');
+  var text = typeof p.text === 'string' ? cleanText_(p.text, SH_NOTE_MAX) : '';
+  if (!text) return invalid_('Write the note first.', 'text');
+  var personId = optStr_(p.personId);
+  if (personId === null || personId.length > 100) return invalid_('Unknown person.', 'personId');
+  if (p.toPC !== undefined && typeof p.toPC !== 'boolean') return invalid_('toPC must be true or false.', 'toPC');
+  return withLock_(function () {
+    var d = shLoad_(g.auth);
+    var f = d.famById[p.familyId];
+    if (!f) return fail_('not-found', SH_FAMILY_GONE);
+    shAudit_(d, 'write', 'shepherding.note.add', f.id, 'toPC=' + (p.toPC === true ? '1' : '0'));
+    shNewNote_(d, f, personId, text, 'note', p.toPC === true);
+    return shBundle_(d);
+  });
+}
+
+/** shSavePrayer {token, familyId, personId?, text (≤ 1000)} → the bundle. Queued for the prayer team's form in Planning Center. */
+function shSavePrayer_(p) {
+  var g = requireSh_(p, 'prayer');
+  if (g.error) return g.error;
+  if (!shIdOk_(p.familyId)) return invalid_('Unknown family.', 'familyId');
+  var text = typeof p.text === 'string' ? cleanText_(p.text, SH_PRAYER_MAX) : '';
+  if (!text) return invalid_('Write the request first.', 'text');
+  var personId = optStr_(p.personId);
+  if (personId === null || personId.length > 100) return invalid_('Unknown person.', 'personId');
+  return withLock_(function () {
+    var d = shLoad_(g.auth);
+    var f = d.famById[p.familyId];
+    if (!f) return fail_('not-found', SH_FAMILY_GONE);
+    shAudit_(d, 'write', 'shepherding.prayer.add', f.id, '');
+    var person = shPickPerson_(d, f, personId, true);
+    var now = isoNow_();
+    shAppend_(d, 'ShPrayer', { id: Utilities.getUuid(), familyId: f.id, personId: person ? person.id : '', text: text, byId: d.me,
+      byName: '', status: 'queued', externalId: '', demo: bool_(f.demo), createdAt: now, updatedAt: now, deletedAt: '' });
+    return shBundle_(d);
+  });
+}
+
+/** shSetInvite {token, candidateId, status ("" | invited | coming | notnow)} → the bundle. Shepherding's own Journey Class tab. */
+function shSetInvite_(p) {
+  var g = requireSh_(p, 'invites');
+  if (g.error) return g.error;
+  if (!shIdOk_(p.candidateId)) return invalid_('Unknown person.', 'candidateId');
+  if (typeof p.status !== 'string' || (p.status && SH_INVITE_STATUSES.indexOf(p.status) === -1)) {
+    return invalid_('Status must be invited, coming, notnow or blank.', 'status');
+  }
+  return withLock_(function () {
+    var d = shLoad_(g.auth);
+    var cand = findById_(shRows_(d, 'ShCandidates'), p.candidateId);
+    if (!cand) return fail_('not-found', 'That person was not found. They may have been removed.');
+    var row = null;
+    d.t.ShInvites.rows.forEach(function (r) { if (shIn_('ShInvites', r) && r.candidateId === cand.id) row = r; });
+    var prev = row ? status_(row.status) : '';
+    if (SH_INVITE_STATUSES.indexOf(prev) === -1) prev = '';
+    if (prev === p.status) return shBundle_(d);
+    shAudit_(d, 'write', 'shepherding.invite', cand.id, 'status=' + (p.status || 'none'));
+    var now = isoNow_();
+    if (row) {
+      updateRow_(d.t.ShInvites, row, { status: p.status, byId: d.me, byName: '', updatedAt: now });
+    } else {
+      shAppend_(d, 'ShInvites', { id: Utilities.getUuid(), candidateId: cand.id, status: p.status, byId: d.me, byName: '',
+        demo: bool_(cand.demo), updatedAt: now });
+    }
+    return shBundle_(d);
+  });
+}
+
+/* ---- setup, demo seed and purge (run from the Apps Script editor) ---- */
+
+/** Run ONCE from the editor (Run › setupShepherding). Creates the 10 Shepherding tabs. Safe to run again. */
+function setupShepherding() {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_WAIT_MS)) throw new Error('setupShepherding: the hub is busy, try again in a minute.');
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    SH_TABS.forEach(function (name) {
+      var existed = !!ss.getSheetByName(name);
+      setupTab_(ss, name);
+      ensuredTabs_[name] = true;
+      console.log('setupShepherding: ' + name + (existed ? ' was already there (rows left as they are).' : ' created.'));
+    });
+    console.log('setupShepherding: done. Next: run seedShepherdingDemo to see the area with made-up families.');
+  } finally {
+    try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+  }
+  return 'ok';
+}
+
+function shPad2_(n) {
+  return ('0' + n).slice(-2);
+}
+
+/**
+ * Run from the editor (Run › seedShepherdingDemo): 27 MADE-UP families ("Demo Family 01" …, "Demo Adult 01A", 555-01xx
+ * numbers, example.org emails), last week's list with some reached / claimed / flagged families, recent prayer requests,
+ * notes, prayer requests and 6 "Demo Attender" Journey Class people. Every row is demo = TRUE and the page shows a
+ * "Demo data" banner. Refuses if demo rows already exist (run purgeShepherdingDemo first) or if real families exist.
+ * No real person is attached to demo data: demo claims use stored demo names ("Demo Elder One").
+ */
+function seedShepherdingDemo() {
+  if (!ensureShTabs_()) throw new Error('seedShepherdingDemo: the hub is busy, try again in a minute.');
+  var r = withLock_(function () { return seedShepherdingDemo_(); });
+  if (!r.ok) throw new Error('seedShepherdingDemo: ' + (r.message || r.error));
+  console.log('seedShepherdingDemo: added ' + r.families + ' families, ' + r.people + ' people, ' + r.candidates +
+    ' Journey Class people and a few notes, prayer requests and care marks. All made up.');
+  return r;
+}
+
+function seedShepherdingDemo_() {
+  var d = { t: {}, today: todayIn_(hubTimezone_()), cfg: shConfig_() };
+  SH_DATA_TABS.forEach(function (n) { d.t[n] = readTable_(n); });
+  if (shAnyDemo_(d)) return fail_('validation-error', 'demo rows already exist. Run purgeShepherdingDemo first.');
+  var real = d.t.ShFamilies.rows.some(function (r) {
+    return r.id && !r.deletedAt && !bool_(r.demo) && shDemoInScope_('ShFamilies', r);
+  });
+  if (real) return fail_('validation-error', 'real families exist. Demo data is only for trying the app before real use.');
+  var now = isoNow_();
+  var today = d.today;
+  var groups = d.cfg.groups;
+  var N = 27;
+  var fams = [], ppl = [];
+  for (var i = 0; i < N; i++) {
+    var num = shPad2_(i + 1);
+    var famId = Utilities.getUuid();
+    var adultA = Utilities.getUuid();
+    fams.push({ id: famId, name: 'Demo Family ' + num, group: Math.floor(i * groups / N), order: i, primaryPersonId: adultA,
+      source: 'demo', externalId: '', demo: true, createdAt: now, updatedAt: now, deletedAt: '' });
+    var base = { familyId: famId, source: 'demo', externalId: '', demo: true, createdAt: now, updatedAt: now, deletedAt: '' };
+    var mk = function (id, name, child, phone, email, order) {
+      var o = { id: id, name: name, isChild: child, phone: phone, email: email, order: order };
+      Object.keys(base).forEach(function (k) { o[k] = base[k]; });
+      return o;
+    };
+    ppl.push(mk(adultA, 'Demo Adult ' + num + 'A', false, '555-01' + shPad2_(i), 'demo.adult' + num + 'a@example.org', 0));
+    var order = 1;
+    if (i % 2 === 0) ppl.push(mk(Utilities.getUuid(), 'Demo Adult ' + num + 'B', false, i % 4 === 0 ? '' : '555-01' + shPad2_(i + 50),
+      i % 3 === 0 ? '' : 'demo.adult' + num + 'b@example.org', order++));
+    var kids = i % 3 === 0 ? 2 : i % 3 === 1 ? 1 : 0;
+    for (var k = 0; k < kids; k++) ppl.push(mk(Utilities.getUuid(), 'Demo Child ' + num + String.fromCharCode(67 + k), true, '', '', order++));
+  }
+  var adultOf = function (idx) { return ppl.filter(function (x) { return x.familyId === fams[idx].id && !x.isChild; })[0]; };
+  var prevKey = addDaysYmd_(shSunday_(today), -7);
+  // Last week's list: the first ten families. Some were reached / claimed, so this week shows the carry-over at work.
+  var prevList = fams.slice(0, 10).map(function (f) { return f.id; });
+  var care = [];
+  var mkCare = function (idx, o) {
+    var row = { id: Utilities.getUuid(), familyId: fams[idx].id, cycleKey: prevKey, status: '', elderId: '', elderName: '', claimedAt: '',
+      lastReached: '', prevReached: '', lastReachedById: '', lastReachedByName: '', followup: false, followupNote: '',
+      followupById: '', followupByName: '', followupAt: '', resolvedById: '', resolvedAt: '', demo: true, createdAt: now,
+      updatedAt: now, updatedById: '' };
+    Object.keys(o).forEach(function (kk) { row[kk] = o[kk]; });
+    care.push(row);
+  };
+  mkCare(0, { status: 'reached', elderName: 'Demo Elder One', claimedAt: now, lastReached: addDaysYmd_(prevKey, 2), lastReachedByName: 'Demo Elder One' });
+  mkCare(1, { status: 'reached', elderName: 'Demo Elder Two', claimedAt: now, lastReached: addDaysYmd_(prevKey, 3), lastReachedByName: 'Demo Elder Two' });
+  mkCare(2, { status: 'claimed', elderName: 'Demo Elder Two', claimedAt: now });
+  mkCare(3, { followup: true, followupNote: 'Demo: call back about a made-up errand', followupByName: 'Demo Elder One', followupAt: now });
+  mkCare(7, { status: 'claimed', elderName: 'Demo Elder One', claimedAt: now });
+  mkCare(14, { lastReached: addDaysYmd_(today, -40), lastReachedByName: 'Demo Elder Two' });
+  var weeks = [{ id: Utilities.getUuid(), weekKey: prevKey, familyIds: prevList.join(','), carriedIds: '', demo: true, createdAt: now }];
+
+  var daysAgo = function (n) { return addDaysYmd_(today, -n); };
+  var recent = [
+    { fam: 5, name: 'Demo Adult 06A', date: daysAgo(5), text: 'Demo request: a made-up prayer need, only here to show the screen.' },
+    { fam: 12, name: 'Demo Adult 13A', date: daysAgo(3), text: 'Demo request: another made-up need.' },
+    { fam: 12, name: 'Demo Adult 13B', date: daysAgo(20), text: 'Demo request: an older made-up need.' },
+    { fam: 8, name: 'Demo Adult 09A', date: daysAgo(45), text: 'Demo request: too old to show on the card.' }
+  ].map(function (x) {
+    return { id: Utilities.getUuid(), familyId: fams[x.fam].id, name: x.name, date: x.date, text: x.text, externalId: '', demo: true,
+      createdAt: now, deletedAt: '' };
+  });
+  var notes = [
+    { fam: 4, text: 'Demo note: talked after church about a made-up job change.', kind: 'note', toPC: true, status: 'sent', ago: 6 },
+    { fam: 4, text: 'Demo note: dashboard-only reminder, nothing real.', kind: 'note', toPC: false, status: 'dashboard', ago: 2 },
+    { fam: 3, text: 'Follow-up: Demo: call back about a made-up errand', kind: 'followup', toPC: true, status: 'queued', ago: 1 }
+  ].map(function (x) {
+    var at = new Date(nowMs_() - x.ago * DAY_MS).toISOString();
+    return { id: Utilities.getUuid(), familyId: fams[x.fam].id, personId: adultOf(x.fam).id, text: x.text, kind: x.kind, byId: '',
+      byName: 'Demo Elder One', toPC: x.toPC, status: x.status, externalId: '', demo: true, createdAt: at, updatedAt: at, deletedAt: '' };
+  });
+  var prayers = [
+    { fam: 6, text: 'Demo prayer: a made-up request for the prayer team.', status: 'queued', ago: 1 },
+    { fam: 9, text: 'Demo prayer: an older made-up request, already passed on.', status: 'sent', ago: 8 }
+  ].map(function (x) {
+    var at = new Date(nowMs_() - x.ago * DAY_MS).toISOString();
+    return { id: Utilities.getUuid(), familyId: fams[x.fam].id, personId: adultOf(x.fam).id, text: x.text, byId: '',
+      byName: 'Demo Elder Two', status: x.status, externalId: '', demo: true, createdAt: at, updatedAt: at, deletedAt: '' };
+  });
+  var cands = [];
+  var invites = [];
+  var words = ['One', 'Two', 'Three', 'Four', 'Five', 'Six'];
+  for (var c = 0; c < words.length; c++) {
+    var cid = Utilities.getUuid();
+    cands.push({ id: cid, name: 'Demo Attender ' + words[c], since: daysAgo(200 + c * 95), household: c % 2 ? '' : 'Demo Household ' + (c + 1),
+      phone: c === 2 ? '' : '555-01' + shPad2_(80 + c), email: c === 3 ? '' : 'demo.attender' + (c + 1) + '@example.org',
+      externalId: '', source: 'demo', demo: true, createdAt: now, updatedAt: now, deletedAt: '' });
+    if (c === 1 || c === 4) {
+      invites.push({ id: Utilities.getUuid(), candidateId: cid, status: c === 1 ? 'invited' : 'coming', byId: '',
+        byName: c === 1 ? 'Demo Elder Two' : 'Demo Elder One', demo: true, updatedAt: new Date(nowMs_() - c * DAY_MS).toISOString() });
+    }
+  }
+  appendRows_('ShFamilies', fams);
+  appendRows_('ShPeople', ppl);
+  appendRows_('ShCare', care);
+  appendRows_('ShWeeks', weeks);
+  appendRows_('ShRecentPrayer', recent);
+  appendRows_('ShNotes', notes);
+  appendRows_('ShPrayer', prayers);
+  appendRows_('ShCandidates', cands);
+  appendRows_('ShInvites', invites);
+  return { ok: true, families: fams.length, people: ppl.length, candidates: cands.length, care: care.length, weekKey: prevKey,
+    notes: notes.length, prayers: prayers.length, recent: recent.length, invites: invites.length, weeks: weeks.length };
+}
+
+/**
+ * Run from the editor (Run › purgeShepherdingDemo). Deletes every Shepherding row marked demo = TRUE (and nothing else;
+ * ShAudit is never touched). Notes, prayer requests, marks and invitations an elder added to a demo family or a demo
+ * person while trying the app carry demo = TRUE too, so they go with it.
+ */
+function purgeShepherdingDemo() {
+  if (!ensureShTabs_()) throw new Error('purgeShepherdingDemo: the hub is busy, try again in a minute.');
+  var r = withLock_(function () { return purgeShepherdingDemo_(); });
+  if (!r.ok) throw new Error('purgeShepherdingDemo: ' + (r.message || r.error));
+  console.log('purgeShepherdingDemo: removed ' + r.removed + ' demo rows.');
+  return r;
+}
+
+function purgeShepherdingDemo_() {
+  var removed = 0;
+  SH_DATA_TABS.forEach(function (name) {
+    removed += deleteWhere_(name, function (r) { return !!r.id && bool_(r.demo) && shDemoInScope_(name, r); });
+  });
+  return { ok: true, removed: removed };
+}
+
+/* ---- Planning Center (built, OFF by default) ---- */
+
+/**
+ * Script Properties (all unset by default, so nothing flows):
+ *   SHEPHERDING_PC_SYNC_ENABLED     "true" turns the roster sync on (anything else = off).
+ *   SHEPHERDING_PC_PUSH_ENABLED     "true" turns the Elder Notes / Prayer Request push-back on (anything else = off).
+ *   SHEPHERDING_PC_NOTE_CATEGORY_ID the Planning Center People note category id for "Elder Notes" (digits).
+ *   SHEPHERDING_PC_PRAYER_CATEGORY_ID the note category id prayer requests are filed under (digits; see the handoff).
+ *   SHEPHERDING_PC_MEMBER_VALUES    optional: comma list of People "membership" values that count as members (default Member).
+ * Credentials are the existing PC_APP_ID / PC_SECRET. TEST_MODE: TEST_SH_PC (null = everything off).
+ */
+function shPcSettings_() {
+  if (TEST_MODE) {
+    var t = TEST_SH_PC || {};
+    return { sync: !!t.sync, push: !!t.push, noteCategoryId: t.noteCategoryId || '', prayerCategoryId: t.prayerCategoryId || '',
+      memberValues: t.memberValues || ['member'] };
+  }
+  var props = PropertiesService.getScriptProperties();
+  var members = String(props.getProperty('SHEPHERDING_PC_MEMBER_VALUES') || 'Member').split(',')
+    .map(function (s) { return s.trim().toLowerCase(); }).filter(Boolean);
+  return { sync: jcFlagOn_(props.getProperty('SHEPHERDING_PC_SYNC_ENABLED')),
+    push: jcFlagOn_(props.getProperty('SHEPHERDING_PC_PUSH_ENABLED')),
+    noteCategoryId: String(props.getProperty('SHEPHERDING_PC_NOTE_CATEGORY_ID') || '').trim(),
+    prayerCategoryId: String(props.getProperty('SHEPHERDING_PC_PRAYER_CATEGORY_ID') || '').trim(), memberValues: members };
+}
+
+/** Synced rows a run may touch: live runs ignore __test__ rows; runTests touches only __test__ rows. */
+function shPcRowInScope_(r) {
+  var isTestRow = String(r.externalId || '').replace(/^'/, '').indexOf(TEST_PREFIX) === 0;
+  return TEST_MODE ? isTestRow : !isTestRow;
+}
+
+/**
+ * Run from the editor once the final subdomain decision is made (see docs/shepherding-handoff.md), or from the trigger
+ * setupShepherdingPcSync creates. Does NOTHING (no Planning Center call) unless SHEPHERDING_PC_SYNC_ENABLED is "true"
+ * and PC_APP_ID / PC_SECRET are set, and refuses while demo rows exist. Then it copies the member households (families,
+ * their people, who is a child) and the Journey Class tab's regular attenders. Logs counts only.
+ */
+function syncShepherdingPlanningCenter() {
+  var r = syncShepherdingPlanningCenter_();
+  console.log('syncShepherdingPlanningCenter: ' + JSON.stringify(r));
+  return r;
+}
+
+function syncShepherdingPlanningCenter_() {
+  var s = shPcSettings_();
+  if (!s.sync) return { ok: true, skipped: 'disabled (Script Property SHEPHERDING_PC_SYNC_ENABLED is not "true")' };
+  var creds = pcCredentials_();
+  if (!creds) return { ok: true, skipped: 'PC_APP_ID / PC_SECRET not set' };
+  if (!ensureShTabs_()) return busy_();
+  // Demo and real families never mix: refuse before any Planning Center call while demo rows exist.
+  var probe = { t: {} };
+  SH_DATA_TABS.forEach(function (n) { probe.t[n] = readTable_(n); });
+  if (shAnyDemo_(probe)) return { ok: true, skipped: 'demo rows exist. Run purgeShepherdingDemo first.' };
+  var tz = hubTimezone_();
+  var today = todayIn_(tz);
+  var cfg = shConfig_();
+  var q = function (k, v) { return encodeURIComponent(k) + '=' + encodeURIComponent(v); };
+  var cutoff = addDaysYmd_(today, -Math.round(SH_PC_MIN_MONTHS * 30.5));
+  // Fetch every page first (any error throws before a Sheet write).
+  var res = jcFetchAll_(SH_PC_PEOPLE_BASE + '/people?' + [q('where[status]', 'active'), q('include', 'emails,phone_numbers,households'),
+    q('per_page', String(PC_PER_PAGE))].join('&'), creds);
+  var households = {};
+  (res.included || []).forEach(function (i) { if (i && i.type === 'Household' && i.id) households[String(i.id)] = i.attributes || {}; });
+  var persons = [];
+  res.data.forEach(function (x) {
+    var a = x.attributes || {};
+    if (!x.id || (x.type && x.type !== 'Person')) return;
+    var refs = x.relationships && x.relationships.households && Array.isArray(x.relationships.households.data) ? x.relationships.households.data : [];
+    var created = a.created_at ? Utilities.formatDate(new Date(String(a.created_at)), tz, 'yyyy-MM-dd') : '';
+    persons.push({ id: String(x.id).slice(0, 100), name: jcPcName_(a), child: a.child === true,
+      membership: String(a.membership == null ? '' : a.membership).trim().toLowerCase(), hid: refs.length ? String(refs[0].id) : '',
+      email: jcPcIncluded_(x, res.included, 'emails', 'address'), phone: jcPcIncluded_(x, res.included, 'phone_numbers', 'number'),
+      created: created });
+  });
+  var isMember = function (p) { return s.memberValues.indexOf(p.membership) !== -1; };
+  var byH = {};
+  persons.forEach(function (p) { if (p.hid) (byH[p.hid] = byH[p.hid] || []).push(p); });
+  var fams = [];
+  Object.keys(byH).forEach(function (hid) {
+    var members = byH[hid];
+    if (!members.some(function (m) { return !m.child && isMember(m); })) return;
+    var h = households[hid] || {};
+    var adults = members.filter(function (m) { return !m.child; }), kids = members.filter(function (m) { return m.child; });
+    var ordered = adults.concat(kids);
+    var primary = ordered.filter(function (m) { return String(h.primary_contact_id || '') === m.id; })[0] || ordered[0];
+    fams.push({ ext: hid.slice(0, 100), name: cleanLine_(String(h.name || ''), SH_NAME_MAX) || primary.name, people: ordered, primaryExt: primary.id });
+  });
+  fams.sort(function (a, b) {
+    var x = a.name.toLowerCase(), y = b.name.toLowerCase();
+    return x < y ? -1 : x > y ? 1 : (a.ext < b.ext ? -1 : a.ext > b.ext ? 1 : 0);
+  });
+  fams.forEach(function (f, i) { f.order = i; f.group = Math.floor(i * cfg.groups / fams.length); });
+  var cands = {};
+  persons.forEach(function (p) {
+    if (p.child || isMember(p) || (p.created && p.created > cutoff)) return;
+    var h = p.hid ? households[p.hid] : null;
+    cands[p.id] = { name: p.name, since: p.created, household: h ? cleanLine_(String(h.name || ''), SH_NAME_MAX) : '', phone: p.phone, email: p.email };
+  });
+  return withLock_(function () { return shPcUpsert_(fams, cands); });
+}
+
+/** Sets only the fields that differ (every value through updateRow_ → safeCell_). Returns true if a write happened. */
+function shPatchIfChanged_(table, row, want) {
+  var patch = {};
+  Object.keys(want).forEach(function (k) { if (!sameCell_(row[k], want[k])) patch[k] = want[k]; });
+  if (!Object.keys(patch).length) return false;
+  patch.updatedAt = isoNow_();
+  updateRow_(table, row, patch);
+  return true;
+}
+
+function shPcUpsert_(fams, cands) {
+  var d = { t: {} };
+  SH_DATA_TABS.forEach(function (n) { d.t[n] = readTable_(n); });
+  if (shAnyDemo_(d)) return { ok: true, skipped: 'demo rows exist. Run purgeShepherdingDemo first.' };
+  var now = isoNow_();
+  var famByExt = {};
+  d.t.ShFamilies.rows.forEach(function (r) {
+    if (r.id && r.source === PC_SOURCE && shPcRowInScope_(r)) famByExt[String(r.externalId).replace(/^'/, '')] = r;
+  });
+  var existing = Object.keys(famByExt).filter(function (e) { return !famByExt[e].deletedAt; }).length;
+  if (existing > 0 && (fams.length === 0 || (existing >= 10 && fams.length * 2 < existing))) {
+    return { ok: true, skipped: 'Planning Center returned ' + fams.length + ' families against ' + existing +
+      ' already here; not removing anyone. Check the member filter, then run again.' };
+  }
+  var counts = { ok: true, families: { inserted: 0, updated: 0, removed: 0 }, people: { inserted: 0, updated: 0, removed: 0 },
+    candidates: { inserted: 0, updated: 0, removed: 0 } };
+  var pplByFam = {};
+  d.t.ShPeople.rows.forEach(function (r) { if (r.id && r.source === PC_SOURCE && shPcRowInScope_(r)) (pplByFam[r.familyId] = pplByFam[r.familyId] || []).push(r); });
+  var newFams = [], newPpl = [];
+  var seenFam = {};
+  fams.forEach(function (f) {
+    var row = famByExt[f.ext];
+    var famId = row ? row.id : Utilities.getUuid();
+    seenFam[f.ext] = true;
+    var existingPeople = {};
+    (pplByFam[famId] || []).forEach(function (r) { existingPeople[String(r.externalId).replace(/^'/, '')] = r; });
+    var seenPerson = {};
+    var idOfExt = {};
+    f.people.forEach(function (m, idx) {
+      var pr = existingPeople[m.id];
+      seenPerson[m.id] = true;
+      if (!pr) {
+        var pid = Utilities.getUuid();
+        idOfExt[m.id] = pid;
+        newPpl.push({ id: pid, familyId: famId, name: m.name, isChild: m.child, phone: m.phone, email: m.email, order: idx,
+          source: PC_SOURCE, externalId: m.id, demo: false, createdAt: now, updatedAt: now, deletedAt: '' });
+        counts.people.inserted++;
+        return;
+      }
+      idOfExt[m.id] = pr.id;
+      var want = { name: m.name, isChild: m.child, phone: m.phone, email: m.email, order: idx };
+      if (pr.deletedAt) want.deletedAt = '';
+      if (shPatchIfChanged_(d.t.ShPeople, pr, want)) counts.people.updated++;
+    });
+    Object.keys(existingPeople).forEach(function (ext) {
+      var pr = existingPeople[ext];
+      if (seenPerson[ext] || pr.deletedAt) return;
+      updateRow_(d.t.ShPeople, pr, { deletedAt: now, updatedAt: now });
+      counts.people.removed++;
+    });
+    var primaryId = idOfExt[f.primaryExt] || '';
+    if (!row) {
+      newFams.push({ id: famId, name: f.name, group: f.group, order: f.order, primaryPersonId: primaryId, source: PC_SOURCE,
+        externalId: f.ext, demo: false, createdAt: now, updatedAt: now, deletedAt: '' });
+      counts.families.inserted++;
+    } else {
+      var wantF = { name: f.name, group: f.group, order: f.order, primaryPersonId: primaryId };
+      if (row.deletedAt) wantF.deletedAt = '';
+      if (shPatchIfChanged_(d.t.ShFamilies, row, wantF)) counts.families.updated++;
+    }
+  });
+  Object.keys(famByExt).forEach(function (ext) {
+    var row = famByExt[ext];
+    if (seenFam[ext] || row.deletedAt) return;
+    updateRow_(d.t.ShFamilies, row, { deletedAt: now, updatedAt: now });
+    counts.families.removed++;
+  });
+  appendRows_('ShFamilies', newFams);
+  appendRows_('ShPeople', newPpl);
+
+  // Journey Class tab: regular attenders. Nobody with an invitation marker is ever removed.
+  var invited = {};
+  d.t.ShInvites.rows.forEach(function (r) { if (r.id && SH_INVITE_STATUSES.indexOf(status_(r.status)) !== -1) invited[r.candidateId] = true; });
+  var candByExt = {};
+  d.t.ShCandidates.rows.forEach(function (r) {
+    if (r.id && r.source === PC_SOURCE && shPcRowInScope_(r)) candByExt[String(r.externalId).replace(/^'/, '')] = r;
+  });
+  var newCands = [];
+  Object.keys(cands).forEach(function (ext) {
+    var m = cands[ext], row = candByExt[ext];
+    if (!row) {
+      newCands.push({ id: Utilities.getUuid(), name: m.name, since: m.since, household: m.household, phone: m.phone, email: m.email,
+        externalId: ext, source: PC_SOURCE, demo: false, createdAt: now, updatedAt: now, deletedAt: '' });
+      counts.candidates.inserted++;
+      return;
+    }
+    var want = { name: m.name, since: m.since, household: m.household, phone: m.phone, email: m.email };
+    if (row.deletedAt) want.deletedAt = '';
+    if (shPatchIfChanged_(d.t.ShCandidates, row, want)) counts.candidates.updated++;
+  });
+  Object.keys(candByExt).forEach(function (ext) {
+    var row = candByExt[ext];
+    if (cands[ext] || row.deletedAt || invited[row.id]) return;
+    updateRow_(d.t.ShCandidates, row, { deletedAt: now, updatedAt: now });
+    counts.candidates.removed++;
+  });
+  appendRows_('ShCandidates', newCands);
+  return counts;
+}
+
+/** POST a JSON body to Planning Center. Same host guard as fetchJson_. TEST_MODE: records the call, never the network. */
+function postJson_(url, creds, body) {
+  if (String(url).indexOf('https://api.planningcenteronline.com/') !== 0) {
+    throw new Error('refusing to send Planning Center credentials to another host.');
+  }
+  if (TEST_MODE) {
+    TEST_PC_POSTS.push({ url: url, body: body });
+    if (TEST_PC_POST_FAIL) throw new Error('Planning Center answered HTTP 500.');
+    return { data: { id: 'test-pc-note-' + TEST_PC_POSTS.length } };
+  }
+  var res = UrlFetchApp.fetch(url, {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify(body),
+    headers: {
+      Authorization: 'Basic ' + Utilities.base64Encode(creds.appId + ':' + creds.secret),
+      Accept: 'application/json'
+    },
+    muteHttpExceptions: true,
+    followRedirects: false
+  });
+  var code = res.getResponseCode();
+  if (code !== 200 && code !== 201) {
+    throw new Error('Planning Center answered HTTP ' + code +
+      (code === 401 || code === 403 ? ' (check PC_APP_ID / PC_SECRET in Script properties).' : '.'));
+  }
+  return JSON.parse(res.getContentText());
+}
+
+/**
+ * Run from the editor, or from the trigger setupShepherdingPcSync creates. Does NOTHING (no Planning Center call) unless
+ * SHEPHERDING_PC_PUSH_ENABLED is "true" and PC_APP_ID / PC_SECRET are set. Then it sends queued rows to Planning Center
+ * (at most SH_PUSH_BATCH per run), oldest first: notes ticked "Save to Elder Notes" and follow-up notes → a People note in
+ * the Elder Notes category; prayer requests → a People note in the prayer category. Demo rows and people without a
+ * Planning Center id are never sent and stay queued. Sent rows become status "sent"; a failure stops the run and leaves
+ * the rest queued. Logs counts only.
+ */
+function pushShepherdingToPlanningCenter() {
+  var r = pushShepherdingToPlanningCenter_();
+  console.log('pushShepherdingToPlanningCenter: ' + JSON.stringify(r));
+  return r;
+}
+
+function pushShepherdingToPlanningCenter_() {
+  var s = shPcSettings_();
+  if (!s.push) return { ok: true, skipped: 'disabled (Script Property SHEPHERDING_PC_PUSH_ENABLED is not "true")' };
+  var creds = pcCredentials_();
+  if (!creds) return { ok: true, skipped: 'PC_APP_ID / PC_SECRET not set' };
+  if (!ensureShTabs_()) return busy_();
+  return withLock_(function () { return shPcPush_(s, creds); });
+}
+
+function shPcPush_(s, creds) {
+  var t = {};
+  ['ShPeople', 'ShNotes', 'ShPrayer'].forEach(function (n) { t[n] = readTable_(n); });
+  var pplById = indexById_(t.ShPeople.rows.filter(function (r) { return r.id; }));
+  var out = { ok: true, notes: { sent: 0, skipped: 0 }, prayers: { sent: 0, skipped: 0 }, stopped: '' };
+  var budget = SH_PUSH_BATCH;
+  var idOk = function (v) { return /^\d{1,20}$/.test(String(v || '')); };
+  var jobs = [
+    { tab: 'ShNotes', bucket: out.notes, cat: s.noteCategoryId, text: function (r) { return unq_(r.text); },
+      want: function (r) { return bool_(r.toPC); } },
+    { tab: 'ShPrayer', bucket: out.prayers, cat: s.prayerCategoryId, text: function (r) { return 'Prayer request: ' + unq_(r.text); },
+      want: function () { return true; } }
+  ];
+  for (var j = 0; j < jobs.length && !out.stopped; j++) {
+    var job = jobs[j];
+    var rows = t[job.tab].rows.filter(function (r) {
+      return r.id && !r.deletedAt && status_(r.status) === 'queued' && !bool_(r.demo) && shDemoInScope_(job.tab, r) && job.want(r);
+    }).sort(function (a, b) { return String(a.createdAt).localeCompare(String(b.createdAt)); });
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      var person = pplById[r.personId];
+      var ext = person && !bool_(person.demo) ? String(person.externalId || '').replace(/^'/, '') : '';
+      if (!idOk(job.cat) || !ext || !/^[A-Za-z0-9_-]{1,100}$/.test(ext)) { job.bucket.skipped++; continue; }
+      if (budget <= 0) return out;
+      budget--;
+      try {
+        var res = postJson_(SH_PC_PEOPLE_BASE + '/people/' + encodeURIComponent(ext) + '/notes', creds,
+          { data: { type: 'Note', attributes: { note: job.text(r), note_category_id: Number(job.cat) } } });
+        var newId = res && res.data && res.data.id ? String(res.data.id).slice(0, 100) : '';
+        updateRow_(t[job.tab], r, { status: 'sent', externalId: newId, updatedAt: isoNow_() });
+        job.bucket.sent++;
+      } catch (e) {
+        out.stopped = String(e && e.message ? e.message : e).slice(0, 200);
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Optional, after the final subdomain decision: creates the daily triggers (roster sync about 3 am, push-back about 6 am,
+ * so a note typed today reaches Planning Center "tomorrow morning" as the page says). Only the ones whose switch is on;
+ * refuses while both are off, so no trigger exists until Cristian turns the feature on.
+ */
+function setupShepherdingPcSync() {
+  var s = shPcSettings_();
+  if (!pcCredentials_() || (!s.sync && !s.push)) {
+    console.log('setupShepherdingPcSync: NOT set up. Set SHEPHERDING_PC_SYNC_ENABLED and/or SHEPHERDING_PC_PUSH_ENABLED = true (and PC_APP_ID / PC_SECRET) first.');
+    return 'not configured';
+  }
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    var fn = t.getHandlerFunction();
+    if (fn === 'syncShepherdingPlanningCenter' || fn === 'pushShepherdingToPlanningCenter') ScriptApp.deleteTrigger(t);
+  });
+  if (s.sync) ScriptApp.newTrigger('syncShepherdingPlanningCenter').timeBased().everyDays(1).atHour(3).create();
+  if (s.push) ScriptApp.newTrigger('pushShepherdingToPlanningCenter').timeBased().everyDays(1).atHour(6).create();
+  console.log('setupShepherdingPcSync: daily triggers created for ' + [s.sync ? 'the roster sync' : '', s.push ? 'the push-back' : ''].filter(Boolean).join(' and ') + '.');
+  return 'ok';
+}
+
+/* ------------------------------------------------------------------ */
+/* Preaching Calendar (Dec 19, 2026; docs/preaching-calendar-handoff.md) */
+/*  - Elders only (PREACHING_AREA_ROLES). Read-only in the app: there is */
+/*    no save action; the owner keeps editing his Google Sheet.          */
+/*  - syncPreachingCalendar copies the "Preaching_Calendar" sheet's year */
+/*    tabs (2026, 2027 …; A Date, B Passage, C Series, D Preacher, E     */
+/*    Notes) into the PreachingCalendar tab, source "preaching_sheet",   */
+/*    the same pattern as the Planning Center calendar feed.             */
+/*  - The sheet id lives ONLY in the Script Property PREACHING_SHEET_ID. */
+/*    Unset = the sync does nothing (one log line, no error).            */
+/*  - SCOPE: opening another spreadsheet (SpreadsheetApp.openById) is    */
+/*    refused under spreadsheets.currentonly. This code does not touch   */
+/*    appsscript.json. Until the owner decides (handoff, "The scope      */
+/*    decision"), a set id fails with a clear message and changes        */
+/*    nothing. PREACHING_SHEET_ID = "local" reads year tabs copied into  */
+/*    THIS spreadsheet instead, which needs no wider scope.              */
+/*  - Blank passage stays blank (never inferred). Title = what the sheet */
+/*    gives: Series (C) and Notes (E) are passed through as they are.   */
+/* ------------------------------------------------------------------ */
+
+var PREACHING_AREA_ROLES = ['elder'];          // open the area (same as AREAS)
+var PREACHING_FORBIDDEN = 'The preaching calendar is for elders.';
+var PREACHING_SOURCE = 'preaching_sheet';      // PreachingCalendar.source for every synced row
+var PREACHING_SHEET_PROP = 'PREACHING_SHEET_ID';
+var PREACHING_LAST_SYNC_PROP = 'PREACHING_LAST_SYNC';
+var PREACHING_LOCAL = 'local';                 // PREACHING_SHEET_ID value: read year tabs inside this spreadsheet
+var PREACHING_FIELDS = ['date', 'passage', 'series', 'preacher', 'notes'];
+var PREACHING_MAX = { passage: 200, series: 200, preacher: 120, notes: 500 };
+var PREACHING_ADVENT_RE = /^vintage christmas\s*:/i;   // the Advent quirk: B = "Vintage Christmas: …", C = the Scripture
+var PREACHING_MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+
+/** A real calendar day as YYYY-MM-DD, or '' (rejects Feb 30 and the like). */
+function preachingYmd_(y, m, d) {
+  if (!(y >= 1900 && y <= 2200 && m >= 1 && m <= 12 && d >= 1 && d <= 31)) return '';
+  var dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return '';
+  return dt.toISOString().slice(0, 10);
+}
+
+/**
+ * Column A → YYYY-MM-DD, or '' if it is not a date. A real Date cell is read in the SOURCE spreadsheet's timezone (tz).
+ * Text forms: 2026-12-20, 12/20/2026, 12/20/26, 12/20, Dec 20, Dec 20, 2026, December 20th 2026, "Sun, Dec 20" (a leading
+ * weekday is ignored). Forms without a year use the tab's year (tabYear, or '' if the tab is not year-named).
+ */
+function parsePreachingDate_(v, tabYear, tz) {
+  if (v instanceof Date) return isNaN(v.getTime()) ? '' : Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+  var s = String(v == null ? '' : v).trim().replace(/^(mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?\s+/i, '');
+  if (!s) return '';
+  var yr = function (t) { return t ? (t.length === 2 ? 2000 + Number(t) : Number(t)) : (tabYear ? Number(tabYear) : 0); };
+  var m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:$|[T\s])/.exec(s);
+  if (m) return preachingYmd_(Number(m[1]), Number(m[2]), Number(m[3]));
+  m = /^(\d{1,2})\/(\d{1,2})(?:\/(\d{4}|\d{2}))?$/.exec(s);
+  if (m) return preachingYmd_(yr(m[3]), Number(m[1]), Number(m[2]));
+  m = /^([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?$/.exec(s);
+  if (m && PREACHING_MONTHS[m[1].slice(0, 3).toLowerCase()]) {
+    return preachingYmd_(yr(m[3]), PREACHING_MONTHS[m[1].slice(0, 3).toLowerCase()], Number(m[2]));
+  }
+  return '';
+}
+
+/**
+ * One sheet row [A Date, B Passage, C Series, D Preacher, E Notes] → {date, passage, series, preacher, notes}, or null when
+ * the date is not a date. Nothing is inferred: a blank cell stays '' (a blank passage is shown as "not set yet", never
+ * guessed). The Advent quirk: when B begins "Vintage Christmas:" the sheet has the series in B and the Scripture reference
+ * in C, so they swap (series = B as written, passage = C; a blank C leaves the passage blank).
+ */
+function normalizePreachingRow_(raw, tabYear, tz) {
+  raw = raw || [];
+  var date = parsePreachingDate_(raw[0], tabYear, tz);
+  if (!date) return null;
+  var text = function (v) { return v instanceof Date ? '' : String(v == null ? '' : v); };
+  var b = cleanLine_(text(raw[1]), PREACHING_MAX.passage);
+  var c = cleanLine_(text(raw[2]), PREACHING_MAX.series);
+  var passage = b, series = c;
+  if (PREACHING_ADVENT_RE.test(b)) { series = b; passage = c; }
+  return { date: date, passage: passage, series: series,
+    preacher: cleanLine_(text(raw[3]), PREACHING_MAX.preacher), notes: cleanLine_(text(raw[4]), PREACHING_MAX.notes) };
+}
+
+/**
+ * One year tab's cell values → {rows, skipped}. Blank rows and the header row ("Date" in A) are ignored silently; a row
+ * with something in it but no readable date is counted in skipped (never guessed at). Rows keep the sheet's order.
+ */
+function parsePreachingTab_(values, tabYear, tz) {
+  var rows = [], skipped = 0;
+  (values || []).forEach(function (raw) {
+    raw = raw || [];
+    var cells = [0, 1, 2, 3, 4].map(function (i) { return raw[i] instanceof Date ? '<date>' : String(raw[i] == null ? '' : raw[i]).trim(); });
+    if (!cells.some(Boolean)) return;
+    if (/^date$/i.test(cells[0])) return;
+    var row = normalizePreachingRow_(raw, tabYear, tz);
+    if (row) rows.push(row); else skipped++;
+  });
+  return { rows: rows, skipped: skipped };
+}
+
+/** The sheet id from Script Properties ('' = unset). */
+function preachingSheetId_() {
+  var v = TEST_MODE ? TEST_PREACHING_ID : PropertiesService.getScriptProperties().getProperty(PREACHING_SHEET_PROP);
+  return String(v == null ? '' : v).trim();
+}
+
+/**
+ * The ONE place the Preaching_Calendar spreadsheet is opened. Returns {tz, tabs: [{name, values}]} for the year tabs that
+ * exist (years = e.g. [2026, 2027]). In TEST_MODE it serves TEST_PREACHING_SOURCE and opens nothing.
+ * SpreadsheetApp.openById needs a wider scope than spreadsheets.currentonly; if the project still has the narrow scope,
+ * Apps Script refuses and this throws the explanation below (nothing has been changed by then).
+ */
+function preachingReadSource_(id, years) {
+  if (TEST_MODE) return TEST_PREACHING_SOURCE || { tz: hubTimezone_(), tabs: [] };
+  var ss;
+  try {
+    ss = id === PREACHING_LOCAL ? SpreadsheetApp.getActiveSpreadsheet() : SpreadsheetApp.openById(id);
+  } catch (err) {
+    throw new Error('Could not open the Preaching_Calendar sheet (' + (err && err.message ? err.message : err) + '). If this ' +
+      'mentions permission or authorization, the script is still on the narrow spreadsheets.currentonly scope that cannot ' +
+      'open another spreadsheet; see docs/preaching-calendar-handoff.md, "The scope decision". Also check that the account ' +
+      'running the script can open the sheet.');
+  }
+  var tabs = [];
+  years.forEach(function (y) {
+    var sh = ss.getSheetByName(String(y));
+    if (!sh) return;
+    var last = sh.getLastRow();
+    tabs.push({ name: String(y), values: last >= 1 ? sh.getRange(1, 1, last, 5).getValues() : [] });
+  });
+  return { tz: ss.getSpreadsheetTimeZone() || hubTimezone_(), tabs: tabs };
+}
+
+/**
+ * Run ONCE from the editor (Run › setupPreachingSync) after setting PREACHING_SHEET_ID under Project Settings › Script
+ * properties (and settling the scope, see the handoff). Creates the PreachingCalendar tab, replaces any earlier
+ * syncPreachingCalendar trigger with one hourly trigger, then runs one sync straight away and logs the counts.
+ */
+function setupPreachingSync() {
+  if (!preachingSheetId_()) {
+    console.log('Preaching calendar: NOT set up. Add PREACHING_SHEET_ID under Project Settings › Script properties, then run setupPreachingSync again.');
+    return 'not configured';
+  }
+  if (!ensureTab_('PreachingCalendar')) { console.log('Preaching calendar: the hub was busy; try again.'); return 'busy'; }
+  var removed = 0;
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'syncPreachingCalendar') { ScriptApp.deleteTrigger(t); removed++; }
+  });
+  ScriptApp.newTrigger('syncPreachingCalendar').timeBased().everyHours(1).create();
+  console.log('Preaching calendar: hourly sync trigger created' + (removed ? ' (replaced ' + removed + ').' : '.') + ' Running the first sync now…');
+  return syncPreachingCalendar();
+}
+
+/**
+ * Hourly trigger target (also safe to run by hand). PREACHING_SHEET_ID unset → one log line, no error, nothing changes.
+ * A sheet that cannot be opened / read → nothing changes and the error is rethrown so Apps Script's trigger-failure
+ * email reaches the owner (same as syncPlanningCenter). Returns {ok, skipped?, reason?, fetched, inserted, updated,
+ * deleted, unchanged, skippedRows}.
+ */
+function syncPreachingCalendar() {
+  var r;
+  try {
+    r = syncPreachingCalendar_();
+  } catch (err) {
+    console.error('syncPreachingCalendar: failed, nothing changed. ' + (err && err.message ? err.message : err));
+    throw err;
+  }
+  if (r.skipped) return r;
+  if (!r.ok) {
+    console.error('syncPreachingCalendar: the hub was busy, nothing changed; the next run will catch up.');
+    return r;
+  }
+  console.log('syncPreachingCalendar: fetched=' + r.fetched + ' inserted=' + r.inserted + ' updated=' + r.updated +
+    ' deleted=' + r.deleted + ' unchanged=' + r.unchanged + ' unreadableRows=' + r.skippedRows);
+  return r;
+}
+
+function syncPreachingCalendar_() {
+  var id = preachingSheetId_();
+  if (!id) {
+    console.log('syncPreachingCalendar: skipped (PREACHING_SHEET_ID not set in Script properties).');
+    return { ok: true, skipped: true, reason: 'not-configured' };
+  }
+  if (id !== PREACHING_LOCAL && !/^[A-Za-z0-9_-]{20,120}$/.test(id)) {
+    console.log('syncPreachingCalendar: skipped (PREACHING_SHEET_ID does not look like a Google Sheet id; use the long id from the sheet\'s address, or "local").');
+    return { ok: true, skipped: true, reason: 'invalid-id' };
+  }
+  if (!ensureTab_('PreachingCalendar')) return busy_();
+  var tz = hubTimezone_();
+  var year = Number(todayIn_(tz).slice(0, 4));
+
+  // Read the sheet first, outside the lock. Any failure throws before a single hub write.
+  var src = preachingReadSource_(id, [year, year + 1]);
+  if (!src.tabs.length) {
+    console.log('syncPreachingCalendar: skipped (no ' + year + ' or ' + (year + 1) + ' tab in the sheet; nothing changed).');
+    return { ok: true, skipped: true, reason: 'no-year-tabs' };
+  }
+  var mapped = {}, order = [], years = {}, perDate = {}, skippedRows = 0;
+  src.tabs.forEach(function (t) {
+    var parsed = parsePreachingTab_(t.values, Number(t.name), src.tz || tz);
+    skippedRows += parsed.skipped;
+    years[t.name] = true;
+    parsed.rows.forEach(function (row) {
+      var n = perDate[row.date] === undefined ? 0 : perDate[row.date] + 1;
+      perDate[row.date] = n;
+      var ext = (TEST_MODE ? TEST_PREFIX : '') + row.date + '#' + n;
+      years[row.date.slice(0, 4)] = true;
+      mapped[ext] = row;
+      order.push(ext);
+    });
+  });
+  if (!order.length) {
+    console.log('syncPreachingCalendar: skipped (the year tab(s) held no readable dates; refusing to clear the calendar).');
+    return { ok: true, skipped: true, reason: 'no-rows' };
+  }
+  var counts = withLock_(function () { return upsertPreachingRows_(mapped, order, years); });
+  if (counts.ok) {
+    counts.skippedRows = skippedRows;
+    if (!TEST_MODE) {
+      try { PropertiesService.getScriptProperties().setProperty(PREACHING_LAST_SYNC_PROP, isoNow_()); } catch (e) { console.error('syncPreachingCalendar: ' + e); }
+    }
+  }
+  return counts;
+}
+
+/** Test rows (externalId starts with __test__) and real rows never see each other: runTests touches only its own. */
+function preachingRowInScope_(r) {
+  var isTestRow = String(r.externalId || '').indexOf(TEST_PREFIX) === 0;
+  return TEST_MODE ? isTestRow : !isTestRow;
+}
+
+/**
+ * Upsert by externalId. Call inside the lock. Only synced rows (source "preaching_sheet") are matched or changed.
+ * Inserts new rows, updates changed fields (reviving a soft-deleted row that came back), and soft-deletes synced rows
+ * whose year was read this run (years) but that are no longer in the sheet. Rows of a year whose tab was not read are
+ * left alone.
+ */
+function upsertPreachingRows_(mapped, order, years) {
+  var table = readTable_('PreachingCalendar');
+  var now = isoNow_();
+  var counts = { ok: true, fetched: order.length, inserted: 0, updated: 0, deleted: 0, unchanged: 0 };
+  var byExt = {};
+  table.rows.forEach(function (r) {
+    if (!r.id || r.source !== PREACHING_SOURCE || !preachingRowInScope_(r)) return;
+    var ext = String(r.externalId || '').replace(/^'/, '');
+    if (!ext) return;
+    var cur = byExt[ext];
+    if (!cur || (cur.deletedAt && !r.deletedAt)) byExt[ext] = r;   // prefer a live row
+  });
+  var fresh = [], seen = {};
+  order.forEach(function (ext) {
+    var ev = mapped[ext];
+    seen[ext] = true;
+    var row = byExt[ext];
+    if (!row) {
+      var obj = { id: Utilities.getUuid(), source: PREACHING_SOURCE, externalId: ext, createdAt: now, updatedAt: now, deletedAt: '' };
+      PREACHING_FIELDS.forEach(function (k) { obj[k] = ev[k]; });
+      fresh.push(obj);
+      counts.inserted++;
+      return;
+    }
+    var patch = {};
+    PREACHING_FIELDS.forEach(function (k) { if (!sameCell_(row[k], ev[k])) patch[k] = ev[k]; });
+    if (row.deletedAt) patch.deletedAt = '';
+    if (Object.keys(patch).length) {
+      patch.updatedAt = now;
+      updateRow_(table, row, patch);
+      counts.updated++;
+    } else {
+      counts.unchanged++;
+    }
+  });
+  Object.keys(byExt).forEach(function (ext) {
+    var row = byExt[ext];
+    if (seen[ext] || row.deletedAt) return;
+    var d = ymd_(row.date);
+    if (!d || !years[d.slice(0, 4)]) return;       // that year's tab was not read: the sheet wasn't asked about it
+    updateRow_(table, row, { deletedAt: now, updatedAt: now });
+    counts.deleted++;
+  });
+  appendRows_('PreachingCalendar', fresh);
+  return counts;
+}
+
+function publicPreaching_(r) {
+  return { id: r.id, date: ymd_(r.date), passage: unq_(r.passage), series: unq_(r.series), preacher: unq_(r.preacher),
+    notes: unq_(r.notes), source: PREACHING_SOURCE };
+}
+
+/**
+ * Pure view builder (tested on fixtures). rows = public rows from this year's start; today = YYYY-MM-DD.
+ * → {next, upcoming, earlier}: upcoming = date ≥ today in date order (a Sunday that is today counts as upcoming), next =
+ * upcoming[0] or null, earlier = the rest, most recent first.
+ */
+function preachingView_(rows, today) {
+  var sorted = rows.slice().sort(function (a, b) {
+    return a.date !== b.date ? (a.date < b.date ? -1 : 1) : (a.externalOrder || 0) - (b.externalOrder || 0);
+  });
+  var upcoming = sorted.filter(function (r) { return r.date >= today; });
+  var earlier = sorted.filter(function (r) { return r.date < today; }).reverse();
+  return { next: upcoming.length ? upcoming[0] : null, upcoming: upcoming, earlier: earlier };
+}
+
+/**
+ * getPreaching {token} → {today, next, upcoming, earlier, configured, lastSyncedAt}.
+ * Elders only. Rows from January 1 of this year (hub timezone) forward; nothing is ever written. `configured` says whether
+ * PREACHING_SHEET_ID is set (so an empty list can say "not connected yet"); lastSyncedAt is the last good sync (ISO) or ''.
+ */
+function getPreaching_(p) {
+  var g = requireRoles_(p, PREACHING_AREA_ROLES, PREACHING_FORBIDDEN);
+  if (g.error) return g.error;
+  if (!ensureTab_('PreachingCalendar')) return busy_();
+  var today = todayIn_(hubTimezone_());
+  var yearStart = today.slice(0, 4) + '-01-01';
+  var rows = readTable_('PreachingCalendar').rows.filter(function (r) {
+    var d = ymd_(r.date);
+    return r.id && !r.deletedAt && r.source === PREACHING_SOURCE && preachingRowInScope_(r) && d && d >= yearStart;
+  }).map(function (r) {
+    var o = publicPreaching_(r);
+    var m = /#(\d+)$/.exec(String(r.externalId || ''));
+    o.externalOrder = m ? Number(m[1]) : 0;
+    return o;
+  });
+  var view = preachingView_(rows, today);
+  [view.next].concat(view.upcoming, view.earlier).forEach(function (r) { if (r) delete r.externalOrder; });
+  var last = '';
+  if (!TEST_MODE) {
+    try { last = PropertiesService.getScriptProperties().getProperty(PREACHING_LAST_SYNC_PROP) || ''; } catch (e) { last = ''; }
+  }
+  return { ok: true, today: today, next: view.next, upcoming: view.upcoming, earlier: view.earlier,
+    configured: !!preachingSheetId_(), lastSyncedAt: last };
+}
+
+/* ------------------------------------------------------------------ */
 /* Auth                                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -6085,6 +7571,9 @@ function runTests() {
   var savedPlaceMax = CG_PLACE_MAX_PER_HOUR;
   var savedJcArea = JC_AREA_ROLES;      // the Journey "widening later" check swaps these for a moment
   var savedJcCaps = JC_CAPS;
+  var savedShArea = SH_AREA_ROLES;      // the Shepherding "widening later" check swaps these (and the push batch) for a moment
+  var savedShCaps = SH_CAPS;
+  var savedShBatch = SH_PUSH_BATCH;
 
   // Each result is logged as soon as it is known, so progress shows in the execution log while the suite runs.
   // The id registry is saved to the cache as the run goes, so an interrupted run can still be cleaned up next time.
@@ -6700,7 +8189,7 @@ function runTests() {
     check('me + getHome: areas exclude projects/updates for an uninvited person',
       keysOf(meG0.areas) === 'community_groups' && keysOf(hG0.areas) === 'community_groups', [meG0.areas, hG0.areas]);
     check('elder gets projects/updates without an invitation',
-      keysOf(me_({ token: tokE }).areas) === 'projects,updates,shepherding,community_groups,design_requests,calendar,journey_class');
+      keysOf(me_({ token: tokE }).areas) === 'projects,updates,shepherding,community_groups,design_requests,calendar,journey_class,preaching');
     appendRow_('Projects', { id: TEST_PREFIX + 'proj4', title: TEST_PREFIX + 'Project 4', notes: '', ownerId: pP1,
       dueDate: '', status: 'active', createdAt: now4, updatedAt: now4 });
     task('t20', 'proj2', '', 'open', '', { assignee: pG });                  // proj2 is archived
@@ -8426,6 +9915,703 @@ function runTests() {
       !!findById_(readTable_('JcProspects').rows, p1) && !!findById_(readTable_('JcTerms').rows, t1) &&
       !!findById_(readTable_('JcStudents').rows, sid1), [purged, expectRemoved]);
 
+    // ===================== Shepherding (Dec 18, 2026): elder-only, demo data only =====================
+    // In runTests the Shepherding code sees only this run's own rows (shIn_), so live families are never read or changed.
+    TEST_MAIL_QUOTA = 1500;
+    var shE1 = TEST_PREFIX + 'shE1', shE2 = TEST_PREFIX + 'shE2', shE3 = TEST_PREFIX + 'shE3', shE4 = TEST_PREFIX + 'shE4';
+    var shL = TEST_PREFIX + 'shL', shNo = TEST_PREFIX + 'shNo';
+    var shMail = function (n) { return TEST_PREFIX + 'sh.' + n + '@example.test'; };
+    var nowSh = isoNow_();
+    [
+      { id: shE1, name: TEST_PREFIX + 'ShOne Elder', email: shMail('e1'), roles: 'elder' },
+      { id: shE2, name: TEST_PREFIX + 'ShTwo Elder', email: shMail('e2'), roles: 'elder' },
+      { id: shE3, name: TEST_PREFIX + 'ShOne Zed', email: shMail('e3'), roles: 'elder' },
+      { id: shE4, name: TEST_PREFIX + 'ShLife Elder', email: shMail('e4'), roles: 'elder' },
+      { id: shL, name: TEST_PREFIX + 'Sh Group Leader', email: shMail('l'), roles: 'group_leader' },
+      { id: shNo, name: TEST_PREFIX + 'Sh No Role', email: shMail('none'), roles: '' }
+    ].forEach(function (p) {
+      p.active = true; p.assignmentEmails = true; p.createdAt = nowSh; p.updatedAt = nowSh;
+      appendRow_('People', p);
+    });
+    var shTk1 = signIn(shMail('e1')).verify.token;
+    var shTk2 = signIn(shMail('e2')).verify.token;
+    var shTk3 = signIn(shMail('e3')).verify.token;
+    var shTk4 = signIn(shMail('e4')).verify.token;
+    var shTkL = signIn(shMail('l')).verify.token;
+    var shTkNo = signIn(shMail('none')).verify.token;
+    check('sh: test people signed in', !!(shTk1 && shTk2 && shTk3 && shTk4 && shTkL && shTkNo));
+    var shNotice = noticesTo(shMail('e1'));
+    check('sh: an elder signing in on a new device gets the "New sign-in" email (device + time, no code, no token)',
+      shNotice.length === 1 && /Device: /.test(shNotice[0].body) && /When: /.test(shNotice[0].body) &&
+      !/\b\d{6}\b/.test(shNotice[0].body) && shNotice[0].body.indexOf(shTk1) === -1, shNotice);
+
+    var shToday = todayIn_(hubTimezone_());
+    var shSun = shSunday_(shToday);
+    var shPrev = addDaysYmd_(shSun, -7);
+    var shDow = new Date(shToday + 'T00:00:00Z').getUTCDay();
+    TEST_SH_CONFIG = { anchor: shSun, groups: 3, perWeek: 4 };
+    var shSame = function (a, b) { return JSON.stringify(a) === JSON.stringify(b); };
+    var shFamOf = function (res, id) { return res && Array.isArray(res.families) ? findById_(res.families, id) : null; };
+    var shFamIds = [];
+    var shMkFam = function (key, group, order) {
+      var id = TEST_PREFIX + 'shFam' + key;
+      var t0 = isoNow_();
+      appendRow_('ShFamilies', { id: id, name: TEST_PREFIX + 'Family ' + key, group: group, order: order, primaryPersonId: id + 'A',
+        source: '', externalId: '', demo: false, createdAt: t0, updatedAt: t0, deletedAt: '' });
+      appendRow_('ShPeople', { id: id + 'A', familyId: id, name: TEST_PREFIX + 'Adult ' + key, isChild: false, phone: '555-0101',
+        email: TEST_PREFIX + 'adult' + key + '@example.test', order: 0, source: '', externalId: '', demo: false, createdAt: t0,
+        updatedAt: t0, deletedAt: '' });
+      appendRow_('ShPeople', { id: id + 'K', familyId: id, name: TEST_PREFIX + 'Kid ' + key, isChild: true, phone: '', email: '',
+        order: 1, source: '', externalId: '', demo: false, createdAt: t0, updatedAt: t0, deletedAt: '' });
+      shFamIds.push(id);
+      return id;
+    };
+    var shF = [shMkFam('0', 0, 0), shMkFam('1', 0, 1), shMkFam('2', 1, 2), shMkFam('3', 1, 3), shMkFam('4', 2, 4), shMkFam('5', 2, 5)];
+    // Last week's list was f0..f3: f0 claimed by elder 1, f1 reached by elder 2, f2 / f3 nobody. So f2, f3 carry over.
+    appendRow_('ShWeeks', { id: TEST_PREFIX + 'shWeekPrev', weekKey: shPrev, familyIds: shF.slice(0, 4).join(','), carriedIds: '',
+      demo: false, createdAt: nowSh });
+    appendRow_('ShCare', { id: TEST_PREFIX + 'shCare0', familyId: shF[0], cycleKey: shPrev, status: 'claimed', elderId: shE1,
+      demo: false, createdAt: nowSh, updatedAt: nowSh });
+    appendRow_('ShCare', { id: TEST_PREFIX + 'shCare1', familyId: shF[1], cycleKey: shPrev, status: 'reached', elderId: shE2,
+      lastReached: addDaysYmd_(shPrev, 2), lastReachedById: shE2, demo: false, createdAt: nowSh, updatedAt: nowSh });
+    var shCands = [TEST_PREFIX + 'shCand1', TEST_PREFIX + 'shCand2'];
+    shCands.forEach(function (id, i) {
+      appendRow_('ShCandidates', { id: id, name: TEST_PREFIX + 'Attender ' + (i + 1), since: addDaysYmd_(shToday, -(300 + i * 100)),
+        household: i ? '' : TEST_PREFIX + 'Household', phone: '555-0102', email: TEST_PREFIX + 'att' + i + '@example.test',
+        externalId: '', source: '', demo: false, createdAt: nowSh, updatedAt: nowSh, deletedAt: '' });
+    });
+    var shCare = function (t, fam, op, extra) {
+      var o = { token: t, familyId: fam, op: op };
+      if (extra) Object.keys(extra).forEach(function (k) { o[k] = extra[k]; });
+      return shSetCare_(o);
+    };
+
+    // Access: elders only, on every action, server-side.
+    check('sh: signed out → signed-out on every Shepherding action',
+      [shepherdingGet_({ token: 'nope' }), shSetCare_({ token: 'nope', familyId: 'x', op: 'claim' }),
+        shSaveNote_({ token: 'nope', familyId: 'x', text: 'x' }), shSavePrayer_({ token: 'nope', familyId: 'x', text: 'x' }),
+        shSetInvite_({ token: 'nope', candidateId: 'x', status: 'invited' })].every(function (r) { return r.error === 'signed-out'; }));
+    var shWrites = [
+      function (t) { return shSetCare_({ token: t, familyId: shF[2], op: 'claim' }); },
+      function (t) { return shSaveNote_({ token: t, familyId: shF[2], text: 'x' }); },
+      function (t) { return shSavePrayer_({ token: t, familyId: shF[2], text: 'x' }); },
+      function (t) { return shSetInvite_({ token: t, candidateId: shCands[0], status: 'invited' }); },
+      function (t) { return shSetCare_({ token: t, familyId: 'x', op: 'nonsense' }); }
+    ];
+    var shAuditBefore = readTable_('ShAudit').rows.length, shCareBefore = readTable_('ShCare').rows.length;
+    var shNotesBefore = readTable_('ShNotes').rows.length, shWeeksBefore = readTable_('ShWeeks').rows.length;
+    check('sh: not an elder (group leader, no role) → forbidden on every Shepherding action; nothing written, nothing audited',
+      [shTkL, shTkNo].every(function (t) {
+        return shepherdingGet_({ token: t }).error === 'forbidden' && shWrites.every(function (f) { return f(t).error === 'forbidden'; });
+      }) && readTable_('ShAudit').rows.length === shAuditBefore && readTable_('ShCare').rows.length === shCareBefore &&
+      readTable_('ShNotes').rows.length === shNotesBefore && readTable_('ShWeeks').rows.length === shWeeksBefore);
+    var shArea = (me_({ token: shTk1 }).areas || []).filter(function (a) { return a.key === 'shepherding'; })[0];
+    check('sh: the Shepherding tile is live for elders (no longer "soon") and absent for everyone else',
+      !!shArea && shArea.state === 'built' && keysOf(me_({ token: shTkL }).areas).indexOf('shepherding') === -1 &&
+      keysOf(me_({ token: shTkNo }).areas).indexOf('shepherding') === -1);
+    check('sh: every Shepherding action is in the allowlist',
+      ['shepherdingGet', 'shSetCare', 'shSaveNote', 'shSavePrayer', 'shSetInvite'].every(function (k) { return typeof ACTIONS[k] === 'function'; }));
+
+    // Rotation: groups, anchor, families per week (from config), unclaimed carry over.
+    var shDa = shLoad_(authenticate(shTk1));
+    shDa.weeks = {};
+    var shFirstList = shComputeWeek_(shDa, shSun);
+    check('sh rotation: with no earlier list, the group whose turn it is comes up (anchor week = group 0)',
+      shSame(shFirstList.families, [shF[0], shF[1]]) && shFirstList.carried.length === 0, shFirstList);
+    var shDb = shLoad_(authenticate(shTk1));
+    var shCarry = shComputeWeek_(shDb, shSun);
+    check('sh rotation: unclaimed families carry over; claimed and reached ones drop off; freed spots go to the next families due',
+      shSame(shCarry.carried, [shF[2], shF[3]]) && shSame(shCarry.families, [shF[2], shF[3], shF[4], shF[5]]), shCarry);
+    TEST_SH_CONFIG = { anchor: shSun, groups: 3, perWeek: 1 };
+    var shDc = shLoad_(authenticate(shTk1));
+    var shSmall = shComputeWeek_(shDc, shSun);
+    check('sh rotation: families per week comes from the config (the carry-over is capped too)',
+      shSame(shSmall.families, [shF[2]]) && shSame(shSmall.carried, [shF[2]]), shSmall);
+    TEST_SH_CONFIG = { anchor: addDaysYmd_(shSun, 7), groups: 3, perWeek: 4 };
+    var shDw = shLoad_(authenticate(shTk1));
+    check('sh rotation: weeks before the anchor wrap around (group index, and each group\'s last turn)',
+      shWeekIdx_(shDw) === 2 && shTurnSun_(shDw, shDw.famById[shF[0]]) === addDaysYmd_(shSun, -14) &&
+      shTurnSun_(shDw, shDw.famById[shF[4]]) === shSun, shWeekIdx_(shDw));
+    TEST_SH_CONFIG = { anchor: shSun, groups: 3, perWeek: 4, startWeek: addDaysYmd_(shSun, 14) };
+    check('sh rotation: a start week in the future holds the first list until that week',
+      shCurKey_(shLoad_(authenticate(shTk1))) === addDaysYmd_(shSun, 14));
+    TEST_SH_CONFIG = { anchor: shSun, groups: 3, perWeek: 4 };
+    var shDd = shLoad_(authenticate(shTk1));
+    check('sh rotation: a family\'s next turn is its last listed week plus one full cycle (never listed: anchor + its group)',
+      shDue_(shDd, shDd.famById[shF[0]]) === addDaysYmd_(shPrev, 21) && shDue_(shDd, shDd.famById[shF[4]]) === addDaysYmd_(shSun, 14));
+
+    // The bundle: first open stores this week's list; a second open does not store another.
+    var shAudBeforeGet = readTable_('ShAudit').rows.length;
+    var shG1 = shepherdingGet_({ token: shTk1 });
+    var shAudAfterGet = readTable_('ShAudit').rows;
+    check('sh: elder opens the area: all families, this week\'s list (carried + next due), carried flagged, this week\'s key',
+      shG1.ok && shG1.families.length === 6 && shSame(shG1.week.families, [shF[2], shF[3], shF[4], shF[5]]) &&
+      shSame(shG1.week.carried, [shF[2], shF[3]]) && shG1.week.key === shSun && shG1.week.end === addDaysYmd_(shSun, 6) &&
+      shFamOf(shG1, shF[2]).carried === true && shFamOf(shG1, shF[4]).carried === false && shFamOf(shG1, shF[0]).inWeek === false &&
+      shG1.config.groups === 3 && shG1.config.perWeek === 4 && shG1.week.lateWeek === (shDow >= 4), shG1.week);
+    var shGetAudit = shAudAfterGet[shAudAfterGet.length - 1];
+    check('sh audit: opening the area is recorded once (kind read, the elder\'s id, a timestamp)',
+      shAudAfterGet.length === shAudBeforeGet + 1 && shGetAudit.kind === 'read' && shGetAudit.actorId === shE1 &&
+      !isNaN(Date.parse(shGetAudit.at)), shGetAudit);
+    shepherdingGet_({ token: shTk2 });
+    check('sh: this week\'s list is stored once, however often (and whoever) opens the area',
+      readTable_('ShWeeks').rows.filter(function (r) { return r.weekKey === shSun && testCreated_('ShWeeks', r.id); }).length === 1);
+    var shEldersOut = shG1.elders.filter(function (e) { return [shE1, shE2, shE3].indexOf(e.id) !== -1; });
+    check('sh: the signed-in elder is the actor; elders sharing a first name get a last initial',
+      shG1.me.id === shE1 && shG1.me.name === TEST_PREFIX + 'ShOne E.' && shEldersOut.length === 3 &&
+      shEldersOut.filter(function (e) { return e.id === shE3; })[0].name === TEST_PREFIX + 'ShOne Z.' &&
+      shEldersOut.filter(function (e) { return e.id === shE2; })[0].name === TEST_PREFIX + 'ShTwo', shEldersOut);
+    var shB0 = shFamOf(shG1, shF[0]), shB1 = shFamOf(shG1, shF[1]);
+    check('sh: care markers from last round still show (claimed by me / reached by someone else, last reached date and by whom)',
+      shB0.status === 'claimed' && shB0.mine === true && shB0.elder === TEST_PREFIX + 'ShOne E.' && shB1.status === 'reached' &&
+      shB1.mine === false && shB1.lastReached === addDaysYmd_(shPrev, 2) && shB1.lastReachedBy === TEST_PREFIX + 'ShTwo', [shB0, shB1]);
+    check('sh: elders get phones and emails; the family\'s people come with the child flag',
+      shFamOf(shG1, shF[2]).people.length === 2 && shFamOf(shG1, shF[2]).people[0].phone === '555-0101' &&
+      shFamOf(shG1, shF[2]).people[1].child === true && shG1.can.contact === true &&
+      shG1.candidates.length === 2 && shG1.candidates[0].phone === '555-0102');
+    // Widening later is a config change; a role without "contact" never receives phones or emails.
+    var shSavedArea = SH_AREA_ROLES, shSavedCaps = SH_CAPS;
+    SH_AREA_ROLES = ['elder', 'group_leader'];
+    SH_CAPS = { view: ['elder', 'group_leader'], care: ['elder', 'group_leader'], notes: ['elder', 'group_leader'],
+      prayer: ['elder', 'group_leader'], invites: ['elder', 'group_leader'], contact: ['elder'] };
+    var shGl = shepherdingGet_({ token: shTkL });
+    SH_AREA_ROLES = shSavedArea;
+    SH_CAPS = shSavedCaps;
+    check('sh: widened later: a role without "contact" sees families but no phones or emails (server-side)',
+      shGl.ok && shGl.families.length === 6 && shGl.can.contact === false &&
+      shGl.families.every(function (f) { return f.people.every(function (x) { return x.phone === undefined && x.email === undefined; }); }) &&
+      shGl.candidates.every(function (c) { return c.phone === undefined && c.email === undefined; }), shGl.can);
+    check('sh: the widening was only for that check (group leader forbidden again)', shepherdingGet_({ token: shTkL }).error === 'forbidden');
+
+    // Care: claim / reached / undo / release, with the reference page's rules and wording.
+    var shA0 = readTable_('ShAudit').rows.length;
+    var shR1 = shCare(shTk1, shF[2], 'claim');
+    var shRowC2 = readTable_('ShCare').rows.filter(function (r) { return r.familyId === shF[2]; })[0];
+    check('sh care: "I\'ll reach out" claims the family for this round (stamped with this week\'s key) and audits the write',
+      shR1.ok && shFamOf(shR1, shF[2]).status === 'claimed' && shFamOf(shR1, shF[2]).mine === true && shRowC2.cycleKey === shSun &&
+      shRowC2.elderId === shE1 && readTable_('ShAudit').rows.length === shA0 + 1, shFamOf(shR1, shF[2]));
+    var shV2 = shepherdingGet_({ token: shTk2 });
+    check('sh care: another elder sees who has it',
+      shFamOf(shV2, shF[2]).status === 'claimed' && shFamOf(shV2, shF[2]).mine === false && shFamOf(shV2, shF[2]).elder === TEST_PREFIX + 'ShOne E.');
+    var shClaimTwice = shCare(shTk2, shF[2], 'claim');
+    check('sh care: a second elder can\'t take a family someone already has',
+      shClaimTwice.error === 'validation-error' && /Already claimed by /.test(String(shClaimTwice.message)), shClaimTwice);
+    check('sh care: only the claiming elder can release or mark reached',
+      shCare(shTk2, shF[2], 'release').error === 'forbidden' && shCare(shTk2, shF[2], 'reached').error === 'forbidden');
+    check('sh care: Mark reached before claiming is refused', shCare(shTk1, shF[3], 'reached').error === 'validation-error');
+    var shA1 = readTable_('ShAudit').rows.length;
+    var shR2 = shCare(shTk1, shF[2], 'reached');
+    check('sh care: Mark reached stamps today and who',
+      shR2.ok && shFamOf(shR2, shF[2]).status === 'reached' && shFamOf(shR2, shF[2]).lastReached === shToday &&
+      shFamOf(shR2, shF[2]).lastReachedBy === TEST_PREFIX + 'ShOne E.' && readTable_('ShAudit').rows.length === shA1 + 1, shFamOf(shR2, shF[2]));
+    check('sh care: Mark reached again changes nothing and is not audited again',
+      shCare(shTk1, shF[2], 'reached').ok && readTable_('ShAudit').rows.length === shA1 + 1);
+    check('sh care: nobody can claim a family that was already reached this round', shCare(shTk2, shF[2], 'claim').error === 'validation-error');
+    var shR3 = shCare(shTk2, shF[2], 'undo');
+    check('sh care: Undo reached (any elder) goes back to claimed, with the last reached date as it was',
+      shR3.ok && shFamOf(shR3, shF[2]).status === 'claimed' && shFamOf(shR3, shF[2]).lastReached === '' &&
+      shFamOf(shR3, shF[2]).elder === TEST_PREFIX + 'ShOne E.', shFamOf(shR3, shF[2]));
+    var shR4 = shCare(shTk1, shF[2], 'release');
+    check('sh care: Release gives the family back', shR4.ok && shFamOf(shR4, shF[2]).status === '' && shFamOf(shR4, shF[2]).elder === '');
+    shCare(shTk1, shF[4], 'claim');
+    var shTC4 = readTable_('ShCare');
+    updateRow_(shTC4, shTC4.rows.filter(function (r) { return r.familyId === shF[4]; })[0], { lastReached: '2020-05-05' });   // an earlier round's date
+    var shRe = shCare(shTk1, shF[4], 'reached');
+    var shUn = shCare(shTk1, shF[4], 'undo');
+    check('sh care: Undo reached puts the last reached date back to what it was before the mark',
+      shRe.ok && shFamOf(shRe, shF[4]).lastReached === shToday && shUn.ok && shFamOf(shUn, shF[4]).status === 'claimed' &&
+      shFamOf(shUn, shF[4]).lastReached === '2020-05-05', [shFamOf(shRe, shF[4]), shFamOf(shUn, shF[4])]);
+    shCare(shTk1, shF[4], 'release');
+    check('sh care: bad family / bad op / bad payload are refused with canonical errors',
+      shCare(shTk1, 'no-such-family', 'claim').error === 'not-found' && shCare(shTk1, shF[2], 'dance').error === 'validation-error' &&
+      shCare(shTk1, 42, 'claim').error === 'validation-error' && shCare(shTk1, shF[2], 'flag', { note: 7 }).error === 'validation-error');
+
+    // Follow-ups: flag (note ≤ 140 chars, queued for Elder Notes), done.
+    var shFup = 'FOLLOW-UP-9042 ' + new Array(200).join('x');
+    var shNotesNow = readTable_('ShNotes').rows.length;
+    var shR5 = shCare(shTk1, shF[3], 'flag', { note: shFup, personId: shF[3] + 'A' });
+    var shFlagNotes = readTable_('ShNotes').rows.filter(function (r) { return r.familyId === shF[3]; });
+    check('sh care: Flag for follow-up keeps 140 characters, names who, and queues a "Follow-up:" note for Elder Notes',
+      shR5.ok && shFamOf(shR5, shF[3]).followup === true && shFamOf(shR5, shF[3]).followupNote.length === 140 &&
+      shFamOf(shR5, shF[3]).followupBy === TEST_PREFIX + 'ShOne E.' && shFlagNotes.length === 1 &&
+      shFlagNotes[0].kind === 'followup' && shFlagNotes[0].toPC === 'TRUE' && shFlagNotes[0].status === 'queued' &&
+      shFlagNotes[0].personId === shF[3] + 'A' && /^Follow-up: FOLLOW-UP-9042/.test(shFlagNotes[0].text) &&
+      readTable_('ShNotes').rows.length === shNotesNow + 1, shFamOf(shR5, shF[3]));
+    check('sh care: flagging an already flagged family changes nothing (no second note)',
+      shCare(shTk2, shF[3], 'flag', { note: 'again' }).ok && readTable_('ShNotes').rows.filter(function (r) { return r.familyId === shF[3]; }).length === 1);
+    var shR6 = shCare(shTk2, shF[3], 'resolve');
+    var shRowC3 = readTable_('ShCare').rows.filter(function (r) { return r.familyId === shF[3]; })[0];
+    check('sh care: Follow-up done clears the flag and the note, and records who',
+      shR6.ok && shFamOf(shR6, shF[3]).followup === false && shFamOf(shR6, shF[3]).followupNote === '' && shRowC3.resolvedById === shE2);
+    var shR7 = shCare(shTk1, shF[4], 'flag', { note: '' });
+    check('sh care: a follow-up with no note adds no note row',
+      shR7.ok && shFamOf(shR7, shF[4]).followup === true && readTable_('ShNotes').rows.filter(function (r) { return r.familyId === shF[4]; }).length === 0);
+    shCare(shTk1, shF[4], 'resolve');
+    // Fix (the reference page revived last round's claim when a new round's first write was a follow-up flag).
+    appendRow_('ShCare', { id: TEST_PREFIX + 'shCare5', familyId: shF[5], cycleKey: '2000-01-02', status: 'reached', elderId: shE2,
+      lastReached: '2000-01-03', lastReachedById: shE2, demo: false, createdAt: nowSh, updatedAt: nowSh });
+    var shOldRound = shFamOf(shepherdingGet_({ token: shTk1 }), shF[5]);
+    var shR8 = shCare(shTk1, shF[5], 'flag', { note: '' });
+    var shRowC5 = readTable_('ShCare').rows.filter(function (r) { return r.familyId === shF[5]; })[0];
+    check('sh care: a marker from an old round does not count, and a new round\'s first write never revives it',
+      shOldRound.status === '' && shR8.ok && shFamOf(shR8, shF[5]).status === '' && shFamOf(shR8, shF[5]).followup === true &&
+      shRowC5.status === '' && shRowC5.elderId === '' && shRowC5.cycleKey === shSun && shFamOf(shR8, shF[5]).lastReached === '2000-01-03', shRowC5);
+    shCare(shTk1, shF[5], 'resolve');
+
+    // Notes and prayer requests.
+    var shMark = 'NOTE-BODY-7731';
+    var shAn = readTable_('ShAudit').rows.length;
+    var shN1 = shSaveNote_({ token: shTk1, familyId: shF[2], personId: shF[2] + 'A', text: '=1+1 ' + shMark, toPC: false });
+    var shNoteRow = readTable_('ShNotes').rows.filter(function (r) { return r.familyId === shF[2] && r.text.indexOf(shMark) !== -1; })[0];
+    check('sh note: saved on the dashboard only; a formula-looking note is escaped in the Sheet and shown as typed',
+      shN1.ok && !!shNoteRow && shNoteRow.text.charAt(0) === '\'' && shNoteRow.status === 'dashboard' && shNoteRow.toPC === 'FALSE' &&
+      shFamOf(shN1, shF[2]).notes[0].text === '=1+1 ' + shMark && shFamOf(shN1, shF[2]).notes[0].status === 'dashboard' &&
+      shFamOf(shN1, shF[2]).notes[0].by === TEST_PREFIX + 'ShOne E.' && shFamOf(shN1, shF[2]).notes[0].about === TEST_PREFIX + 'Adult' &&
+      readTable_('ShAudit').rows.length === shAn + 1, shFamOf(shN1, shF[2]).notes[0]);
+    var shN2 = shSaveNote_({ token: shTk2, familyId: shF[2], text: 'Second note', toPC: true });
+    check('sh note: "Save to Elder Notes" queues it ("Going to Elder Notes"); newest first; the count is for every note',
+      shN2.ok && shFamOf(shN2, shF[2]).notes[0].toPC === true && shFamOf(shN2, shF[2]).notes[0].status === 'queued' &&
+      shFamOf(shN2, shF[2]).noteCount === 2 && shFamOf(shN2, shF[2]).notes.length === 2);
+    var shLong = shSaveNote_({ token: shTk1, familyId: shF[0], text: new Array(1600).join('y') });
+    check('sh note: 1000 characters at most; an empty note is refused ("Write the note first."); bad toPC refused',
+      shLong.ok && readTable_('ShNotes').rows.filter(function (r) { return r.familyId === shF[0]; })[0].text.length === 1000 &&
+      shSaveNote_({ token: shTk1, familyId: shF[2], text: '   ' }).message === 'Write the note first.' &&
+      shSaveNote_({ token: shTk1, familyId: shF[2], text: 'x', toPC: 'yes' }).error === 'validation-error');
+    var shN3 = shSaveNote_({ token: shTk1, familyId: shF[2], personId: shF[1] + 'A', text: 'About a stranger' });
+    check('sh note: a person from another family is never accepted (falls back to the family\'s primary person)',
+      shN3.ok && readTable_('ShNotes').rows.filter(function (r) { return r.text === 'About a stranger'; })[0].personId === shF[2] + 'A');
+    check('sh note: unknown family → not-found',
+      shSaveNote_({ token: shTk1, familyId: 'nope', text: 'x' }).error === 'not-found');
+    var shP1 = shSavePrayer_({ token: shTk1, familyId: shF[2], personId: shF[2] + 'A', text: 'Pray for ' + shMark });
+    check('sh prayer: saved for the prayer team (queued, "Waiting to send"), newest first, by whom and about whom',
+      shP1.ok && shP1.prayer[0].status === 'queued' && shP1.prayer[0].text === 'Pray for ' + shMark &&
+      shP1.prayer[0].by === TEST_PREFIX + 'ShOne E.' && shP1.prayer[0].personName === TEST_PREFIX + 'Adult 2', shP1.prayer[0]);
+    check('sh prayer: an empty request is refused ("Write the request first."); unknown family → not-found',
+      shSavePrayer_({ token: shTk1, familyId: shF[2], text: '' }).message === 'Write the request first.' &&
+      shSavePrayer_({ token: shTk1, familyId: 'nope', text: 'x' }).error === 'not-found');
+    check('sh prayer: recent Planning Center prayer requests on a family card are listed only inside 30 days',
+      (function () {
+        var t0 = isoNow_();
+        [[3, 'Recent request'], [45, 'Old request']].forEach(function (x, i) {
+          appendRow_('ShRecentPrayer', { id: TEST_PREFIX + 'shRp' + i, familyId: shF[4], name: TEST_PREFIX + 'Adult 4', date: addDaysYmd_(shToday, -x[0]),
+            text: x[1], externalId: '', demo: false, createdAt: t0, deletedAt: '' });
+        });
+        var f = shFamOf(shepherdingGet_({ token: shTk1 }), shF[4]);
+        return f.recentPrayer.length === 1 && f.recentPrayer[0].text === 'Recent request';
+      })());
+
+    // Shepherding's own Journey Class tab (separate from the Hub's Journey area).
+    var shI1 = shSetInvite_({ token: shTk1, candidateId: shCands[0], status: 'invited' });
+    var shI2 = shSetInvite_({ token: shTk2, candidateId: shCands[0], status: 'coming' });
+    var shI3 = shSetInvite_({ token: shTk2, candidateId: shCands[0], status: '' });
+    var shCand1 = function (res) { return findById_(res.candidates, shCands[0]); };
+    check('sh class: Not invited → Invited → Coming → Not invited, with who and when; one row per person',
+      shI1.ok && shCand1(shI1).status === 'invited' && shCand1(shI1).by === TEST_PREFIX + 'ShOne E.' && shCand1(shI1).updatedAt &&
+      shCand1(shI2).status === 'coming' && shCand1(shI2).by === TEST_PREFIX + 'ShTwo' && shCand1(shI3).status === '' && shCand1(shI3).by === '' &&
+      readTable_('ShInvites').rows.filter(function (r) { return r.candidateId === shCands[0]; }).length === 1);
+    check('sh class: bad status / unknown person refused; the same status twice is not audited',
+      shSetInvite_({ token: shTk1, candidateId: shCands[0], status: 'maybe' }).field === 'status' &&
+      shSetInvite_({ token: shTk1, candidateId: 'nope', status: 'invited' }).error === 'not-found' &&
+      (function () { var n = readTable_('ShAudit').rows.length; shSetInvite_({ token: shTk1, candidateId: shCands[0], status: '' }); return readTable_('ShAudit').rows.length === n; })());
+    check('sh class: sorted by the date they were added (oldest first), with household shown',
+      shSame(shI1.candidates.map(function (c) { return c.id; }), [shCands[1], shCands[0]]) && shI1.candidates[1].household === TEST_PREFIX + 'Household');
+
+    // Audit trail: every read and write, actor + time + ids, never the note text.
+    var shAudRows = readTable_('ShAudit').rows.filter(function (r) { return [shE1, shE2, shE3].indexOf(r.actorId) !== -1; });
+    var shAudText = JSON.stringify(shAudRows);
+    check('sh audit: reads and writes are both recorded, each with the elder\'s id and an ISO time',
+      shAudRows.some(function (r) { return r.kind === 'read' && r.action === 'shepherding.get'; }) &&
+      ['shepherding.care.claim', 'shepherding.care.reached', 'shepherding.care.flag', 'shepherding.note.add', 'shepherding.prayer.add',
+        'shepherding.invite'].every(function (a) { return shAudRows.some(function (r) { return r.kind === 'write' && r.action === a; }); }) &&
+      shAudRows.every(function (r) { return !!r.actorId && /^\d{4}-\d{2}-\d{2}T/.test(r.at); }), shAudRows.length);
+    check('sh audit: no note, prayer or follow-up text, phone or email ever reaches the audit trail',
+      shAudText.indexOf(shMark) === -1 && shAudText.indexOf('FOLLOW-UP-9042') === -1 && shAudText.indexOf('Second note') === -1 &&
+      shAudText.indexOf('555-01') === -1 && shAudText.indexOf('@example') === -1, shAudRows.length);
+    check('sh audit: no action returns the audit trail', Object.keys(shG1).indexOf('audit') === -1 && shAudText.length > 0);
+
+    // Soft deletes: removed rows never come back.
+    var shTP = readTable_('ShPeople'), shTN = readTable_('ShNotes');
+    updateRow_(shTP, findById_(shTP.rows, shF[2] + 'K'), { deletedAt: isoNow_() });
+    updateRow_(shTN, shTN.rows.filter(function (r) { return r.text === 'Second note'; })[0], { deletedAt: isoNow_() });
+    var t1s = isoNow_();
+    appendRow_('ShFamilies', { id: TEST_PREFIX + 'shFamGone', name: TEST_PREFIX + 'Removed Family', group: 0, order: 99, primaryPersonId: '',
+      source: '', externalId: '', demo: false, createdAt: t1s, updatedAt: t1s, deletedAt: t1s });
+    var shSoft = shepherdingGet_({ token: shTk1 });
+    check('sh: soft-deleted people, notes and families never come back',
+      shFamOf(shSoft, shF[2]).people.length === 1 && shFamOf(shSoft, shF[2]).noteCount === 2 &&
+      !shFamOf(shSoft, TEST_PREFIX + 'shFamGone') && shSoft.families.length === 6, shSoft.families.length);
+
+    // Planning Center: built but OFF (no live call; fixtures and fake credentials only).
+    TEST_PC_FETCHES = [];
+    TEST_PC_POSTS = [];
+    TEST_PC_CREDS = { appId: 'fake-app-id', secret: 'fake-secret' };
+    TEST_SH_PC = null;
+    var shPcOff = syncShepherdingPlanningCenter_();
+    var shPushOff = pushShepherdingToPlanningCenter_();
+    check('sh pc: off by default → roster sync and push-back both skipped, no Planning Center call, nothing written',
+      shPcOff.ok && /disabled/.test(String(shPcOff.skipped)) && shPushOff.ok && /disabled/.test(String(shPushOff.skipped)) &&
+      TEST_PC_FETCHES.length === 0 && TEST_PC_POSTS.length === 0 && shepherdingGet_({ token: shTk1 }).pc.sync === false);
+    TEST_SH_PC = { sync: true, push: true };
+    TEST_PC_CREDS = null;
+    check('sh pc: switched on but no credentials → skipped, no call',
+      !!syncShepherdingPlanningCenter_().skipped && !!pushShepherdingToPlanningCenter_().skipped && TEST_PC_FETCHES.length === 0 && TEST_PC_POSTS.length === 0);
+    TEST_PC_CREDS = { appId: 'fake-app-id', secret: 'fake-secret' };
+    var shPcPerson = function (id, name, o, hid, mail, phone) {
+      return { type: 'Person', id: id, attributes: { name: name, child: !!o.child, membership: o.membership || '', status: 'active',
+        created_at: o.created || '2020-01-01T00:00:00Z' }, relationships: { households: { data: hid ? [{ type: 'Household', id: hid }] : [] },
+        emails: { data: mail ? [{ type: 'Email', id: id + 'e' }] : [] }, phone_numbers: { data: phone ? [{ type: 'PhoneNumber', id: id + 'p' }] : [] } } };
+    };
+    var shPcIncl = function (list) {
+      var out = [{ type: 'Household', id: TEST_PREFIX + 'hh1', attributes: { name: 'Test Household One', primary_contact_id: TEST_PREFIX + 'pp1' } },
+        { type: 'Household', id: TEST_PREFIX + 'hh2', attributes: { name: 'Test Household Two' } }];
+      list.forEach(function (x) {
+        if (x.mail) out.push({ type: 'Email', id: x.id + 'e', attributes: { address: x.mail, primary: true } });
+        if (x.phone) out.push({ type: 'PhoneNumber', id: x.id + 'p', attributes: { number: x.phone, primary: true } });
+      });
+      return out;
+    };
+    var shPcRows = function (opts) {
+      var yesterday = addDaysYmd_(shToday, -1) + 'T10:00:00Z';
+      var list = [
+        { id: TEST_PREFIX + 'pp1', name: 'Test Adult One', o: { membership: 'Member' }, hid: TEST_PREFIX + 'hh1', mail: 'pc.one@example.org', phone: opts.phone || '555-0111' },
+        { id: TEST_PREFIX + 'pp2', name: 'Test Adult Two', o: {}, hid: TEST_PREFIX + 'hh1', mail: '', phone: '' },
+        { id: TEST_PREFIX + 'pp3', name: 'Test Adult Three', o: {}, hid: TEST_PREFIX + 'hh2', mail: 'pc.three@example.org', phone: '' },
+        { id: TEST_PREFIX + 'pp4', name: 'Test Adult Four', o: { created: yesterday }, hid: TEST_PREFIX + 'hh2', mail: '', phone: '' },
+        { id: TEST_PREFIX + 'pp5', name: 'Test Member NoHousehold', o: { membership: 'Member' }, hid: '', mail: '', phone: '' }
+      ];
+      if (!opts.noKid) list.splice(2, 0, { id: TEST_PREFIX + 'pp6', name: 'Test Child One', o: { child: true }, hid: TEST_PREFIX + 'hh1', mail: '', phone: '' });
+      if (opts.onlyNonMembers) list = list.filter(function (x) { return !x.o.membership; });
+      TEST_PC_PAGES = [{ data: list.map(function (x) { return shPcPerson(x.id, x.name, x.o, x.hid, x.mail, x.phone); }),
+        included: shPcIncl(list), links: {} }];
+    };
+    shPcRows({});
+    var shPcA = syncShepherdingPlanningCenter_();
+    var shFamPc = readTable_('ShFamilies').rows.filter(function (r) { return r.externalId === TEST_PREFIX + 'hh1'; })[0];
+    var shPplPc = readTable_('ShPeople').rows.filter(function (r) { return shFamPc && r.familyId === shFamPc.id; });
+    var shCandPc = readTable_('ShCandidates').rows.filter(function (r) { return r.source === PC_SOURCE && testCreated_('ShCandidates', r.id); });
+    var shNotesAfterSync = readTable_('ShNotes').rows.length;
+    check('sh pc: sync copies the member household (adults first, child flagged, primary = the household\'s primary contact), skips households with no member',
+      shPcA.ok && shPcA.families.inserted === 1 && shPcA.people.inserted === 3 && !!shFamPc && shFamPc.source === PC_SOURCE &&
+      shPplPc.length === 3 && shPplPc.filter(function (r) { return r.isChild === 'TRUE'; }).length === 1 &&
+      shPplPc.filter(function (r) { return r.id === shFamPc.primaryPersonId; })[0].externalId === TEST_PREFIX + 'pp1' &&
+      shPplPc.filter(function (r) { return r.externalId === TEST_PREFIX + 'pp1'; })[0].phone === '555-0111' &&
+      shPplPc.filter(function (r) { return r.externalId === TEST_PREFIX + 'pp1'; })[0].email === 'pc.one@example.org', [shPcA, shPplPc.length]);
+    check('sh pc: Journey Class tab people = adults 6+ months in Planning Center who are not members (not the newcomer, not children, not members)',
+      shPcA.candidates.inserted === 2 &&
+      shSame(shCandPc.map(function (r) { return r.name; }).sort(), ['Test Adult Three', 'Test Adult Two']), shCandPc.map(function (r) { return r.name; }));
+    check('sh pc: every Planning Center call stayed on api.planningcenteronline.com (the test seam, no network)',
+      TEST_PC_FETCHES.length === 1 && TEST_PC_FETCHES[0].indexOf('https://api.planningcenteronline.com/people/v2/people?') === 0 &&
+      TEST_PC_FETCHES[0].indexOf('where%5Bstatus%5D=active') !== -1 && readTable_('ShNotes').rows.length === shNotesAfterSync);
+    var shPcB = syncShepherdingPlanningCenter_();
+    check('sh pc: running the sync again changes nothing (upsert by Planning Center id)',
+      shPcB.ok && shPcB.families.inserted + shPcB.families.updated + shPcB.families.removed === 0 &&
+      shPcB.people.inserted + shPcB.people.updated + shPcB.people.removed === 0 &&
+      shPcB.candidates.inserted + shPcB.candidates.updated + shPcB.candidates.removed === 0, shPcB);
+    shPcRows({ phone: '555-0122', noKid: true });
+    var shPcC = syncShepherdingPlanningCenter_();
+    check('sh pc: a changed phone is updated; someone who left the household is soft-deleted (row kept)',
+      shPcC.people.updated === 1 && shPcC.people.removed === 1 &&
+      readTable_('ShPeople').rows.filter(function (r) { return r.externalId === TEST_PREFIX + 'pp6'; })[0].deletedAt !== '' &&
+      readTable_('ShPeople').rows.filter(function (r) { return r.externalId === TEST_PREFIX + 'pp1'; })[0].phone === '555-0122', shPcC);
+    shPcRows({ onlyNonMembers: true });
+    var shPcD = syncShepherdingPlanningCenter_();
+    check('sh pc: a reply with no member households removes nobody (mass-delete guard)',
+      shPcD.ok && /not removing anyone/.test(String(shPcD.skipped)) &&
+      readTable_('ShFamilies').rows.filter(function (r) { return r.externalId === TEST_PREFIX + 'hh1'; })[0].deletedAt === '', shPcD);
+    shPcRows({ phone: '555-0122', noKid: true });
+    syncShepherdingPlanningCenter_();
+
+    // Push-back (Elder Notes / Prayer Request): queued rows only, never demo, never without a Planning Center id.
+    var shPcPersonRow = readTable_('ShPeople').rows.filter(function (r) { return r.externalId === TEST_PREFIX + 'pp1'; })[0];
+    var shPcFam = shPcPersonRow.familyId;
+    shSaveNote_({ token: shTk1, familyId: shPcFam, personId: shPcPersonRow.id, text: 'Synced person note', toPC: true });
+    shSaveNote_({ token: shTk1, familyId: shPcFam, personId: shPcPersonRow.id, text: 'Dashboard only note', toPC: false });
+    shSavePrayer_({ token: shTk1, familyId: shPcFam, personId: shPcPersonRow.id, text: 'Synced person prayer' });
+    TEST_SH_PC = { push: false };
+    var shPush0 = pushShepherdingToPlanningCenter_();
+    TEST_SH_PC = { push: true };
+    var shPush1 = pushShepherdingToPlanningCenter_();
+    check('sh pc push: switch off → skipped; on but no category ids → nothing sent, rows stay queued',
+      /disabled/.test(String(shPush0.skipped)) && shPush1.ok && shPush1.notes.sent === 0 && shPush1.prayers.sent === 0 && TEST_PC_POSTS.length === 0, shPush1);
+    TEST_SH_PC = { push: true, noteCategoryId: '123', prayerCategoryId: '456' };
+    var shPush2 = pushShepherdingToPlanningCenter_();
+    var shSentNote = readTable_('ShNotes').rows.filter(function (r) { return r.text === 'Synced person note'; })[0];
+    var shSentPrayer = readTable_('ShPrayer').rows.filter(function (r) { return r.text === 'Synced person prayer'; })[0];
+    check('sh pc push: queued Elder Note and prayer request go to the person\'s Planning Center record, in their categories; rows become "sent"',
+      shPush2.ok && shPush2.notes.sent === 1 && shPush2.prayers.sent === 1 && TEST_PC_POSTS.length === 2 &&
+      TEST_PC_POSTS[0].url === SH_PC_PEOPLE_BASE + '/people/' + TEST_PREFIX + 'pp1/notes' &&
+      TEST_PC_POSTS[0].body.data.type === 'Note' && TEST_PC_POSTS[0].body.data.attributes.note === 'Synced person note' &&
+      TEST_PC_POSTS[0].body.data.attributes.note_category_id === 123 &&
+      TEST_PC_POSTS[1].body.data.attributes.note === 'Prayer request: Synced person prayer' &&
+      TEST_PC_POSTS[1].body.data.attributes.note_category_id === 456 &&
+      shSentNote.status === 'sent' && shSentNote.externalId !== '' && shSentPrayer.status === 'sent', [shPush2, TEST_PC_POSTS.length]);
+    check('sh pc push: dashboard-only notes, people without a Planning Center id (hand-made rows) and earlier notes stay queued; a second run sends nothing',
+      readTable_('ShNotes').rows.filter(function (r) { return r.text === 'Dashboard only note'; })[0].status === 'dashboard' &&
+      readTable_('ShNotes').rows.filter(function (r) { return r.familyId === shF[3] && r.kind === 'followup'; })[0].status === 'queued' &&
+      pushShepherdingToPlanningCenter_().notes.sent === 0 && TEST_PC_POSTS.length === 2);
+    shSaveNote_({ token: shTk1, familyId: shPcFam, personId: shPcPersonRow.id, text: 'Retry me', toPC: true });
+    TEST_PC_POST_FAIL = true;
+    var shPushFail = pushShepherdingToPlanningCenter_();
+    TEST_PC_POST_FAIL = false;
+    check('sh pc push: a Planning Center error stops the run and leaves the row queued (message is the HTTP status only)',
+      /HTTP 500/.test(String(shPushFail.stopped)) && readTable_('ShNotes').rows.filter(function (r) { return r.text === 'Retry me'; })[0].status === 'queued', shPushFail);
+    shSaveNote_({ token: shTk1, familyId: shPcFam, personId: shPcPersonRow.id, text: 'Second retry', toPC: true });
+    var shSavedBatch = SH_PUSH_BATCH;
+    SH_PUSH_BATCH = 1;
+    var shPushCap = pushShepherdingToPlanningCenter_();
+    SH_PUSH_BATCH = shSavedBatch;
+    check('sh pc push: at most SH_PUSH_BATCH rows per run (the rest wait for the next run)',
+      shPushCap.notes.sent === 1 && readTable_('ShNotes').rows.filter(function (r) { return /^(Retry me|Second retry)$/.test(r.text) && r.status === 'queued'; }).length === 1, shPushCap);
+    check('sh pc push: Planning Center credentials never leave the test seam (host guard)',
+      (function () { try { postJson_('https://example.org/x', { appId: 'a', secret: 'b' }, {}); return false; } catch (e) { return /refusing/.test(String(e)); } })());
+
+    // Demo data: made-up rows only; seed refuses to mix with real families; purge deletes exactly the demo rows.
+    var shTF = readTable_('ShFamilies');
+    var shBlocked = seedShepherdingDemo_();      // the six hand-made families and the synced one are still live here
+    shTF.rows.forEach(function (r) {
+      if (r.id && !r.deletedAt && !bool_(r.demo) && testCreated_('ShFamilies', r.id)) updateRow_(shTF, r, { deletedAt: isoNow_() });
+    });
+    check('sh demo: seeding refuses while real families exist', !shBlocked.ok && /real families/.test(String(shBlocked.message)), shBlocked);
+    deleteWhere_('ShWeeks', function (r) { return !r.demo && testCreated_('ShWeeks', r.id); });
+    TEST_SH_CONFIG = null;
+    var shSeed = seedShepherdingDemo_();
+    var shDemoG = shSeed.ok ? shepherdingGet_({ token: shTk1 }) : {};
+    var shDemoFam = shDemoG.ok ? shDemoG.families : [];
+    var shDemoByName = function (n) { return shDemoFam.filter(function (f) { return f.name === n; })[0]; };
+    check('sh demo: seed adds 27 clearly fake families (Demo Family NN, 555-01xx numbers, example.org emails) and 6 Journey Class people, banner on',
+      shSeed.ok && shSeed.families === 27 && shSeed.candidates === 6 && shDemoG.ok && shDemoG.demo === true && shDemoFam.length === 27 &&
+      shDemoFam.every(function (f) { return /^Demo Family \d\d$/.test(f.name) && f.people.every(function (x) {
+        return /^Demo (Adult|Child) \d\d[A-D]$/.test(x.name) && (!x.phone || /^555-01\d\d$/.test(x.phone)) && (!x.email || /@example\.org$/.test(x.email)); }); }) &&
+      shDemoG.candidates.length === 6 && shDemoG.candidates.every(function (c) { return /^Demo Attender /.test(c.name); }), shSeed);
+    var shDWeek = shDemoG.ok ? shDemoG.week : {};
+    check('sh demo: the demo has a story (last week reached / claimed / flagged, a carried-over list, recent prayer requests, notes, invitations)',
+      shDemoG.ok && shDWeek.families.length === 10 && shDWeek.carried.length === 6 &&
+      shDemoByName('Demo Family 01').status === 'reached' && shDemoByName('Demo Family 01').elder === 'Demo Elder One' &&
+      shDemoByName('Demo Family 03').status === 'claimed' && shDemoByName('Demo Family 03').mine === false &&
+      shDemoByName('Demo Family 04').followup === true && shDemoByName('Demo Family 06').recentPrayer.length === 1 &&
+      shDemoByName('Demo Family 13').recentPrayer.length === 2 && shDemoByName('Demo Family 09').recentPrayer.length === 0 &&
+      shDemoByName('Demo Family 05').noteCount === 2 && shDemoG.prayer.length === 2 &&
+      shDemoG.candidates.filter(function (c) { return c.status; }).length === 2, shDWeek);
+    check('sh demo: seeding twice is refused', !seedShepherdingDemo_().ok);
+    check('sh demo: sync refuses while demo rows exist, before any Planning Center call',
+      (function () { var n = TEST_PC_FETCHES.length; var r = syncShepherdingPlanningCenter_(); return /demo rows exist/.test(String(r.skipped)) && TEST_PC_FETCHES.length === n; })());
+    // Rows an elder adds about demo families are demo rows too (so purge removes them), and demo rows are never pushed.
+    shCare(shTk1, shDemoByName('Demo Family 11').id, 'claim');
+    var shDemoNote = shSaveNote_({ token: shTk1, familyId: shDemoByName('Demo Family 11').id, text: 'Typed while trying the demo', toPC: true });
+    shSetInvite_({ token: shTk1, candidateId: shDemoG.candidates[0].id, status: 'invited' });
+    var shDNoteRow = readTable_('ShNotes').rows.filter(function (r) { return r.text === 'Typed while trying the demo'; })[0];
+    var shTPeople = readTable_('ShPeople');
+    updateRow_(shTPeople, findById_(shTPeople.rows, shDNoteRow.personId), { externalId: TEST_PREFIX + 'demo-ext' });
+    var shPostsBefore = TEST_PC_POSTS.length;
+    TEST_SH_PC = { push: true, noteCategoryId: '123', prayerCategoryId: '456' };
+    pushShepherdingToPlanningCenter_();
+    check('sh demo: rows added about demo families are demo rows; demo rows are never sent to Planning Center, even with an id',
+      shDemoNote.ok && shDNoteRow.demo === 'TRUE' && shDNoteRow.status === 'queued' &&
+      TEST_PC_POSTS.slice(shPostsBefore).every(function (x) { return x.url.indexOf('demo-ext') === -1; }), shDNoteRow);
+    var shDemoCount = function () {
+      var n = 0;
+      SH_DATA_TABS.forEach(function (name) { readTable_(name).rows.forEach(function (r) { if (r.id && bool_(r.demo) && testCreated_(name, r.id)) n++; }); });
+      return n;
+    };
+    var shRealCount = function () {
+      var n = 0;
+      SH_DATA_TABS.forEach(function (name) { readTable_(name).rows.forEach(function (r) { if (r.id && !bool_(r.demo) && testCreated_(name, r.id)) n++; }); });
+      return n;
+    };
+    var shDemoBefore = shDemoCount(), shRealBefore = shRealCount(), shAuditBeforePurge = readTable_('ShAudit').rows.length;
+    var shPurged = purgeShepherdingDemo_();
+    check('sh demo: purge deletes exactly the demo rows (and nothing else), and never touches the audit trail',
+      shPurged.ok && shPurged.removed === shDemoBefore && shDemoBefore >= 60 && shDemoCount() === 0 && shRealCount() === shRealBefore &&
+      readTable_('ShAudit').rows.length === shAuditBeforePurge, [shPurged, shDemoBefore, shRealBefore]);
+    TEST_SH_PC = null;
+    var shEmpty = shepherdingGet_({ token: shTk1 });
+    check('sh demo: after the purge there is no banner and no demo family, and the area opens empty ("roster not loaded yet")',
+      shEmpty.ok && shEmpty.demo === false && shEmpty.families.length === 0 && shEmpty.week.families.length === 0);
+    TEST_SH_CONFIG = { anchor: shSun, groups: 1, perWeek: 4 };
+    var shReal = shMkFam('9', 0, 0);
+    check('sh demo: after the purge a real roster starts a fresh list (no stale demo week blocks it)',
+      shSame(shepherdingGet_({ token: shTk1 }).week.families, [shReal]));
+
+    // Elder sessions: 30 days sliding / 90 days absolute (documented in docs/shepherding-handoff.md).
+    var shLife = tokenLifetimes_(['elder']), shLifeOther = tokenLifetimes_([]);
+    check('sh sessions: elder devices last 30 days sliding / 90 days absolute; everyone else 90 / 180',
+      shLife.sliding === 30 * DAY_MS && shLife.absolute === 90 * DAY_MS && shLifeOther.sliding === 90 * DAY_MS && shLifeOther.absolute === 180 * DAY_MS);
+    var shClock = TEST_CLOCK_OFFSET_MS;
+    advance(29 * DAY_MS);
+    var shS1 = shepherdingGet_({ token: shTk4 }).ok;
+    advance(29 * DAY_MS);
+    var shS2 = shepherdingGet_({ token: shTk4 }).ok;
+    advance(29 * DAY_MS);
+    var shS3 = shepherdingGet_({ token: shTk4 }).ok;
+    advance(4 * DAY_MS);
+    var shS4 = shepherdingGet_({ token: shTk4 });
+    TEST_CLOCK_OFFSET_MS = shClock;
+    advance(31 * DAY_MS);
+    var shIdle = shepherdingGet_({ token: shTk3 });
+    TEST_CLOCK_OFFSET_MS = shClock;
+    check('sh sessions: an elder who keeps using the area stays signed in up to 90 days, then must sign in again; 31 idle days also signs out',
+      shS1 && shS2 && shS3 && shS4.error === 'signed-out' && shIdle.error === 'signed-out', [shS1, shS2, shS3, shS4.error, shIdle.error]);
+    TEST_SH_CONFIG = null;
+    TEST_SH_PC = null;
+    TEST_PC_PAGES = [];
+    TEST_PC_CREDS = null;
+
+    // ---- Preaching Calendar (Dec 19, 2026). Fixture rows only: made-up names and passages; no spreadsheet is ever opened. ----
+    var prTz = 'UTC';
+    var prDash = function (r) { return [r.date, r.passage, r.series, r.preacher, r.notes].join(' | '); };
+    check('preaching dates: Date cells (read in the source timezone), ISO, M/D/YYYY, M/D (tab year), month names, weekday prefix',
+      parsePreachingDate_(new Date(Date.UTC(2031, 11, 20)), 2031, prTz) === '2031-12-20' &&
+      parsePreachingDate_(new Date('2031-12-20T00:00:00-06:00'), 2031, 'America/Chicago') === '2031-12-20' &&
+      parsePreachingDate_('2031-12-27', 2031, prTz) === '2031-12-27' && parsePreachingDate_('12/20/2031', 0, prTz) === '2031-12-20' &&
+      parsePreachingDate_('12/20/31', 0, prTz) === '2031-12-20' && parsePreachingDate_('1/3', 2032, prTz) === '2032-01-03' &&
+      parsePreachingDate_('Dec 27', 2031, prTz) === '2031-12-27' && parsePreachingDate_('December 20th, 2031', 0, prTz) === '2031-12-20' &&
+      parsePreachingDate_('Sun, Jan 10, 2032', 0, prTz) === '2032-01-10',
+      [parsePreachingDate_('1/3', 2032, prTz), parsePreachingDate_('Sun, Jan 10, 2032', 0, prTz)]);
+    check('preaching dates: not a date → "" (Feb 30, month 13, "Date", "Total", blank, no year to use, a number)',
+      ['2031-02-30', '13/1/2031', 'Date', 'Total', '', '   ', 'Dec 27', '3', 'Easter'].every(function (v) { return parsePreachingDate_(v, 0, prTz) === ''; }) &&
+      parsePreachingDate_(new Date('nope'), 2031, prTz) === '' && parsePreachingDate_(46000, 2031, prTz) === '');
+    var prAdv = normalizePreachingRow_(['2031-12-14', 'Vintage Christmas: Demo Hope', 'Demo Gospel 1:26-38', 'Demo Preacher C', ''], 2031, prTz);
+    check('preaching: the Advent quirk swaps B and C ("Vintage Christmas: …" in B, the Scripture in C → series = B as written, passage = C)',
+      prAdv && prAdv.series === 'Vintage Christmas: Demo Hope' && prAdv.passage === 'Demo Gospel 1:26-38' && prAdv.preacher === 'Demo Preacher C', prAdv);
+    var prAdvLow = normalizePreachingRow_(['2031-12-21', 'VINTAGE CHRISTMAS:  Demo Peace', 'Demo Gospel 2:1-14', '', 'Demo note'], 2031, prTz);
+    var prAdvBlank = normalizePreachingRow_(['2031-12-28', 'Vintage Christmas: Demo Light', '', 'Demo Preacher A', ''], 2031, prTz);
+    var prNoColon = normalizePreachingRow_(['2031-12-07', 'Vintage Christmas', 'Demo Gospel 3:3', '', ''], 2031, prTz);
+    check('preaching: Advent swap is case-insensitive, a blank Scripture stays blank (never inferred), and "Vintage Christmas" without a colon is not swapped',
+      prAdvLow.series === 'VINTAGE CHRISTMAS: Demo Peace' && prAdvLow.passage === 'Demo Gospel 2:1-14' && prAdvLow.notes === 'Demo note' &&
+      prAdvBlank.series === 'Vintage Christmas: Demo Light' && prAdvBlank.passage === '' &&
+      prNoColon.passage === 'Vintage Christmas' && prNoColon.series === 'Demo Gospel 3:3', [prAdvLow, prAdvBlank, prNoColon]);
+    var prPlain = normalizePreachingRow_(['2031-03-08', 'Demo Passage 1:1-10', 'Demo Series', 'Demo Preacher A', 'Demo sermon name'], 2031, prTz);
+    var prBlank = normalizePreachingRow_(['2031-03-15', '', 'Demo Series', 'Demo Preacher B', ''], 2031, prTz);
+    var prOpen = normalizePreachingRow_(['2031-03-22', '', '', '', ''], 2031, prTz);
+    check('preaching: a normal row maps A–E as given; a blank passage / series / preacher / notes stays "" and a date-only row is kept',
+      prDash(prPlain) === '2031-03-08 | Demo Passage 1:1-10 | Demo Series | Demo Preacher A | Demo sermon name' &&
+      prBlank.passage === '' && prBlank.series === 'Demo Series' && prDash(prOpen) === '2031-03-22 |  |  |  | ' &&
+      normalizePreachingRow_(['not a date', 'x', '', '', ''], 2031, prTz) === null, [prPlain, prBlank, prOpen]);
+    var prTabTest = parsePreachingTab_([['Date', 'Passage', 'Series', 'Preacher', 'Notes'], ['', '', '', '', ''],
+      ['3/1', 'Demo 1:1', '', 'Demo Preacher A'], ['Total', '', '', '', ''], [], ['', 'orphan passage', '', '', ''],
+      [new Date(Date.UTC(2031, 2, 8)), '', '', '', '']], 2031, prTz);
+    check('preaching tab parse: header and blank rows are ignored, a row with content but no date is counted (not guessed), short rows are fine',
+      prTabTest.rows.length === 2 && prTabTest.skipped === 2 && prTabTest.rows[0].date === '2031-03-01' && prTabTest.rows[0].series === '' &&
+      prTabTest.rows[1].date === '2031-03-08', prTabTest);
+
+    // The sync, on fixture rows (TEST_PREACHING_SOURCE). The hub tab is read and written for real; the "sheet" is a fixture.
+    var prToday = todayIn_(hubTimezone_());
+    var prY = Number(prToday.slice(0, 4));
+    var prInScope = function () {
+      return readTable_('PreachingCalendar').rows.filter(function (r) { return preachingRowInScope_(r) && r.source === PREACHING_SOURCE; });
+    };
+    var prLive = function () { return prInScope().filter(function (r) { return !r.deletedAt; }); };
+    var prFix = function (y) {
+      return [['Date', 'Passage', 'Series', 'Preacher', 'Notes'],
+        [new Date(Date.UTC(y, 2, 1)), 'Demo Passage 1:1-10', 'Demo Series', 'Demo Preacher A', ''],
+        [y + '-03-08', '', 'Demo Series', 'Demo Preacher B', 'Demo sermon name'],
+        ['3/15', 'Demo 2:1-8', '', '', ''],
+        [y + '-12-20', 'Vintage Christmas: Demo Hope', 'Demo Gospel 1:26-38', 'Demo Preacher C', ''],
+        [y + '-12-27', 'Vintage Christmas: Demo Light', '', 'Demo Preacher A', ''],
+        ['Total', '', '', '', ''], ['', '', '', '', ''],
+        [y + '-04-05', '=1+1', 'Demo Series', 'Demo Preacher A', ''],
+        [y + '-03-08', 'Demo Second 3:3-4', '', 'Demo Preacher D', '']];
+    };
+    var prNextYear = [[(prY + 1) + '-01-03', 'Demo Next 4:4-9', 'Demo Series', 'Demo Preacher B', '']];
+    var prManualId = TEST_PREFIX + 'prManual';
+    appendRow_('PreachingCalendar', { id: prManualId, date: prY + '-05-03', passage: 'Demo Manual 9:9', series: '', preacher: 'Demo Nobody',
+      notes: '', source: '', externalId: TEST_PREFIX + 'manual#0', createdAt: isoNow_(), updatedAt: isoNow_(), deletedAt: '' });
+    TEST_PREACHING_ID = '';
+    TEST_PREACHING_SOURCE = { tz: prTz, tabs: [{ name: String(prY), values: prFix(prY) }, { name: String(prY + 1), values: prNextYear }] };
+    var prOff = syncPreachingCalendar();
+    check('preaching sync: PREACHING_SHEET_ID unset → skipped cleanly (no error, nothing written)',
+      prOff.ok === true && prOff.skipped === true && prOff.reason === 'not-configured' && prLive().length === 0, prOff);
+    TEST_PREACHING_ID = 'too short';
+    var prBadId = syncPreachingCalendar();
+    check('preaching sync: an id that is not a sheet id → skipped (nothing written)',
+      prBadId.ok === true && prBadId.skipped === true && prBadId.reason === 'invalid-id' && prLive().length === 0, prBadId);
+    TEST_PREACHING_ID = 'testfixturesheetid0123456789';
+    var prS1 = syncPreachingCalendar();
+    var prRows1 = prLive();
+    var prByExt = function (ext) { return prRows1.filter(function (r) { return r.externalId === TEST_PREFIX + ext; })[0]; };
+    check('preaching sync: first run adds every readable row (8), counts the unreadable one, and marks them source "preaching_sheet"',
+      prS1.ok === true && !prS1.skipped && prS1.fetched === 8 && prS1.inserted === 8 && prS1.skippedRows === 1 && prRows1.length === 8 &&
+      prRows1.every(function (r) { return r.source === 'preaching_sheet'; }), [prS1, prRows1.length]);
+    check('preaching sync: blank passage stays blank, Advent rows are swapped, the Date cell and the "3/15" row get their dates, a second row on one date is #1',
+      prByExt(prY + '-03-08#0').passage === '' && prByExt(prY + '-03-08#0').notes === 'Demo sermon name' &&
+      prByExt(prY + '-03-08#1').passage === 'Demo Second 3:3-4' && prByExt(prY + '-03-01#0').passage === 'Demo Passage 1:1-10' &&
+      prByExt(prY + '-03-15#0').passage === 'Demo 2:1-8' &&
+      prByExt(prY + '-12-20#0').series === 'Vintage Christmas: Demo Hope' && prByExt(prY + '-12-20#0').passage === 'Demo Gospel 1:26-38' &&
+      prByExt(prY + '-12-27#0').passage === '' && prByExt(prY + '-12-27#0').series === 'Vintage Christmas: Demo Light' &&
+      !!prByExt((prY + 1) + '-01-03#0'), prRows1.map(function (r) { return r.externalId; }));
+    check('preaching sync: a formula-looking cell is stored safely (safeCell_) and reads back as typed',
+      /^'=/.test(prByExt(prY + '-04-05#0').passage) && publicPreaching_(prByExt(prY + '-04-05#0')).passage === '=1+1');
+    var prS2 = syncPreachingCalendar();
+    check('preaching sync: running it again changes nothing (idempotent)',
+      prS2.inserted === 0 && prS2.updated === 0 && prS2.deleted === 0 && prS2.unchanged === 8 && prLive().length === 8, prS2);
+    var prEdit = prFix(prY).filter(function (r) { return r[0] !== prY + '-12-27'; });
+    prEdit[2][3] = 'Demo Preacher E';                                           // the 03-08 row gets a new preacher
+    TEST_PREACHING_SOURCE.tabs[0].values = prEdit;
+    var prS3 = syncPreachingCalendar();
+    var prGone = prInScope().filter(function (r) { return r.externalId === TEST_PREFIX + prY + '-12-27#0'; })[0];
+    check('preaching sync: an edited row is updated, a row removed from the sheet is soft-deleted, the rest are unchanged',
+      prS3.updated === 1 && prS3.deleted === 1 && prS3.inserted === 0 && prS3.unchanged === 6 && !!prGone && !!prGone.deletedAt &&
+      prLive().length === 7 && prLive().filter(function (r) { return r.externalId === TEST_PREFIX + prY + '-03-08#0'; })[0].preacher === 'Demo Preacher E', prS3);
+    TEST_PREACHING_SOURCE.tabs[0].values = prFix(prY);
+    var prS4 = syncPreachingCalendar();
+    check('preaching sync: a row that comes back in the sheet is revived (not duplicated); the earlier edit reverts with it',
+      prS4.updated === 2 && prS4.inserted === 0 && prLive().length === 8 && prInScope().length === 8, prS4);
+    TEST_PREACHING_SOURCE.tabs = [{ name: String(prY), values: prFix(prY) }];
+    var prS5 = syncPreachingCalendar();
+    check('preaching sync: a year whose tab was not read is left alone (next year\'s rows are not deleted)',
+      prS5.deleted === 0 && prLive().length === 8 && !!prLive().filter(function (r) { return r.date === (prY + 1) + '-01-03'; })[0], prS5);
+    TEST_PREACHING_SOURCE.tabs = [];
+    var prS6 = syncPreachingCalendar();
+    TEST_PREACHING_SOURCE.tabs = [{ name: String(prY), values: [['Date', 'Passage', 'Series', 'Preacher', 'Notes'], ['Total', '', '', '', '']] }];
+    var prS7 = syncPreachingCalendar();
+    check('preaching sync: no year tab, or a tab with no readable dates → skipped; the calendar is never cleared',
+      prS6.skipped === true && prS6.reason === 'no-year-tabs' && prS7.skipped === true && prS7.reason === 'no-rows' && prLive().length === 8, [prS6, prS7]);
+    check('preaching sync: a manual / non-synced row is never read, changed or deleted by the sync',
+      !!findById_(readTable_('PreachingCalendar').rows, prManualId) && findById_(readTable_('PreachingCalendar').rows, prManualId).deletedAt === '' &&
+      findById_(readTable_('PreachingCalendar').rows, prManualId).passage === 'Demo Manual 9:9');
+
+    // getPreaching: elders only, read-only.
+    TEST_PREACHING_SOURCE.tabs = [{ name: String(prY), values: prFix(prY) }, { name: String(prY + 1), values: prNextYear }];
+    syncPreachingCalendar();
+    var prG = getPreaching_({ token: shTk1 });
+    var prAll = prG.ok ? prG.earlier.concat(prG.upcoming) : [];
+    check('getPreaching: an elder gets today, next, upcoming (from today, in date order) and earlier (before today); synced rows only, no manual rows',
+      prG.ok && prG.today === prToday && prAll.length === prLive().filter(function (r) { return r.date >= prY + '-01-01'; }).length &&
+      prG.upcoming.every(function (r, i) { return r.date >= prToday && (i === 0 || prG.upcoming[i - 1].date <= r.date); }) &&
+      prG.earlier.every(function (r, i) { return r.date < prToday && (i === 0 || prG.earlier[i - 1].date >= r.date); }) &&
+      (prG.upcoming.length ? prG.next && prG.next.id === prG.upcoming[0].id : prG.next === null) &&
+      !prAll.some(function (r) { return r.id === prManualId || r.externalOrder !== undefined; }) && prG.configured === true &&
+      prAll.every(function (r) { return r.source === 'preaching_sheet' && !('createdAt' in r); }), prG);
+    var prSeen = Object.keys(prG.upcoming[0] || prG.earlier[0] || {}).sort().join(',');
+    check('getPreaching: each row is exactly {id, date, passage, series, preacher, notes, source}',
+      prSeen === 'date,id,notes,passage,preacher,series,source', prSeen);
+    var prBefore = prInScope().length;
+    check('getPreaching: signed out → signed-out; group leader and no-role person → forbidden; nothing is written; there is no write action',
+      getPreaching_({ token: 'nope' }).error === 'signed-out' && getPreaching_({ token: shTkL }).error === 'forbidden' &&
+      getPreaching_({ token: shTkNo }).error === 'forbidden' && prInScope().length === prBefore &&
+      typeof ACTIONS.getPreaching === 'function' && !ACTIONS.savePreaching && !ACTIONS.deletePreaching);
+    var prPreArea = (me_({ token: shTk1 }).areas || []).filter(function (a) { return a.key === 'preaching'; })[0];
+    check('getPreaching: the Preaching tile is live for elders and absent for group leaders and people with no role',
+      !!prPreArea && prPreArea.state === 'built' && keysOf(me_({ token: shTkL }).areas).indexOf('preaching') === -1 &&
+      keysOf(me_({ token: shTkNo }).areas).indexOf('preaching') === -1);
+    TEST_PREACHING_ID = '';
+    check('getPreaching: reports configured = false while PREACHING_SHEET_ID is unset (the app can say "not connected yet")',
+      getPreaching_({ token: shTk1 }).configured === false);
+    var prV = [{ date: '2031-01-05', passage: 'A' }, { date: '2031-01-12', passage: 'B1', externalOrder: 0 },
+      { date: '2031-01-12', passage: 'B2', externalOrder: 1 }, { date: '2031-02-02', passage: 'C' }];
+    var prV1 = preachingView_(prV, '2031-01-12');
+    var prV2 = preachingView_(prV, '2031-02-03');
+    var prV3 = preachingView_(prV, '2030-12-29');
+    var prV4 = preachingView_([], '2031-01-12');
+    check('preaching view: a Sunday that is today is the next sermon; two rows on one date keep the sheet\'s order; earlier is most recent first',
+      prV1.next.passage === 'B1' && prV1.upcoming.map(function (r) { return r.passage; }).join() === 'B1,B2,C' &&
+      prV1.earlier.map(function (r) { return r.passage; }).join() === 'A', prV1);
+    check('preaching view: nothing upcoming → next null (all earlier); nothing yet upcoming → everything is upcoming; empty → empty',
+      prV2.next === null && prV2.upcoming.length === 0 && prV2.earlier.length === 4 && prV3.upcoming.length === 4 && prV3.earlier.length === 0 &&
+      prV4.next === null && prV4.upcoming.length === 0 && prV4.earlier.length === 0);
+    TEST_PREACHING_SOURCE = null;
+    TEST_PREACHING_ID = '';
+
     // Security batch 1 (M4): outside runTests, __test__ names / emails / titles are refused everywhere they can be saved.
     TEST_ALLOW_RESERVED_ = false;
     var rsv = TEST_PREFIX + 'Reserved';
@@ -8499,6 +10685,15 @@ function runTests() {
       JC_AREA_ROLES = savedJcArea;
       JC_CAPS = savedJcCaps;
       TEST_JC_PC = null;
+      TEST_PREACHING_ID = '';
+      TEST_PREACHING_SOURCE = null;
+      SH_AREA_ROLES = savedShArea;
+      SH_CAPS = savedShCaps;
+      SH_PUSH_BATCH = savedShBatch;
+      TEST_SH_CONFIG = null;
+      TEST_SH_PC = null;
+      TEST_PC_POSTS = [];
+      TEST_PC_POST_FAIL = false;
       try { SpreadsheetApp.flush(); } finally { runLock.releaseLock(); }
     }
   }

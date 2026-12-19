@@ -104,11 +104,12 @@
   const MOCK_AREA_CONFIG = [
     { key: "projects", title: "Projects", roles: ["elder"], invite: true, state: "built" },
     { key: "updates", title: "Updates", roles: ["elder"], invite: true, state: "built" },
-    { key: "shepherding", title: "Shepherding", roles: ["elder"], state: "soon" },
+    { key: "shepherding", title: "Shepherding", roles: ["elder"], state: "built" },
     { key: "community_groups", title: "Community Groups", roles: ["elder", "group_leader"], state: "built" },
     { key: "design_requests", title: "Design requests", roles: ["elder", "design"], state: "built" },
     { key: "calendar", title: "Calendar", roles: ["elder", "calendar"], state: "built" },
-    { key: "journey_class", title: "Journey Class", roles: ["elder"], state: "built" }
+    { key: "journey_class", title: "Journey Class", roles: ["elder"], state: "built" },
+    { key: "preaching", title: "Preaching", roles: ["elder"], state: "built" }
   ];
   // Invitation (Projects/Updates for non-elders) is computed from the project fixtures like the server does: owning a
   // non-archived project or having a live task in one. "Team Member" starts invited; the design and calendar people don't.
@@ -716,6 +717,8 @@
       default:
         if (/^cg[A-Z]/.test(String(body.action || ""))) return mockCg(body);
         if (body.action === "journeyGet" || /^jc[A-Z]/.test(String(body.action || ""))) return mockJc(body);
+        if (/^(shepherdingGet|shSetCare|shSaveNote|shSavePrayer|shSetInvite)$/.test(String(body.action || ""))) return mockSh(body);
+        if (body.action === "getPreaching") return mockPreaching(body);
         return { ok: false, error: "validation-error", message: "Unknown action." };
     }
   }
@@ -1860,8 +1863,287 @@
     }
   }
 
+  /* ---- Shepherding mock (?mock=1, elder persona): the same made-up demo families as seedShepherdingDemo in Code.gs, and a
+       port of the server's rotation (weekIdx / lastListed / due / computeWeek / careOf) and of shSetCare_'s rules ---- */
+
+  const MOCK_SH = { anchor: "2026-09-28", groups: 9, perWeek: 10 };   // the reference page's config defaults
+  let mockShDb = null;
+
+  function mockShSunday(ymd) { return addDaysYmd(ymd, -new Date(ymd + "T00:00:00Z").getUTCDay()); }
+  function mockShDays(a, b) { return Math.round((Date.parse(b + "T00:00:00Z") - Date.parse(a + "T00:00:00Z")) / MOCK_DAY); }
+  function mockShPad(n) { return ("0" + n).slice(-2); }
+
+  function mockShSeed() {
+    const today = mockYmd(0);
+    const prevKey = addDaysYmd(mockShSunday(today), -7);
+    const db = { today: today, fams: [], weeks: {}, care: {}, recent: [], notes: [], prayers: [], cands: [], invites: {} };
+    for (let i = 0; i < 27; i++) {
+      const num = mockShPad(i + 1), fid = "mock-sh-fam-" + num;
+      const people = [{ id: fid + "A", name: "Demo Adult " + num + "A", child: false, phone: "555-01" + mockShPad(i), email: "demo.adult" + num + "a@example.org" }];
+      if (i % 2 === 0) {
+        people.push({ id: fid + "B", name: "Demo Adult " + num + "B", child: false, phone: i % 4 === 0 ? "" : "555-01" + mockShPad(i + 50),
+          email: i % 3 === 0 ? "" : "demo.adult" + num + "b@example.org" });
+      }
+      const kids = i % 3 === 0 ? 2 : i % 3 === 1 ? 1 : 0;
+      for (let k = 0; k < kids; k++) people.push({ id: fid + "K" + k, name: "Demo Child " + num + String.fromCharCode(67 + k), child: true, phone: "", email: "" });
+      db.fams.push({ id: fid, name: "Demo Family " + num, group: Math.floor(i * MOCK_SH.groups / 27), order: i, primaryId: fid + "A", people: people });
+    }
+    const famId = function (i) { return db.fams[i].id; };
+    db.weeks[prevKey] = { families: db.fams.slice(0, 10).map(function (f) { return f.id; }), carried: [] };
+    const care = function (i, o) {
+      db.care[famId(i)] = Object.assign({ cycleKey: prevKey, status: "", elderId: "", elderName: "", lastReached: "", prevReached: "",
+        lastReachedById: "", lastReachedByName: "", followup: false, followupNote: "", followupById: "", followupByName: "", resolvedById: "" }, o);
+    };
+    care(0, { status: "reached", elderName: "Demo Elder One", lastReached: addDaysYmd(prevKey, 2), lastReachedByName: "Demo Elder One" });
+    care(1, { status: "reached", elderName: "Demo Elder Two", lastReached: addDaysYmd(prevKey, 3), lastReachedByName: "Demo Elder Two" });
+    care(2, { status: "claimed", elderName: "Demo Elder Two" });
+    care(3, { followup: true, followupNote: "Demo: call back about a made-up errand", followupByName: "Demo Elder One" });
+    care(7, { status: "claimed", elderName: "Demo Elder One" });
+    care(14, { lastReached: addDaysYmd(today, -40), lastReachedByName: "Demo Elder Two" });
+    [[5, "Demo Adult 06A", 5, "Demo request: a made-up prayer need, only here to show the screen."],
+      [12, "Demo Adult 13A", 3, "Demo request: another made-up need."], [12, "Demo Adult 13B", 20, "Demo request: an older made-up need."],
+      [8, "Demo Adult 09A", 45, "Demo request: too old to show on the card."]].forEach(function (x) {
+      db.recent.push({ familyId: famId(x[0]), name: x[1], date: addDaysYmd(today, -x[2]), text: x[3] });
+    });
+    [[4, "Demo note: talked after church about a made-up job change.", "note", true, "sent", 6],
+      [4, "Demo note: dashboard-only reminder, nothing real.", "note", false, "dashboard", 2],
+      [3, "Follow-up: Demo: call back about a made-up errand", "followup", true, "queued", 1]].forEach(function (x) {
+      db.notes.push({ id: "mock-sh-note-" + (++mockSeq), familyId: famId(x[0]), personId: famId(x[0]) + "A", text: x[1], kind: x[2], byId: "",
+        byName: "Demo Elder One", toPC: x[3], status: x[4], createdAt: mockIso(x[5]) });
+    });
+    [[6, "Demo prayer: a made-up request for the prayer team.", "queued", 1], [9, "Demo prayer: an older made-up request, already passed on.", "sent", 8]].forEach(function (x) {
+      db.prayers.push({ id: "mock-sh-prayer-" + (++mockSeq), familyId: famId(x[0]), personId: famId(x[0]) + "A", text: x[1], byId: "",
+        byName: "Demo Elder Two", status: x[2], createdAt: mockIso(x[3]) });
+    });
+    ["One", "Two", "Three", "Four", "Five", "Six"].forEach(function (w, c) {
+      const id = "mock-sh-cand-" + (c + 1);
+      db.cands.push({ id: id, name: "Demo Attender " + w, since: addDaysYmd(today, -(200 + c * 95)), household: c % 2 ? "" : "Demo Household " + (c + 1),
+        phone: c === 2 ? "" : "555-01" + mockShPad(80 + c), email: c === 3 ? "" : "demo.attender" + (c + 1) + "@example.org" });
+      if (c === 1 || c === 4) db.invites[id] = { status: c === 1 ? "invited" : "coming", byId: "", byName: c === 1 ? "Demo Elder Two" : "Demo Elder One", updatedAt: mockIso(c) };
+    });
+    return db;
+  }
+
+  /** The server's rotation, over the mock db (no start-week override in the mock). */
+  function mockShCtx(db) {
+    const sun = mockShSunday(db.today);
+    const n = MOCK_SH.groups;
+    const keys = function () { return Object.keys(db.weeks).sort(); };
+    const weekIdx = function () { const w = Math.round(mockShDays(MOCK_SH.anchor, sun) / 7); return ((w % n) + n) % n; };
+    const lastListed = function (id, upto) {
+      let k = "";
+      keys().forEach(function (w) { if ((!upto || w <= upto) && db.weeks[w].families.indexOf(id) !== -1) k = w; });
+      return k;
+    };
+    const due = function (f) { const l = lastListed(f.id, ""); return l ? addDaysYmd(l, 7 * n) : addDaysYmd(MOCK_SH.anchor, 7 * (f.group || 0)); };
+    const turnSun = function (f) { return addDaysYmd(sun, -7 * ((((weekIdx() - f.group) % n) + n) % n)); };
+    const careOf = function (f) {
+      const raw = db.care[f.id] || null;
+      const key = lastListed(f.id, sun) || turnSun(f);
+      const cur = !!raw && raw.cycleKey === key;
+      return { raw: raw, key: key, status: cur ? raw.status : "", elderId: cur ? raw.elderId : "", elderName: cur ? raw.elderName : "",
+        followup: !!raw && !!raw.followup };
+    };
+    const computeWeek = function (key) {
+      let prevKey = "";
+      keys().forEach(function (w) { if (w < key) prevKey = w; });
+      if (!prevKey) { const g = weekIdx(); return { families: db.fams.filter(function (f) { return f.group === g; }).map(function (f) { return f.id; }), carried: [] }; }
+      const prev = db.weeks[prevKey];
+      const claimed = function (id) { const c = db.care[id]; return !!c && c.cycleKey === prevKey && (c.status === "claimed" || c.status === "reached"); };
+      const carried = prev.families.filter(function (id) { return !claimed(id); }).slice(0, MOCK_SH.perWeek);
+      const pool = db.fams.filter(function (f) { return prev.families.indexOf(f.id) === -1; }).sort(function (a, b) {
+        const da = due(a), dbb = due(b);
+        return da < dbb ? -1 : da > dbb ? 1 : (a.group - b.group) || (a.order - b.order);
+      });
+      return { families: carried.concat(pool.slice(0, Math.max(0, MOCK_SH.perWeek - carried.length)).map(function (f) { return f.id; })), carried: carried };
+    };
+    return { sun: sun, weekIdx: weekIdx, careOf: careOf, computeWeek: computeWeek,
+      ensure: function () { if (!db.weeks[sun]) db.weeks[sun] = computeWeek(sun); } };
+  }
+
+  function mockShWho(id, name) {
+    const p = id ? mockPerson(id) : null;
+    return p ? firstName(p.name) : (name || (id ? "someone" : ""));
+  }
+
+  function mockShBundle(me, ctx) {
+    const db = mockShDb;
+    const wk = db.weeks[ctx.sun];
+    const cutoff = addDaysYmd(db.today, -30);
+    const personName = function (fam, id) { const x = fam.people.filter(function (p) { return p.id === id; })[0]; return x ? x.name : ""; };
+    const families = db.fams.map(function (f) {
+      const c = ctx.careOf(f), raw = c.raw || {};
+      const notes = db.notes.filter(function (x) { return x.familyId === f.id; }).sort(function (a, b) { return a.createdAt < b.createdAt ? 1 : -1; });
+      const recent = db.recent.filter(function (r) { return r.familyId === f.id && r.date >= cutoff; })
+        .sort(function (a, b) { return a.date < b.date ? 1 : -1; }).map(function (r) { return { date: r.date, name: r.name, text: r.text }; });
+      return { id: f.id, name: f.name, group: f.group, order: f.order, primaryId: f.primaryId,
+        people: f.people.map(function (p) { return { id: p.id, name: p.name, child: p.child, phone: p.phone, email: p.email }; }),
+        status: c.status, elder: c.status ? mockShWho(c.elderId, c.elderName) : "", mine: !!c.status && !!c.elderId && c.elderId === me.id,
+        followup: c.followup, followupNote: c.followup ? raw.followupNote : "",
+        followupBy: c.followup ? mockShWho(raw.followupById, raw.followupByName) : "",
+        lastReached: raw.lastReached || "", lastReachedBy: raw.lastReached ? mockShWho(raw.lastReachedById, raw.lastReachedByName) : "",
+        recentPrayer: recent, noteCount: notes.length,
+        notes: notes.slice(0, 5).map(function (x) {
+          return { id: x.id, by: mockShWho(x.byId, x.byName), about: firstName(personName(f, x.personId)), createdAt: x.createdAt, kind: x.kind,
+            toPC: x.toPC, status: x.status, text: x.text };
+        }),
+        inWeek: wk.families.indexOf(f.id) !== -1, carried: wk.carried.indexOf(f.id) !== -1 };
+    });
+    const famById = {};
+    db.fams.forEach(function (f) { famById[f.id] = f; });
+    const dow = new Date(db.today + "T00:00:00Z").getUTCDay();
+    return { ok: true, demo: true, pc: { sync: false, push: false }, today: db.today,
+      can: { view: true, care: true, notes: true, prayer: true, invites: true, contact: true },
+      me: { id: me.id, name: firstName(me.name) },
+      elders: mockPeople.filter(function (p) { return p.active && p.roles.indexOf("elder") !== -1; })
+        .map(function (p) { return { id: p.id, name: firstName(p.name) }; }).sort(function (a, b) { return a.name < b.name ? -1 : 1; }),
+      config: { anchor: MOCK_SH.anchor, groups: MOCK_SH.groups, perWeek: MOCK_SH.perWeek },
+      week: { key: ctx.sun, end: addDaysYmd(ctx.sun, 6), families: wk.families.slice(), carried: wk.carried.slice(), lateWeek: dow >= 4 },
+      families: families,
+      prayer: db.prayers.slice().sort(function (a, b) { return a.createdAt < b.createdAt ? 1 : -1; }).slice(0, 40).map(function (r) {
+        const f = famById[r.familyId];
+        return { id: r.id, familyId: r.familyId, familyName: f.name, personName: personName(f, r.personId), by: mockShWho(r.byId, r.byName),
+          createdAt: r.createdAt, text: r.text, status: r.status };
+      }),
+      candidates: db.cands.map(function (c) {
+        const iv = db.invites[c.id] || {};
+        return { id: c.id, name: c.name, since: c.since, household: c.household, phone: c.phone, email: c.email, status: iv.status || "",
+          by: iv.status ? mockShWho(iv.byId, iv.byName) : "", updatedAt: iv.status ? iv.updatedAt : "" };
+      }).sort(function (a, b) { return a.since < b.since ? -1 : 1; }) };
+  }
+
+  /** Shepherding actions (elder personas only, like the server). &fail=care makes shSetCare answer busy (to see the error toast). */
+  function mockSh(body) {
+    const me = mockAuth(body);
+    if (!me) return { ok: false, error: "signed-out", message: "Please sign in again." };
+    if (!mockHas(me.roles, ["elder"])) return { ok: false, error: "forbidden", message: "Shepherding is for elders." };
+    if (!mockShDb) mockShDb = mockShSeed();
+    const db = mockShDb;
+    const ctx = mockShCtx(db);
+    ctx.ensure();
+    const bad = function (message, field) { return { ok: false, error: "validation-error", message: message, field: field }; };
+    const a = body.action;
+    if (a === "shepherdingGet") return mockShBundle(me, ctx);
+    const fam = db.fams.filter(function (f) { return f.id === body.familyId; })[0];
+    const gone = { ok: false, error: "not-found", message: "That family was not found. They may have been removed." };
+    if (a === "shSetCare") {
+      if (params.get("fail") === "care") return { ok: false, error: "busy", message: "The hub is busy. Please try again in a moment." };
+      if (["claim", "release", "reached", "undo", "flag", "resolve"].indexOf(body.op) === -1) return bad("op must be claim, release, reached, undo, flag or resolve.", "op");
+      if (!fam) return gone;
+      const c = ctx.careOf(fam);
+      const holder = mockShWho(c.elderId, c.elderName) || "someone";
+      const out = function () { return mockShBundle(me, ctx); };
+      let patch = null;
+      if (body.op === "claim") {
+        if (c.status === "claimed") return c.elderId === me.id ? out() : bad("Already claimed by " + holder + ".", "familyId");
+        if (c.status === "reached") return bad(holder + " already reached out this round.", "familyId");
+        patch = { status: "claimed", elderId: me.id, elderName: "" };
+      } else if (body.op === "release") {
+        if (!c.status) return out();
+        if (c.status === "reached") return bad("They were already reached. Use “Undo reached” first.", "familyId");
+        if (c.elderId !== me.id) return { ok: false, error: "forbidden", message: "Only " + holder + " can release this family." };
+        patch = { status: "", elderId: "", elderName: "" };
+      } else if (body.op === "reached") {
+        if (c.status === "reached") return out();
+        if (!c.status) return bad("Tap “I’ll reach out” first.", "familyId");
+        if (c.elderId !== me.id) return { ok: false, error: "forbidden", message: "Only " + holder + " can mark this family reached." };
+        patch = { status: "reached", prevReached: (c.raw && c.raw.lastReached) || "", elderId: me.id, elderName: "", lastReached: db.today,
+          lastReachedById: me.id, lastReachedByName: "" };
+      } else if (body.op === "undo") {
+        if (c.status !== "reached") return out();
+        patch = { status: "claimed", lastReached: (c.raw && c.raw.prevReached) || "" };
+      } else if (body.op === "flag") {
+        if (c.followup) return out();
+        const note = String(body.note || "").replace(/\s+/g, " ").trim().slice(0, 140);
+        patch = { followup: true, followupNote: note, followupById: me.id, followupByName: "" };
+        if (note) {
+          const pid = fam.people.filter(function (p) { return p.id === body.personId; })[0] || fam.people.filter(function (p) { return p.id === fam.primaryId; })[0] || fam.people[0];
+          db.notes.push({ id: "mock-sh-note-" + (++mockSeq), familyId: fam.id, personId: pid.id, text: "Follow-up: " + note, kind: "followup",
+            byId: me.id, byName: "", toPC: true, status: "queued", createdAt: new Date().toISOString() });
+        }
+      } else {
+        if (!c.followup) return out();
+        patch = { followup: false, followupNote: "", resolvedById: me.id };
+      }
+      const base = c.raw && c.raw.cycleKey === c.key ? c.raw : Object.assign({}, c.raw || {}, { status: "", elderId: "", elderName: "" });
+      db.care[fam.id] = Object.assign({ lastReached: "", prevReached: "", lastReachedById: "", lastReachedByName: "", followup: false,
+        followupNote: "", followupById: "", followupByName: "", resolvedById: "" }, base, { cycleKey: c.key }, patch);
+      return out();
+    }
+    if (a === "shSaveNote" || a === "shSavePrayer") {
+      if (!fam) return gone;
+      const isNote = a === "shSaveNote";
+      const text = typeof body.text === "string" ? body.text.trim().slice(0, 1000) : "";
+      if (!text) return bad(isNote ? "Write the note first." : "Write the request first.", "text");
+      const list = isNote ? fam.people.filter(function (p) { return p.id === body.personId; })[0] || fam.people.filter(function (p) { return p.id === fam.primaryId; })[0] || fam.people[0]
+        : fam.people.filter(function (p) { return p.id === body.personId; })[0] || fam.people[0];
+      if (isNote) {
+        const toPC = body.toPC === true;
+        db.notes.push({ id: "mock-sh-note-" + (++mockSeq), familyId: fam.id, personId: list.id, text: text, kind: "note", byId: me.id, byName: "",
+          toPC: toPC, status: toPC ? "queued" : "dashboard", createdAt: new Date().toISOString() });
+      } else {
+        db.prayers.push({ id: "mock-sh-prayer-" + (++mockSeq), familyId: fam.id, personId: list.id, text: text, byId: me.id, byName: "",
+          status: "queued", createdAt: new Date().toISOString() });
+      }
+      return mockShBundle(me, ctx);
+    }
+    if (a === "shSetInvite") {
+      const cand = db.cands.filter(function (c) { return c.id === body.candidateId; })[0];
+      if (!cand) return { ok: false, error: "not-found", message: "That person was not found. They may have been removed." };
+      if (typeof body.status !== "string" || (body.status && ["invited", "coming", "notnow"].indexOf(body.status) === -1)) {
+        return bad("Status must be invited, coming, notnow or blank.", "status");
+      }
+      if (body.status) db.invites[cand.id] = { status: body.status, byId: me.id, byName: "", updatedAt: new Date().toISOString() };
+      else delete db.invites[cand.id];
+      return mockShBundle(me, ctx);
+    }
+    return { ok: false, error: "validation-error", message: "Unknown action." };
+  }
+
+  /* ---- Preaching mock (?mock=1, elder persona): made-up preachers and passages, Sundays built around today so the
+       "Next sermon" card always has something to show. &empty=1 = connected but no rows, &empty=nosheet = not connected yet,
+       &empty=past = every Sunday is already past. ---- */
+  function mockPrRows(today) {
+    const y = Number(today.slice(0, 4));
+    let d = y + "-01-01";
+    while (new Date(d + "T00:00:00Z").getUTCDay() !== 0) d = addDaysYmd(d, 1);
+    const end = (y + 1) + "-02-28";
+    const names = ["Sample Preacher A", "Sample Preacher B", "Sample Preacher C", "Sample Preacher D"];
+    const texts = ["Sample 1:1-11", "Sample 2:1-10", "Sample 3:14-21", "Sample 4:1-16", "Sample 5:3-12", "Sample 6:25-34"];
+    const rows = [];
+    let nextSeen = false;
+    for (let i = 0; d <= end; d = addDaysYmd(d, 7), i++) {
+      const dec = d.slice(5, 7) === "12" && d.slice(8) <= "27" && d.slice(0, 4) === String(y);
+      const far = d > addDaysYmd(today, 70);
+      const r = { id: "mock-pr-" + d, date: d, preacher: names[i % names.length], passage: texts[i % texts.length],
+        series: i < 26 ? "Sample Series One" : "Sample Series Two", notes: "", source: "preaching_sheet" };
+      if (dec) { r.series = "Vintage Christmas: Sample " + ["Hope", "Peace", "Joy", "Love"][Math.min(3, Math.floor((Number(d.slice(8)) - 1) / 7))]; r.passage = "Sample Gospel 1:26-38"; }
+      if (d >= today && !nextSeen) { nextSeen = true; r.notes = "Sample sermon title"; }
+      else if (i % 7 === 3 && d < addDaysYmd(today, 42)) r.notes = "Sample sermon title " + (i + 1);
+      if (far && i % 3 === 0) r.passage = "";
+      if (far && i % 4 === 1) r.series = "";
+      if (d > addDaysYmd(today, 110) && i % 2 === 0) r.preacher = "";
+      rows.push(r);
+    }
+    return rows;
+  }
+
+  function mockPreaching(body) {
+    const me = mockAuth(body);
+    if (!me) return { ok: false, error: "signed-out", message: "Please sign in again." };
+    if (!mockHas(me.roles, ["elder"])) return { ok: false, error: "forbidden", message: "The preaching calendar is for elders." };
+    const today = localYmd();
+    const empty = params.get("empty");
+    let rows = empty === "1" || empty === "nosheet" ? [] : mockPrRows(today);
+    if (empty === "past") rows = rows.filter(function (r) { return r.date < today; });
+    const upcoming = rows.filter(function (r) { return r.date >= today; });
+    return { ok: true, today: today, next: upcoming[0] || null, upcoming: upcoming,
+      earlier: rows.filter(function (r) { return r.date < today; }).reverse(), configured: empty !== "nosheet",
+      lastSyncedAt: empty === "nosheet" ? "" : new Date(Date.now() - 25 * 60 * 1000).toISOString() };
+  }
+
   function mockApi(body) {
-    const delay = /^(getHome|listPeopleAdmin|listDesignRequests|listEvents|listProjects|getProject|getUpdates|cgOverview|cgGetGroup|cgListGuide|cgAdmin|cgListHouseholds|journeyGet)$/.test(body.action) ? 700
+    const delay = /^(getHome|listPeopleAdmin|listDesignRequests|listEvents|listProjects|getProject|getUpdates|cgOverview|cgGetGroup|cgListGuide|cgAdmin|cgListHouseholds|journeyGet|shepherdingGet|getPreaching)$/.test(body.action) ? 700
       : body.action === "jcSetAttendance" ? 300 : 450;
     return new Promise(function (resolve) {
       setTimeout(function () { resolve(mockHandle(body)); }, delay);
@@ -1873,11 +2155,11 @@
   const $ = function (id) { return document.getElementById(id); };
   const views = ["viewLoading", "viewError", "viewSignIn", "viewHome", "viewProjects", "viewProject", "viewUpdates", "viewMe",
     "viewPeople", "viewDesign", "viewCalendar", "viewGroups", "viewCgAll", "viewGroup", "viewGuide", "viewGuidePage",
-    "viewGroupsAdmin", "viewJourney"];
+    "viewGroupsAdmin", "viewJourney", "viewShepherding", "viewPreaching"];
   // Views that belong to the signed-in app: they get the bottom tab bar. Only Home keeps the brand top bar.
   const TAB_VIEWS = { viewHome: true, viewProjects: true, viewProject: true, viewUpdates: true, viewMe: true, viewPeople: true,
     viewDesign: true, viewCalendar: true, viewGroups: true, viewCgAll: true, viewGroup: true, viewGuide: true,
-    viewGuidePage: true, viewGroupsAdmin: true, viewJourney: true };
+    viewGuidePage: true, viewGroupsAdmin: true, viewJourney: true, viewShepherding: true, viewPreaching: true };
   // Community Groups screens show the area's own tab bar (#cgTabbar) instead of the hub's, like the old leaders app:
   // one bottom bar at a time, never two stacked.
   const CG_VIEWS = { viewGroups: true, viewCgAll: true, viewGroup: true, viewGuide: true, viewGuidePage: true,
@@ -2261,7 +2543,12 @@
     cgGuideSeg: "pages", cgOpen: {},
     // Journey Class: the journeyGet bundle, which term is shown (null = the current one), the Attendance and Childcare
     // week, and the Invite filter (open | mine | committed | parked).
-    jc: null, jcTermId: null, jcWeek: 0, jcCcWeek: 0, jcInvite: "open" };
+    jc: null, jcTermId: null, jcWeek: 0, jcCcWeek: 0, jcInvite: "open",
+    // Shepherding: the shepherdingGet bundle, the open family cards, the All families search + filter, and the
+    // Journey Class tab filter (the tab itself is in the hash: #shepherding/{week|follow|all|class}).
+    sh: null, shOpen: {}, shQ: "", shAllFilter: "all", shClassFilter: "all",
+    // Preaching: the getPreaching reply, and whether the collapsed "Earlier this year" list is open.
+    pr: null, prEarlierOpen: false };
   const HOME_STALE_MS = 60 * 1000;
   let projSeq = 0;
   let projDetailSeq = 0;
@@ -2273,6 +2560,8 @@
   let designSeq = 0;
   let calSeq = 0;
   let jcSeq = 0;      // every Journey Class bundle load (screen load or quiet refresh)
+  let shSeq = 0;      // every Shepherding bundle load (screen load or quiet refresh)
+  let prSeq = 0;      // every Preaching load
   let cgSeq = 0;      // every Community Groups load (overview, group, guide, admin, picker) shares one counter
   let cgQuietSeq = 0;      // background cgOverview refresh for the tab bar (never cancels a screen load)
   let cgGuideQuietSeq = 0; // background cgListGuide for the Home "From the Guide" card
@@ -2332,6 +2621,15 @@
     state.jcWeek = 0;
     state.jcCcWeek = 0;
     state.jcInvite = "open";
+    state.sh = null;
+    state.shOpen = {};
+    state.shQ = "";
+    state.shAllFilter = "all";
+    state.shClassFilter = "all";
+    state.pr = null;
+    state.prEarlierOpen = false;
+    prSeq++;
+    shSeq++;
     jcSeq++;
     cgSeq++;
     cgQuietSeq++;
@@ -2373,6 +2671,9 @@
     state.cgAdmin = null;
     state.cgPick = null;
     state.jc = null;
+    state.sh = null;
+    state.shOpen = {};
+    state.pr = null;
     applySession(res);
     route();
   }
@@ -2384,15 +2685,16 @@
   const ROUTES = { home: "viewHome", projects: "viewProjects", project: "viewProject", updates: "viewUpdates", me: "viewMe",
     people: "viewPeople", design: "viewDesign", calendar: "viewCalendar", groups: "viewGroups", group: "viewGroup",
     mygroup: "viewGroup", "all-groups": "viewCgAll", guide: "viewGuide", guidepage: "viewGuidePage",
-    "groups-admin": "viewGroupsAdmin", journey: "viewJourney" };
+    "groups-admin": "viewGroupsAdmin", journey: "viewJourney", shepherding: "viewShepherding", preaching: "viewPreaching" };
   // Routes that need an area from the server's list (the server refuses the data anyway).
   const ROUTE_AREAS = { projects: "projects", project: "projects", updates: "updates", design: "design_requests", calendar: "calendar",
     groups: "community_groups", group: "community_groups", mygroup: "community_groups", "all-groups": "community_groups",
-    guide: "community_groups", guidepage: "community_groups", "groups-admin": "community_groups", journey: "journey_class" };
+    guide: "community_groups", guidepage: "community_groups", "groups-admin": "community_groups", journey: "journey_class",
+    shepherding: "shepherding", preaching: "preaching" };
   // Which hub tab is highlighted for each route (area screens are reached from Home). Community Groups routes use their
   // own tab bar instead (cgTabs()).
   const ROUTE_TABS = { people: "me", design: "home", calendar: "home", project: "projects", groups: "home", group: "home",
-    mygroup: "home", "all-groups": "home", guide: "home", guidepage: "home", "groups-admin": "home", journey: "home" };
+    mygroup: "home", "all-groups": "home", guide: "home", guidepage: "home", "groups-admin": "home", journey: "home", shepherding: "home", preaching: "home" };
 
   function currentRoute() {
     const h = location.hash.replace(/^#\/?/, "").split("/")[0];
@@ -2449,6 +2751,8 @@
     else if (name === "guidepage") loadGuidePage(routeParam("guide"));
     else if (name === "groups-admin") loadCgAdmin();
     else if (name === "journey") enterJourney();
+    else if (name === "shepherding") enterShepherding();
+    else if (name === "preaching") loadPreaching();
   }
 
   window.addEventListener("hashchange", route);
@@ -2474,11 +2778,12 @@
 
   /* ---------------- Home ---------------- */
 
-  const AREA_ICONS = { projects: 1, shepherding: 1, community_groups: 1, design_requests: 1, calendar: 1, journey_class: 1 };
+  const AREA_ICONS = { projects: 1, shepherding: 1, community_groups: 1, design_requests: 1, calendar: 1, journey_class: 1, preaching: 1 };
   const AREA_ROUTES = { projects: "#projects", design_requests: "#design", calendar: "#calendar", community_groups: "#groups",
-    journey_class: "#journey" };
+    journey_class: "#journey", shepherding: "#shepherding", preaching: "#preaching" };
   const AREA_SUBS = { design_requests: "Requests and files", calendar: "What’s coming up", community_groups: "Groups, guests and guide",
-    journey_class: "Invite, class and interviews" };
+    journey_class: "Invite, class and interviews", shepherding: "Families, follow-ups and prayer",
+    preaching: "Who’s preaching next" };
   // Area keys that are tabs, not Home tiles.
   const NON_TILE_AREAS = { updates: true };
 
@@ -7451,6 +7756,744 @@
     jcSheet(v ? v.name : "Add a volunteer", "", nodes);
   }
 
+  /* ---------------- Preaching (#preaching) ---------------- */
+
+  // Elders only, read-only. getPreaching returns {today, next, upcoming, earlier, configured, lastSyncedAt}; the server decides
+  // what is "next" (the first row dated today or later). Nothing here is inferred: a blank passage, preacher, series or notes
+  // is shown as blank / "not set yet", never guessed. Everything is drawn with createElement / textContent.
+
+  async function loadPreaching() {
+    const seq = ++prSeq;
+    if (state.pr) renderPreaching();
+    else { $("prSkel").hidden = false; $("prBody").hidden = true; }
+    const res = await api("getPreaching", { token: token() });
+    if (seq !== prSeq || !state.me) return;
+    if (res.ok) {
+      state.pr = res;
+      if (!$("viewPreaching").hidden) renderPreaching();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (res.error === "forbidden") { leaveArea(res); return; }
+    if (!state.pr) showListError($("prSkel"), $("prBody"), res, loadPreaching);
+    else toast(messageFor(res));
+  }
+
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && state.me && !$("viewPreaching").hidden) loadPreaching();
+  });
+
+  /** "Today", "Tomorrow", "In 5 days", "In 6 weeks". */
+  function prWhen(today, ymd) {
+    const n = Math.round((new Date(ymd + "T00:00:00Z") - new Date(today + "T00:00:00Z")) / 86400000);
+    if (n <= 0) return "Today";
+    if (n === 1) return "Tomorrow";
+    return n <= 14 ? "In " + n + " days" : "In " + Math.round(n / 7) + " weeks";
+  }
+
+  function prField(label, value, noneText) {
+    const f = el("div", "pr-f");
+    f.appendChild(el("span", "pr-k", label));
+    f.appendChild(el("span", "pr-v" + (value ? "" : " none"), value || noneText));
+    return f;
+  }
+
+  function prRow(r, isNext) {
+    const li = el("li", "pr-row" + (isNext ? " is-next" : ""));
+    const dt = el("span", "pr-d");
+    dt.appendChild(el("span", "pr-dn", String(Number(r.date.slice(8)))));
+    dt.appendChild(el("span", "pr-dw", fmtYmd(r.date, { weekday: "short" })));
+    li.appendChild(dt);
+    const txt = el("span", "pr-t");
+    txt.appendChild(el("span", "pr-who" + (r.preacher ? "" : " none"), r.preacher || "Preacher not set yet"));
+    txt.appendChild(el("span", "pr-text" + (r.passage ? "" : " none"), r.passage || "Passage not set yet"));
+    const meta = [r.series, r.notes].filter(Boolean).join(" · ");
+    if (meta) txt.appendChild(el("span", "pr-meta", meta));
+    li.appendChild(txt);
+    if (isNext) li.appendChild(el("span", "pill ok sm", "Next"));
+    return li;
+  }
+
+  /** Rows (already in order) grouped by month, one card per month. */
+  function prGroups(rows, nextId) {
+    const wrap = el("div", "stack pr-groups");
+    let cur = "";
+    let list = null;
+    rows.forEach(function (r) {
+      if (!r || !YMD_RE.test(String(r.date || ""))) return;
+      const key = r.date.slice(0, 7);
+      if (key !== cur) {
+        cur = key;
+        const sec = el("section", "pr-month");
+        sec.appendChild(el("h4", "pr-mh", fmtYmd(r.date, { month: "long", year: "numeric" })));
+        const card = el("div", "card list-card");
+        list = el("ul", "pr-list");
+        card.appendChild(list);
+        sec.appendChild(card);
+        wrap.appendChild(sec);
+      }
+      list.appendChild(prRow(r, !!nextId && r.id === nextId));
+    });
+    return wrap;
+  }
+
+  function renderPreaching() {
+    const d = state.pr || {};
+    const body = $("prBody");
+    body.textContent = "";
+    const today = YMD_RE.test(String(d.today || "")) ? d.today : localYmd();
+    const upcoming = Array.isArray(d.upcoming) ? d.upcoming : [];
+    const earlier = Array.isArray(d.earlier) ? d.earlier : [];
+    const next = d.next && YMD_RE.test(String(d.next.date || "")) ? d.next : null;
+
+    // The big "Next sermon" card.
+    const hero = el("section", "card brand pr-next");
+    hero.setAttribute("aria-labelledby", "prNextTitle");
+    const big = el("h3", "pr-big", "Next sermon");
+    big.id = "prNextTitle";
+    hero.appendChild(big);
+    if (next) {
+      const when = el("p", "pr-date");
+      const dayOpts = { weekday: "long", month: "long", day: "numeric" };
+      if (next.date.slice(0, 4) !== today.slice(0, 4)) dayOpts.year = "numeric";
+      when.appendChild(el("span", "pr-day", fmtYmd(next.date, dayOpts)));
+      when.appendChild(el("span", "pr-when", prWhen(today, next.date)));
+      hero.appendChild(when);
+      const fields = el("div", "pr-fields");
+      fields.appendChild(prField("Preacher", next.preacher, "Not set yet"));
+      fields.appendChild(prField("Text", next.passage, "Not set yet"));
+      if (next.series) fields.appendChild(prField("Series", next.series));
+      if (next.notes) fields.appendChild(prField("Notes", next.notes));
+      hero.appendChild(fields);
+    } else {
+      let msg = "No upcoming Sundays are on the calendar. When the next ones are added to the Preaching_Calendar sheet they show up here within the hour.";
+      if (!upcoming.length && !earlier.length) {
+        msg = d.configured === false
+          ? "The preaching calendar isn’t connected to the Preaching_Calendar sheet yet. Once it is, the next sermon shows up here."
+          : "No Sundays are on the calendar yet. Add them to the Preaching_Calendar sheet and they show up here within the hour.";
+      }
+      hero.appendChild(el("p", "pr-msg", msg));
+    }
+    body.appendChild(hero);
+
+    // From the upcoming Sunday forward, by month.
+    if (upcoming.length) {
+      body.appendChild(el("h3", "pr-sec", "Coming up"));
+      body.appendChild(prGroups(upcoming, next ? next.id : ""));
+    }
+
+    // Past Sundays this year stay out of the way, collapsed.
+    if (earlier.length) {
+      const det = el("details", "pr-earlier");
+      det.open = !!state.prEarlierOpen;
+      det.addEventListener("toggle", function () { state.prEarlierOpen = det.open; });
+      det.appendChild(el("summary", "", "Earlier this year (" + earlier.length + ")"));
+      det.appendChild(prGroups(earlier, ""));
+      body.appendChild(det);
+    }
+
+    let note = "Read-only. Dates, preachers and texts are edited in the Preaching_Calendar sheet; changes show up here within the hour.";
+    const t = d.lastSyncedAt ? new Date(d.lastSyncedAt) : null;
+    if (t && !isNaN(t.getTime())) {
+      note += " Last synced " + t.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) + ".";
+    }
+    body.appendChild(el("p", "tiny muted pr-note", note));
+
+    $("prSkel").hidden = true;
+    body.hidden = false;
+  }
+
+  /* ---------------- Shepherding (#shepherding/{tab}) ---------------- */
+
+  // Migrated from the old Trinity Shepherding page (elders only): the same four tabs, labels, wording, chips and rules.
+  // One bundle (shepherdingGet) feeds every tab; writes answer with a fresh bundle. The weekly rotation (groups, anchor,
+  // families per week, unclaimed carry-over) runs on the server, so every elder sees the same list. The signed-in elder
+  // is the actor: the old "I'm [name]" picker is gone. Everything is drawn with createElement / textContent.
+  const SH_TAB_LIST = [["week", "This week"], ["follow", "Follow-ups & prayer"], ["all", "All families"], ["class", "Journey Class"]];
+  const SH_INV = [["", "Not invited"], ["invited", "Invited"], ["coming", "Coming"], ["notnow", "Not now"]];
+  const SH_REFRESH_MS = 90 * 1000;   // a quiet refresh while the screen is open, so one elder's claim shows up for the others
+
+  function shTab() {
+    const t = routeParam("shepherding");
+    return SH_TAB_LIST.some(function (x) { return x[0] === t; }) ? t : "week";
+  }
+
+  /** "Sep 28": a plain YYYY-MM-DD day, or a timestamp, as the reference page's fmt(). */
+  function shFmt(s) {
+    if (!s) return "";
+    const str = String(s);
+    const d = YMD_RE.test(str) ? new Date(str + "T00:00:00") : new Date(str);
+    return isNaN(d.getTime()) ? "" : d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+
+  /** True while the elder is typing in a field on this screen (a quiet refresh must not replace it under their thumb). */
+  function shTyping() {
+    const a = document.activeElement;
+    const body = $("shBody");
+    return !!a && !!body && body.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName);
+  }
+
+  function enterShepherding() {
+    if (state.sh) { shRender(); shLoad(true); }
+    else shLoad(false);
+  }
+
+  /** Loads the bundle. quiet: keep what's on screen and only re-render on success. */
+  async function shLoad(quiet) {
+    const seq = ++shSeq;
+    if (!quiet) { $("shSkel").hidden = false; $("shBody").hidden = true; }
+    const res = await api("shepherdingGet", { token: token() });
+    if (seq !== shSeq || !state.me) return;
+    if (res.ok) {
+      state.sh = res;
+      if (!$("viewShepherding").hidden && !(quiet && shTyping())) shRender();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (res.error === "forbidden") { leaveArea(res); return; }
+    if (!state.sh) { showListError($("shSkel"), $("shBody"), res, function () { shLoad(false); }); return; }
+    if (!quiet) toast(messageFor(res));
+  }
+
+  setInterval(function () {
+    if (state.me && !document.hidden && !$("viewShepherding").hidden) shLoad(true);
+  }, SH_REFRESH_MS);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && state.me && !$("viewShepherding").hidden) shLoad(true);
+  });
+
+  /**
+   * Every Shepherding write. Adds the token, keeps the fresh bundle it answers with (the caller clears its own fields,
+   * then calls shRender). Resolves to { res } or { error } (error "" = already handled, e.g. signed out).
+   */
+  async function shWrite(action, payload) {
+    const res = await api(action, Object.assign({ token: token() }, payload || {}));
+    if (res.ok) { state.sh = res; return { res: res }; }
+    if (handleSignedOut(res)) return { error: "" };
+    if (res.error === "forbidden" && /is for elders/.test(res.message || "")) { leaveArea(res); return { error: "" }; }
+    return { error: messageFor(res) };
+  }
+
+  /** A care action ("I'll reach out", Mark reached, …). Same toast wording as the old page when it fails. */
+  async function shCare(f, op, extra, btn) {
+    if (btn) btn.disabled = true;
+    const r = await shWrite("shSetCare", Object.assign({ familyId: f.id, op: op }, extra || {}));
+    if (r.error !== undefined) {
+      if (btn) btn.disabled = false;
+      if (r.error) { toast("Couldn’t save. " + r.error); shLoad(true); }
+      return false;
+    }
+    shRender();
+    return true;
+  }
+
+  function shBtn(cls, label, onClick) {
+    const b = el("button", "sh-btn" + (cls ? " " + cls : ""), label);
+    b.type = "button";
+    b.addEventListener("click", function () { onClick(b); });
+    return b;
+  }
+
+  function shChip(cls, text) { return el("span", "sh-chip" + (cls ? " " + cls : ""), text); }
+
+  async function shCopy(text, node) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast("Copied " + text);
+    } catch (e) {
+      try {
+        const s = window.getSelection(), r = document.createRange();
+        r.selectNodeContents(node);
+        s.removeAllRanges();
+        s.addRange(r);
+        toast("Selected. Press copy on your device.");
+      } catch (e2) { /* nothing to select */ }
+    }
+  }
+
+  function shContact(value) {
+    const span = el("span", "sh-contact", value + " ");
+    const copy = el("button", "sh-copy", "Copy");
+    copy.type = "button";
+    copy.addEventListener("click", function (ev) { ev.preventDefault(); shCopy(value, span); });
+    span.appendChild(copy);
+    return span;
+  }
+
+  function shOptions(select, people, selectedId) {
+    people.forEach(function (p) {
+      const o = el("option", "", p.name);
+      o.value = p.id;
+      if (selectedId && p.id === selectedId) o.selected = true;
+      select.appendChild(o);
+    });
+  }
+
+  function shNoteChip(n) {
+    if (!n.toPC) return shChip("", "Dashboard only");
+    return n.status === "sent" ? shChip("reached", "In Elder Notes") : shChip("claimed", "Going to Elder Notes");
+  }
+
+  /** A family card: the stripe and chips show where they stand; open it for people, notes, prayer and the actions. */
+  function shFamCard(f, opts) {
+    opts = opts || {};
+    const adults = f.people.filter(function (p) { return !p.child; });
+    const kids = f.people.filter(function (p) { return p.child; }).length;
+    const det = el("details", "sh-fam");
+    det.dataset.s = f.status;
+    det.dataset.f = f.followup ? "1" : "0";
+    if (state.shOpen[f.id]) det.open = true;
+    det.addEventListener("toggle", function () { if (det.open) state.shOpen[f.id] = true; else delete state.shOpen[f.id]; });
+
+    const sum = el("summary");
+    sum.appendChild(el("span", "sh-stripe"));
+    const mid = el("span", "sh-mid");
+    mid.appendChild(el("div", "sh-fname", f.name));
+    mid.appendChild(el("div", "sh-fsub", adults.map(function (p) { return firstName(p.name); }).join(" & ") +
+      (kids ? " · " + kids + " " + (kids > 1 ? "kids" : "kid") : "")));
+    sum.appendChild(mid);
+    const right = el("span", "sh-fright");
+    if (f.followup) right.appendChild(shChip("follow", "Needs follow-up"));
+    if (f.status === "reached") right.appendChild(shChip("reached", "Reached · " + f.elder));
+    else if (f.status === "claimed") right.appendChild(shChip("claimed", f.elder + " has it"));
+    else if (opts.week) right.appendChild(shChip("", "Open"));
+    if (f.recentPrayer.length) right.appendChild(shChip("pray", "Prayer request · " + shFmt(f.recentPrayer[0].date)));
+    if (f.noteCount) right.appendChild(shChip("note", f.noteCount + " note" + (f.noteCount > 1 ? "s" : "")));
+    if (opts.carried) right.appendChild(shChip("warn", "Carried over"));
+    if (opts.showWeek && f.inWeek) right.appendChild(shChip("", "This week"));
+    sum.appendChild(right);
+    det.appendChild(sum);
+
+    const body = el("div", "sh-body");
+    const people = el("div", "sh-people");
+    f.people.forEach(function (p) {
+      const row = el("div", "sh-person");
+      const b = el("b", "", p.name);
+      if (p.child) b.appendChild(el("span", "sh-kid", " (child)"));
+      row.appendChild(b);
+      if (p.phone) row.appendChild(shContact(p.phone));
+      if (p.email) row.appendChild(shContact(p.email));
+      people.appendChild(row);
+    });
+    body.appendChild(people);
+
+    if (f.recentPrayer.length) {
+      const sub = el("div", "sh-sub");
+      sub.appendChild(el("div", "sh-label", "Recent prayer request" + (f.recentPrayer.length > 1 ? "s" : "")));
+      f.recentPrayer.forEach(function (r) {
+        const one = el("div");
+        one.appendChild(el("b", "", String(r.name || "").split(" ")[0] || "Someone"));
+        one.appendChild(document.createTextNode(" · " + shFmt(r.date)));
+        if (r.text) one.appendChild(el("div", "sh-ptext", r.text));
+        sub.appendChild(one);
+      });
+      sub.appendChild(el("div", "sh-note", "It may be a kind thing to ask how this is going."));
+      body.appendChild(sub);
+    }
+    if (f.followup) {
+      const sub = el("div", "sh-sub");
+      sub.appendChild(el("div", "sh-label", "Follow-up note" + (f.followupBy ? " · " + f.followupBy : "")));
+      sub.appendChild(el("div", "", f.followupNote || "No note"));
+      body.appendChild(sub);
+    }
+
+    // Actions
+    const actions = el("div", "sh-actions");
+    if (!f.status) actions.appendChild(shBtn("sh-primary", "I’ll reach out", function (b) { shCare(f, "claim", null, b); }));
+    if (f.status === "claimed" && f.mine) {
+      actions.appendChild(shBtn("sh-reach", "Mark reached", function (b) { shCare(f, "reached", null, b); }));
+      actions.appendChild(shBtn("sh-ghost", "Release", function (b) { shCare(f, "release", null, b); }));
+    }
+    if (f.status === "claimed" && !f.mine) actions.appendChild(el("span", "sh-note", f.elder + " is reaching out this round."));
+    if (f.status === "reached") actions.appendChild(shBtn("sh-ghost", "Undo reached", function (b) { shCare(f, "undo", null, b); }));
+    const flagForm = el("div", "sh-sub");
+    flagForm.hidden = true;
+    const flagInput = el("input");
+    flagInput.id = "sh-fn-" + f.id;
+    flagInput.maxLength = 140;
+    flagInput.placeholder = "e.g. Call back after surgery next week";
+    const flagWho = el("select");
+    flagWho.id = "sh-fp-" + f.id;
+    flagWho.setAttribute("aria-label", "Who is this about");
+    shOptions(flagWho, adults, f.primaryId);
+    if (!f.followup) actions.appendChild(shBtn("sh-flag", "Needs follow-up", function () { flagForm.hidden = false; flagInput.focus(); }));
+    else actions.appendChild(shBtn("", "Follow-up done", function (b) { shCare(f, "resolve", null, b); }));
+    body.appendChild(actions);
+
+    // Follow-up form
+    const flagLabel = el("label", "", "What needs follow-up?");
+    flagLabel.htmlFor = flagInput.id;
+    flagForm.appendChild(flagLabel);
+    const flagRow = el("div", "sh-row");
+    flagRow.appendChild(flagWho);
+    flagForm.appendChild(flagRow);
+    flagForm.appendChild(flagInput);
+    flagForm.appendChild(el("div", "sh-note", "Saved to this person’s Elder Notes in Planning Center the next morning."));
+    const flagBtns = el("div", "sh-row");
+    flagBtns.appendChild(shBtn("sh-flag", "Flag for follow-up", async function (b) {
+      const v = flagInput.value.trim();
+      flagInput.value = "";
+      const ok = await shCare(f, "flag", { note: v, personId: flagWho.value }, b);
+      if (!ok) flagInput.value = v;
+    }));
+    flagBtns.appendChild(shBtn("sh-ghost", "Cancel", function () { flagForm.hidden = true; }));
+    flagForm.appendChild(flagBtns);
+    body.appendChild(flagForm);
+
+    // Quick note
+    const noteBox = el("div", "sh-sub");
+    const noteLabel = el("label", "", "Quick note");
+    noteLabel.htmlFor = "sh-nt-" + f.id;
+    noteBox.appendChild(noteLabel);
+    if (f.notes.length) {
+      const list = el("div", "sh-nlist");
+      f.notes.forEach(function (n) {
+        const item = el("div", "sh-nitem");
+        const meta = el("div", "sh-meta");
+        meta.appendChild(el("b", "sh-pname sh-pname-s", n.by));
+        meta.appendChild(document.createTextNode(" · about " + n.about + " · " + shFmt(n.createdAt) + (n.kind === "followup" ? " · follow-up" : "")));
+        item.appendChild(meta);
+        item.appendChild(el("div", "sh-ptext", n.text));
+        const chipRow = el("div");
+        chipRow.appendChild(shNoteChip(n));
+        item.appendChild(chipRow);
+        list.appendChild(item);
+      });
+      noteBox.appendChild(list);
+    }
+    const noteWho = el("select");
+    noteWho.id = "sh-np-" + f.id;
+    noteWho.setAttribute("aria-label", "Who is this note about");
+    shOptions(noteWho, adults, f.primaryId);
+    const noteWhoRow = el("div", "sh-row");
+    noteWhoRow.appendChild(noteWho);
+    noteBox.appendChild(noteWhoRow);
+    const noteText = el("textarea");
+    noteText.id = "sh-nt-" + f.id;
+    noteText.maxLength = 1000;
+    noteText.placeholder = "e.g. Talked after church; new job starts in November.";
+    noteBox.appendChild(noteText);
+    const noteRow = el("div", "sh-row sh-between");
+    const check = el("label", "sh-check");
+    check.htmlFor = "sh-nc-" + f.id;
+    const noteToPC = el("input");
+    noteToPC.type = "checkbox";
+    noteToPC.id = "sh-nc-" + f.id;
+    check.appendChild(noteToPC);
+    check.appendChild(document.createTextNode(" Save to Elder Notes in Planning Center"));
+    noteRow.appendChild(check);
+    noteRow.appendChild(shBtn("", "Save note", async function (b) {
+      const t = noteText.value.trim();
+      if (!t) { toast("Write the note first."); noteText.focus(); return; }
+      const pc = noteToPC.checked;
+      b.disabled = true;
+      const r = await shWrite("shSaveNote", { familyId: f.id, personId: noteWho.value, text: t, toPC: pc });
+      b.disabled = false;
+      if (r.error !== undefined) { if (r.error) { toast("Couldn’t save the note. " + r.error); shLoad(true); } return; }
+      noteText.value = "";
+      noteToPC.checked = false;
+      toast(pc ? "Note saved. It goes to Elder Notes tomorrow morning." : "Note saved on the dashboard.");
+      shRender();
+    }));
+    noteBox.appendChild(noteRow);
+    body.appendChild(noteBox);
+
+    // Prayer request for the prayer team
+    const prayBox = el("div", "sh-sub");
+    const prayLabel = el("label", "", "Prayer request for the prayer team");
+    prayLabel.htmlFor = "sh-pt-" + f.id;
+    prayBox.appendChild(prayLabel);
+    const prayWho = el("select");
+    prayWho.id = "sh-pp-" + f.id;
+    shOptions(prayWho, adults, "");
+    const prayWhoRow = el("div", "sh-row");
+    prayWhoRow.appendChild(prayWho);
+    prayBox.appendChild(prayWhoRow);
+    const prayText = el("textarea");
+    prayText.id = "sh-pt-" + f.id;
+    prayText.maxLength = 1000;
+    prayText.placeholder = "How can we pray for them?";
+    prayBox.appendChild(prayText);
+    const prayRow = el("div", "sh-row");
+    prayRow.appendChild(shBtn("", "Send to prayer team", async function (b) {
+      const t = prayText.value.trim();
+      if (!t) { toast("Write the request first."); prayText.focus(); return; }
+      b.disabled = true;
+      const r = await shWrite("shSavePrayer", { familyId: f.id, personId: prayWho.value, text: t });
+      b.disabled = false;
+      if (r.error !== undefined) { if (r.error) { toast("Couldn’t save the request. " + r.error); shLoad(true); } return; }
+      prayText.value = "";
+      toast("Prayer request saved for the prayer team.");
+      shRender();
+    }));
+    prayRow.appendChild(el("span", "sh-note", "Added to the Prayer Request form in Planning Center within a day."));
+    prayBox.appendChild(prayRow);
+    body.appendChild(prayBox);
+
+    body.appendChild(el("div", "sh-note", f.lastReached
+      ? "Last reached " + shFmt(f.lastReached) + (f.lastReachedBy ? " by " + f.lastReachedBy : "")
+      : "Not reached yet in this rotation"));
+    det.appendChild(body);
+    return det;
+  }
+
+  /* ---- the four tabs ---- */
+
+  function shEmptyBox(text) { return el("div", "sh-empty", text); }
+
+  function shWeekPane(d) {
+    const byId = {};
+    d.families.forEach(function (f) { byId[f.id] = f; });
+    const co = {};
+    d.week.carried.forEach(function (id) { co[id] = true; });
+    const fs = d.week.families.map(function (id) { return byId[id]; }).filter(Boolean);
+    const nCo = fs.filter(function (f) { return co[f.id]; }).length;
+    const reached = fs.filter(function (f) { return f.status === "reached"; }).length;
+    const claimed = fs.filter(function (f) { return f.status === "claimed"; }).length;
+    const open = fs.length - reached - claimed;
+    const per = {};
+    d.elders.forEach(function (e) { per[e.name] = 0; });
+    fs.forEach(function (f) { if (f.elder) per[f.elder] = (per[f.elder] || 0) + 1; });
+    const pct = function (x) { return fs.length ? (100 * x / fs.length) : 0; };
+    const rank = { "": 0, claimed: 1, reached: 2 };
+    const sorted = fs.slice().sort(function (a, b) {
+      return (rank[a.status] - rank[b.status]) || ((co[b.id] ? 1 : 0) - (co[a.id] ? 1 : 0)) || a.name.localeCompare(b.name);
+    });
+
+    const sum = el("div", "sh-summary");
+    const top = el("div");
+    top.appendChild(el("div", "sh-eyebrow", "This week · through " + shFmt(d.week.end) + " · new list Sunday" + (nCo ? " · " + nCo + " carried over" : "")));
+    top.appendChild(el("h2", "sh-h2", fs.length + " families to pray for and reach this week"));
+    sum.appendChild(top);
+    const meter = el("div", "sh-meter");
+    meter.setAttribute("aria-hidden", "true");
+    const mr = el("i", "r"), mc = el("i", "c");
+    mr.style.width = pct(reached) + "%";
+    mc.style.width = pct(claimed) + "%";
+    meter.appendChild(mr);
+    meter.appendChild(mc);
+    sum.appendChild(meter);
+    const stats = el("div", "sh-stats");
+    const stat = function (dotCls, text) {
+      const s = el("span");
+      s.appendChild(el("span", "sh-dot " + dotCls));
+      s.appendChild(document.createTextNode(text));
+      return s;
+    };
+    stats.appendChild(stat("r", reached + " reached"));
+    stats.appendChild(stat("c", claimed + " claimed"));
+    const openStat = stat("o", open + " still open");
+    if (d.week.lateWeek && open) {
+      openStat.appendChild(document.createTextNode(" · "));
+      openStat.appendChild(el("b", "sh-late", "unclaimed families carry over to next week"));
+    }
+    stats.appendChild(openStat);
+    sum.appendChild(stats);
+    const elders = el("div", "sh-elders");
+    Object.keys(per).forEach(function (name) { elders.appendChild(shChip(per[name] ? "claimed" : "", name + " " + per[name])); });
+    sum.appendChild(elders);
+
+    const list = el("div", "sh-list");
+    if (!sorted.length) list.appendChild(shEmptyBox("No member families on this week’s list."));
+    sorted.forEach(function (f) { list.appendChild(shFamCard(f, { week: true, carried: !!co[f.id] })); });
+    return [sum, list];
+  }
+
+  function shFollowPane(d) {
+    const out = [];
+    out.push(el("h3", "sh-h3", "Needs follow-up"));
+    const fl = el("div", "sh-list");
+    const flagged = d.families.filter(function (f) { return f.followup; });
+    if (!flagged.length) fl.appendChild(shEmptyBox("Nobody is flagged for follow-up right now."));
+    flagged.forEach(function (f) { fl.appendChild(shFamCard(f, { showWeek: true })); });
+    out.push(fl);
+    out.push(el("h3", "sh-h3", "Prayer requests"));
+    const pr = el("div", "sh-list");
+    if (!d.prayer.length) pr.appendChild(shEmptyBox("Prayer requests added from a family card show up here and go to the prayer team’s form in Planning Center."));
+    d.prayer.forEach(function (p) {
+      const card = el("div", "sh-pr");
+      const meta = el("div", "sh-meta");
+      meta.appendChild(el("b", "sh-pname sh-pname-s", p.personName));
+      meta.appendChild(document.createTextNode(" · from " + p.by + " · " + shFmt(p.createdAt)));
+      card.appendChild(meta);
+      card.appendChild(el("p", "", p.text));
+      const chipRow = el("div");
+      chipRow.appendChild(shChip(p.status === "sent" ? "reached" : "claimed", p.status === "sent" ? "In Planning Center" : "Waiting to send"));
+      card.appendChild(chipRow);
+      pr.appendChild(card);
+    });
+    out.push(pr);
+    return out;
+  }
+
+  function shAllPane(d) {
+    const q = state.shQ.toLowerCase();
+    let fs = d.families.filter(function (f) {
+      return !q || f.name.toLowerCase().indexOf(q) !== -1 || f.people.some(function (p) { return p.name.toLowerCase().indexOf(q) !== -1; });
+    });
+    if (state.shAllFilter === "mine") fs = fs.filter(function (f) { return f.mine; });
+    if (state.shAllFilter === "never") fs = fs.filter(function (f) { return !f.lastReached; });
+
+    const bar = el("div", "sh-toolbar");
+    const search = el("input");
+    search.id = "sh-q";
+    search.type = "search";
+    search.placeholder = "Search a family or person";
+    search.value = state.shQ;
+    search.setAttribute("aria-label", "Search a family or person");
+    search.addEventListener("input", function () { state.shQ = search.value; shRender(); });
+    bar.appendChild(search);
+    const seg = el("div", "sh-seg");
+    seg.setAttribute("role", "group");
+    [["all", "All " + d.families.length], ["mine", "Mine"], ["never", "Not reached yet"]].forEach(function (x) {
+      const b = el("button", "", x[1]);
+      b.type = "button";
+      b.setAttribute("aria-pressed", String(state.shAllFilter === x[0]));
+      b.addEventListener("click", function () { state.shAllFilter = x[0]; shRender(); });
+      seg.appendChild(b);
+    });
+    bar.appendChild(seg);
+    const note = el("div", "sh-note", "Each week lists " + d.config.perWeek + " families. Families nobody claims stay on the next week’s list, and only claimed spots are filled with new families. You can still claim any family here.");
+    const list = el("div", "sh-list");
+    if (!fs.length) list.appendChild(shEmptyBox("No families match."));
+    fs.forEach(function (f) { list.appendChild(shFamCard(f, { showWeek: true })); });
+    return [bar, note, list];
+  }
+
+  function shClassPane(d) {
+    let cs = d.candidates.slice();
+    if (state.shClassFilter !== "all") {
+      const want = state.shClassFilter === "open" ? "" : state.shClassFilter;
+      cs = cs.filter(function (c) { return c.status === want; });
+    }
+    const cnt = function (k) { return d.candidates.filter(function (c) { return c.status === k; }).length; };
+    const sum = el("div", "sh-summary");
+    const top = el("div");
+    top.appendChild(el("div", "sh-eyebrow", "Regular attenders · 6+ months"));
+    top.appendChild(el("h2", "sh-h2", "Journey Class Invitations"));
+    top.appendChild(el("div", "sh-note", d.candidates.length + " people to consider inviting"));
+    sum.appendChild(top);
+    sum.appendChild(el("div", "sh-note", "“Since” is the date they were added to Planning Center, which is the closest record available. Some have attended far longer, and some may have stopped coming, so look over the list before inviting."));
+    const stats = el("div", "sh-stats");
+    [cnt("") + " not invited", cnt("invited") + " invited", cnt("coming") + " coming", cnt("notnow") + " not now"].forEach(function (t) {
+      stats.appendChild(el("span", "", t));
+    });
+    sum.appendChild(stats);
+
+    const seg = el("div", "sh-seg");
+    seg.setAttribute("role", "group");
+    [["all", "All"], ["open", "Not invited"], ["invited", "Invited"], ["coming", "Coming"], ["notnow", "Not now"]].forEach(function (x) {
+      const b = el("button", "", x[1]);
+      b.type = "button";
+      b.setAttribute("aria-pressed", String(state.shClassFilter === x[0]));
+      b.addEventListener("click", function () { state.shClassFilter = x[0]; shRender(); });
+      seg.appendChild(b);
+    });
+    const list = el("div", "sh-list");
+    if (!cs.length) list.appendChild(shEmptyBox("Nobody in this view."));
+    cs.forEach(function (c) {
+      const card = el("div", "sh-pr");
+      const head = el("div", "sh-row sh-between");
+      head.appendChild(el("b", "sh-pname", c.name));
+      head.appendChild(el("span", "sh-meta", "Since " + shFmt(c.since) + (c.household ? " · " + c.household + " household" : "")));
+      card.appendChild(head);
+      const contacts = el("div", "sh-row");
+      if (c.phone) contacts.appendChild(shContact(c.phone));
+      if (c.email) contacts.appendChild(shContact(c.email));
+      card.appendChild(contacts);
+      const row = el("div", "sh-row");
+      const inv = el("div", "sh-seg");
+      SH_INV.forEach(function (x) {
+        const b = el("button", "", x[1]);
+        b.type = "button";
+        b.setAttribute("aria-pressed", String(c.status === x[0]));
+        b.addEventListener("click", async function () {
+          const r = await shWrite("shSetInvite", { candidateId: c.id, status: x[0] });
+          if (r.error !== undefined) { if (r.error) { toast("Couldn’t save. " + r.error); shLoad(true); } return; }
+          shRender();
+        });
+        inv.appendChild(b);
+      });
+      row.appendChild(inv);
+      if (c.by && c.status) row.appendChild(el("span", "sh-meta", c.by + " · " + shFmt(c.updatedAt)));
+      card.appendChild(row);
+      list.appendChild(card);
+    });
+    return [sum, seg, list];
+  }
+
+  /** Draws the whole screen: header (who you are, the four tabs), then the open tab. Typed drafts and focus survive a redraw. */
+  function shRender() {
+    const d = state.sh;
+    if (!d) return;
+    const tab = shTab();
+    $("shSkel").hidden = true;
+    $("shDemo").hidden = !d.demo;
+    const body = $("shBody");
+    body.hidden = false;
+    const drafts = {}, checks = {};
+    Array.prototype.forEach.call(body.querySelectorAll("textarea,input[id^=sh-fn-],select[id^=sh-np-],select[id^=sh-fp-],select[id^=sh-pp-]"),
+      function (x) { if (x.value) drafts[x.id] = x.value; });
+    Array.prototype.forEach.call(body.querySelectorAll("input[id^=sh-nc-]"), function (x) { if (x.checked) checks[x.id] = true; });
+    const act = document.activeElement && body.contains(document.activeElement) ? document.activeElement : null;
+    const focusId = act ? act.id : "";
+    const caret = act && act.id === "sh-q" ? act.value.length : 0;
+
+    body.textContent = "";
+    const ribbon = el("div", "sh-ribbon", "Treasure · Grow · Proclaim Christ");
+    body.appendChild(ribbon);
+    const head = el("header", "sh-head");
+    const brand = el("div", "sh-brand");
+    const lead = el("div");
+    lead.appendChild(el("div", "sh-word", "Trinity"));
+    const h1 = el("h1", "sh-h1", "Shepherding · ");
+    h1.appendChild(el("b", "", "Elders"));
+    lead.appendChild(h1);
+    lead.appendChild(el("div", "sh-verse", "“Feed the flock of God which is among you.” 1 Peter 5:2"));
+    brand.appendChild(lead);
+    const me = el("div", "sh-me", "I’m ");
+    me.appendChild(el("span", "sh-me-name", d.me.name));
+    brand.appendChild(me);
+    head.appendChild(brand);
+    const nav = el("nav", "sh-tabs");
+    nav.setAttribute("role", "tablist");
+    const flagged = d.families.filter(function (f) { return f.followup; }).length;
+    SH_TAB_LIST.forEach(function (x) {
+      const b = el("button", "", x[1]);
+      b.type = "button";
+      b.id = "sh-tab-" + x[0];
+      b.setAttribute("role", "tab");
+      b.setAttribute("aria-selected", String(x[0] === tab));
+      if (x[0] === "follow" && flagged) b.appendChild(el("span", "sh-badge", String(flagged)));
+      b.addEventListener("click", function () { setHash("shepherding/" + x[0]); shRender(); });
+      nav.appendChild(b);
+    });
+    head.appendChild(nav);
+    body.appendChild(head);
+
+    if (!d.families.length) {
+      body.appendChild(el("div", "sh-empty sh-status", "The roster hasn’t been loaded yet. It fills in from Planning Center on the next sync."));
+    } else {
+      const pane = el("section", "sh-pane");
+      const nodes = { week: shWeekPane, follow: shFollowPane, all: shAllPane, class: shClassPane }[tab](d);
+      nodes.forEach(function (n) { pane.appendChild(n); });
+      body.appendChild(pane);
+    }
+
+    Object.keys(drafts).forEach(function (id) { const x = document.getElementById(id); if (x) x.value = drafts[id]; });
+    Object.keys(checks).forEach(function (id) { const x = document.getElementById(id); if (x) x.checked = true; });
+    Array.prototype.forEach.call(body.querySelectorAll("input[id^=sh-fn-]"), function (inp) {
+      if (drafts[inp.id] && inp.parentNode) inp.parentNode.hidden = false;
+    });
+    if (focusId) {
+      const x = document.getElementById(focusId);
+      if (x) {
+        x.focus();
+        if (x.id === "sh-q") x.setSelectionRange(caret, caret);
+      }
+    }
+  }
+
   /* ---------------- bottom sheets ---------------- */
 
   const sheetFocusStack = [];
@@ -7614,6 +8657,7 @@
       else if (screen === "group") hash = "group/" + encodeURIComponent(params.get("group") || "mock-group-1");
       else if (screen === "guidepage") hash = "guide/" + encodeURIComponent(params.get("page") || "mock-guide-1");
       else if (screen === "journey") hash = "journey/" + encodeURIComponent(params.get("tab") || "dashboard");
+      else if (screen === "shepherding") hash = "shepherding/" + encodeURIComponent(params.get("tab") || "week");
       setHash(hash);
     }
     if (screen === "code") {

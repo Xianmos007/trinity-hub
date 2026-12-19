@@ -32,7 +32,7 @@ Quota facts in Part 3 were checked against Google's Apps Script quota page on De
 - Push notifications.
 - Drag-and-drop task reordering.
 
-**Rule for every part:** no shepherding or other private care data goes into part 1.
+**Rule for every part:** no shepherding or other private care data goes into part 1. (Superseded for Part 3, Dec 18, 2026: Shepherding is built, **elder-only and demo data only** until the final subdomain decision and the Planning Center switch-on. No real family, phone, email or care note is ever entered, seeded or committed before then.)
 
 ---
 
@@ -127,11 +127,12 @@ Elder role merge (Cristian, Dec 10, 2026): at Trinity elders and pastors are the
 | Area | Roles that see it | State |
 |---|---|---|
 | Projects | elder, plus anyone invited to a project (owns one, or is assigned a task/subtask in a non-archived one) | Built |
-| Shepherding | elder | Coming soon |
+| Shepherding | elder | Built (Dec 18–19, 2026; elder-only, demo data only until the subdomain move and the Planning Center switch-on; see docs/shepherding-handoff.md) |
 | Community Groups | elder, group_leader | Coming soon (separate in Part 1) |
 | Design requests | elder, design | Built (Part 4, pulled forward) |
 | Calendar | elder, calendar | Built (Part 4, pulled forward) |
-| Journey Class | elder | Coming soon |
+| Journey Class | elder | Built (Dec 11, 2026; demo data only until the subdomain move; see docs/journey-mini-spec.md) |
+| Preaching | elder | Built (Dec 19, 2026; read-only copy of the owner's Preaching_Calendar sheet, synced hourly; see docs/preaching-calendar-handoff.md) |
 
 Keep this table in one server config object; the server returns each person's area list after sign-in and the front end only draws what it's given.
 
@@ -145,6 +146,9 @@ Keep this table in one server config object; the server returns each person's ar
   - Last-elder guard: the church must always keep at least one active elder. Reject any role edit or deactivation that would leave < 1 active elder (cannot-remove-last-elder). A row still storing the legacy "pastor" role counts as an elder.
   - Email uniqueness & edits: enforce unique normalized email across all People rows (active + inactive). Editing a person's email invalidates their pending Codes and revokes their other Devices.
   - Deactivation: revokes all devices immediately. Never delete People rows (so historical names resolve with an (inactive) indicator). Reject assigning tasks/projects to inactive people. deactivatePerson returns {activeOwnedProjects, openAssignedTasks} counts so the UI can warn the elder to reassign.
+- Journey Class (Dec 11, 2026): elder-only, enforced on the server per capability (terms, schedule, attendance, invite, claimsAdmin, students, contact, interviews, childcare), all elder today and kept in one table (JC_CAPS) so a future teacher role is a config change. Phones, emails, households and children are only ever sent to callers with the contact capability. Archived terms are read-only. Planning Center sync is built but off (JOURNEY_PC_SYNC_ENABLED) until the subdomain move. Details: docs/api.md › Journey Class.
+- Shepherding (Dec 18, 2026): elder-only, enforced on the server on every action (authenticate → SH_AREA_ROLES → the capability in SH_CAPS: view, care, notes, prayer, invites, contact; all elder today, one table so widening later is a config change). Phones and emails are only sent to callers with `contact`. Demo data only until the subdomain move. Every read and write by an elder writes an ShAudit row (actorId, time, ids; never note or prayer text) before data is returned or changed. Elder devices: 30-day sliding / 90-day absolute; a new-device sign-in emails the person. Planning Center roster sync and Elder Notes / Prayer Request push-back are built but OFF (Script Properties). Details: docs/api.md › Shepherding.
+- Preaching (Dec 19, 2026): elders only (`PREACHING_AREA_ROLES`), read-only in the app (one action, `getPreaching`; no write action exists). The data is a copy of the owner's Preaching_Calendar Google Sheet made by an hourly sync, off until the Script Property `PREACHING_SHEET_ID` is set. Reading another spreadsheet needs a wider OAuth scope than `spreadsheets.currentonly`; that decision is the owner's / Austin's and is not made in the code (docs/preaching-calendar-handoff.md). Details: docs/api.md › Preaching Calendar.
 - Design requests & Calendar (Part 4): see docs/part4-mini-spec.md. Design: elder or design sees and submits; requester, assignee or elder edits; requester or elder deletes. Calendar: elder or calendar sees, adds, edits and deletes events.
 - Projects & tasks:
   - Elders create projects and see all non-archived projects.
@@ -173,6 +177,8 @@ One tab per table, header row in row 1 (frozen), IDs from Utilities.getUuid().
 - **Tasks:** id, projectId, parentId, title, notes, assigneeId, notifiedAssigneeId, dueDate, status (open | waiting | done), order, doneAt, deletedAt, createdAt, updatedAt
 - **Log:** id, at, actorId, action, targetType (project | task | person | device | settings), targetId, projectId, affectedPersonId, detail
 - **Settings:** key, value (seeded by initHub(): timezone e.g. America/New_York, app_url, app_name)
+- **Shepherding (Dec 18, 2026):** ShFamilies, ShPeople, ShCare, ShWeeks, ShPrayer, ShNotes, ShRecentPrayer, ShCandidates, ShInvites, ShAudit, created by setupShepherding() or lazily on first use (after the elder check). Demo flag on every data row; soft deletes via deletedAt; ShAudit is append-only (columns in docs/api.md › Shepherding).
+- **Journey Class (Dec 11, 2026):** JcTerms, JcWeeks, JcProspects, JcStudents, JcChildren, JcAttendance, JcChildcare, JcVolunteers, created by setupJourney() (columns in docs/api.md › Journey Class). Every row has a demo flag; Log rows use targetType journey and carry ids only.
 
 ### Task, subtask & progress invariants
 
@@ -274,7 +280,7 @@ At every stop point, report:
 ## Part 10. Later parts (for planning only, don't build)
 
 - Part 2: move Community Groups in (its Sheet data and screens become the Community Groups area).
-- Part 3: move Shepherding in, so elders no longer need a Claude login (move hosting to a dedicated subdomain/org before Part 3). Care notes keep going to Planning Center's Elder Notes as now.
+- Part 3: move Shepherding in, so elders no longer need a Claude login (move hosting to a dedicated subdomain/org before Part 3). Care notes keep going to Planning Center's Elder Notes as now. **Built Dec 18–19, 2026 as elder-only, demo data only, fresh start (no old data); real data waits for the subdomain move and the Planning Center switch-on. See docs/shepherding-handoff.md.**
 - Part 4: Design requests (request form, take/assign, file links in a shared Drive folder, later attach to Planning Center Services plans), Calendar, Journey Class.
 
 ---

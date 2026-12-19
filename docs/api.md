@@ -17,7 +17,9 @@ polish) is not built yet.
   batch 1); Part 4: `listDesignRequests`,
   `saveDesignRequest`, `updateDesignStatus`, `deleteDesignRequest`, `listEvents`, `saveEvent`, `deleteEvent`; Step 3:
   `listDirectory`, `listProjects`, `getProject`, `saveProject`, `saveTask`, `updateTaskStatus`, `deleteTask`,
-  `getUpdates`); anything else → `validation-error`.
+  `getUpdates`; Part 2 `cg*` and Journey Class `journeyGet` / `jc*` actions, see their sections; Shepherding (Dec 18–19):
+  `shepherdingGet`, `shSetCare`, `shSaveNote`, `shSavePrayer`, `shSetInvite`; Preaching Calendar (Dec 19): `getPreaching`,
+  read-only); anything else → `validation-error`.
 - Every response is JSON: `{ ok: true, ... }` or `{ ok: false, error: "<code>", message?: "..." }`.
   `doPost` has a top-level try/catch, so the server never returns a Google HTML error page on purpose.
   If Google returns HTML anyway, the client's `res.json()` try/catch maps it to `bad-response`.
@@ -64,16 +66,17 @@ is saved. Clients can't send `pastor`: `savePerson` refuses it as an unknown rol
 ```ts
 
 Area = {
-  key: "projects" | "updates" | "shepherding" | "community_groups" | "design_requests" | "calendar" | "journey_class",
-  title: string,            // "Projects", "Updates", "Shepherding", "Community Groups", "Design requests", "Calendar", "Journey Class"
+  key: "projects" | "updates" | "shepherding" | "community_groups" | "design_requests" | "calendar" | "journey_class" | "preaching",
+  title: string,            // "Projects", "Updates", "Shepherding", "Community Groups", "Design requests", "Calendar", "Journey Class", "Preaching"
   state: "built" | "soon",  // "soon" = dimmed, non-tappable "Coming soon" tile
   inviteOnly?: true         // only in listPeopleAdmin.roleAreas: "Projects (if invited)"
 }
 ```
 
 Areas come from the server `AREAS` config (spec Part 4), in this order:
-Projects (invite) · Updates (invite) · Shepherding (elder, soon) · Community Groups (elder, group_leader, soon) ·
-Design requests (elder, design, **built**) · Calendar (elder, calendar, **built**) · Journey Class (elder, **built**, Dec 11, 2026).
+Projects (invite) · Updates (invite) · Shepherding (elder, **built**, Dec 18–19, 2026; demo data only) · Community Groups (elder, group_leader, **built**) ·
+Design requests (elder, design, **built**) · Calendar (elder, calendar, **built**) · Journey Class (elder, **built**, Dec 11, 2026) ·
+Preaching (elder, **built**, Dec 19, 2026; read-only).
 
 **Areas rule (Projects invitation-only, spec Part 4 Dec 9 patch).** `verifyCode`, `me` and `getHome` build `areas` with
 `areasFor_(person)`. Role-based areas come from the roles. `"projects"` and `"updates"` are included **only when
@@ -1089,7 +1092,7 @@ householdPersonId=<UUID>`. Accounts it creates or extends log `person.add` (`rol
 ## Journey Class (Cristian approved, Dec 10, 2026; built Dec 11)
 
 The membership class area: who to invite, the term's schedule and attendance, students, pastoral interviews and childcare.
-Area `journey_class`, state `built`, roles `["elder"]`. Shepherding is untouched (still `soon`). See
+Area `journey_class`, state `built`, roles `["elder"]`. (Shepherding, built Dec 18–19, has its own section below.) See
 docs/journey-mini-spec.md for the product notes and docs/journey-handoff.md for setup.
 
 **Demo data only until the subdomain move.** No real names, phones, emails or notes anywhere. `seedJourneyDemo()` adds
@@ -1253,6 +1256,219 @@ Credentials are the existing `PC_APP_ID` / `PC_SECRET`. Missing credentials → 
 - `purgeJourneyDemo()`: deletes every `demo = TRUE` Journey row and nothing else; logs how many hand-added rows still point
   at the removed demo term (they are kept).
 
+## Shepherding (Cristian approved; built Dec 18, finished Dec 19, 2026)
+
+The elders' weekly care list, migrated from the old Claude-side "Trinity Shepherding" page. Area `shepherding`, state
+`built`, roles `["elder"]`. Product notes, fidelity notes and setup: docs/shepherding-handoff.md.
+
+**Elder-only, demo data only.** Every action authenticates the device token, requires the `elder` role (`SH_AREA_ROLES`)
+and then the capability in `SH_CAPS` (all `elder` today; widen there, server-side). Anyone else gets `forbidden`
+(`message` "Shepherding is for elders." / "Only elders can do that in Shepherding."), and nothing is read, written or audited.
+**Fresh start: no old data is imported** (history lives in Planning Center). Until the final subdomain decision and the
+Planning Center switch-on, the only rows are the made-up ones from `seedShepherdingDemo()` ("Demo Family 01", `555-01xx`,
+`@example.org`, every row `demo = TRUE`), and the screen shows a "Demo data" banner while any demo family or demo Journey Class
+person exists (`demo: true` in the bundle). No real names, phones, emails or notes appear in code, tests, seed data or docs.
+This Shepherding "Journey Class" tab (`ShCandidates` / `ShInvites`) is separate from the hub's Journey Class area (`Jc*`).
+
+### Sheet tabs (created by `setupShepherding()`, or lazily on first use — after the elder check)
+
+| Tab | Columns |
+|---|---|
+| `ShFamilies` | id, name, group, order, primaryPersonId, source, externalId, demo, createdAt, updatedAt, deletedAt |
+| `ShPeople` | id, familyId, name, isChild, phone, email, order, source, externalId, demo, createdAt, updatedAt, deletedAt |
+| `ShCare` | id, familyId, cycleKey, status (`""`\|`claimed`\|`reached`), elderId, elderName, claimedAt, lastReached, prevReached, lastReachedById, lastReachedByName, followup, followupNote, followupById, followupByName, followupAt, resolvedById, resolvedAt, demo, createdAt, updatedAt, updatedById |
+| `ShWeeks` | id, weekKey (a Sunday), familyIds, carriedIds, demo, createdAt |
+| `ShPrayer` | id, familyId, personId, text, byId, byName, status (`queued`\|`sent`), externalId, demo, createdAt, updatedAt, deletedAt |
+| `ShNotes` | id, familyId, personId, text, kind (`note`\|`followup`), byId, byName, toPC, status (`dashboard`\|`queued`\|`sent`), externalId, demo, createdAt, updatedAt, deletedAt |
+| `ShRecentPrayer` | id, familyId, name, date, text, externalId, demo, createdAt, deletedAt (recent Planning Center prayer requests; filled by the sync only) |
+| `ShCandidates` | id, name, since, household, phone, email, externalId, source, demo, createdAt, updatedAt, deletedAt |
+| `ShInvites` | id, candidateId, status (`invited`\|`coming`\|`notnow`), byId, byName, demo, updatedAt |
+| `ShAudit` | id, at, actorId, kind (`read`\|`write`), action, targetId, detail |
+
+Real rows name elders by `*Id` (a `People.id`); demo rows carry a stored demo name in the `*Name` column instead, so no real
+person is attached to demo data. Removing is always soft (`deletedAt`); `ShAudit` is never purged and no action returns it.
+Every value is written through `safeCell_`.
+
+### Settings keys (all optional; defaults are the old page's)
+
+`shepherding_anchor` (a date, default `2026-09-28`; kept exactly as the old page counts weeks from it), `shepherding_groups` (1–52, default 9), `shepherding_per_week`
+(1–50, default 10), `shepherding_start_week` (a Sunday that holds the first list until that week arrives).
+
+### Rotation (server-side, so every elder sees one list)
+
+A faithful port of the old page. Weeks start on **Sunday** (`Settings.timezone`). Families sit in `groups` groups; the group
+whose turn it is = whole weeks since the anchor, modulo `groups`. The first list is that group. After that the list is a
+rolling queue of `perWeek` families: **families nobody claimed carry over** to the next week (capped at `perWeek`); only the
+spots freed by claimed or reached families are filled with the next families due (last listed + one full cycle, never listed =
+anchor + its group). A claim or reached mark only counts for the round it was made in (`ShCare.cycleKey` = the week the family
+was last listed, else its group's turn); the follow-up flag is not round-bound. A new round's first write never revives an old
+round's claim. The week's list is stored once (`ShWeeks`) the first time anyone opens the area that week.
+
+### Bundle (the reply of every action)
+
+```ts
+ShBundle = {
+  ok: true, demo: boolean, pc: { sync: boolean, push: boolean }, today: "YYYY-MM-DD",
+  can: { view, care, notes, prayer, invites, contact: boolean },
+  me: { id, name },                       // short name; elders sharing a first name get "First L."
+  elders: { id, name }[],                 // active elders (the per-elder chips on This week)
+  config: { anchor, groups, perWeek },
+  week: { key, end, families: id[], carried: id[], lateWeek: boolean },   // lateWeek = Thursday or later in the current week
+  families: ShFamily[], prayer: ShPrayer[], candidates: ShCandidate[]
+}
+ShFamily = { id, name, group, order, primaryId, people: { id, name, child, phone?, email? }[],   // phone/email only with `contact`
+  status: ""|"claimed"|"reached", elder: string, mine: boolean,
+  followup: boolean, followupNote: string, followupBy: string, lastReached: "YYYY-MM-DD"|"", lastReachedBy: string,
+  recentPrayer: { date, name, text }[],   // Planning Center requests inside 30 days, newest first
+  noteCount: number, notes: { id, by, about, createdAt, kind, toPC, status, text }[],   // newest 5
+  inWeek: boolean, carried: boolean }
+ShPrayer = { id, familyId, familyName, personName, by, createdAt, text, status: "queued"|"sent" }   // newest 40
+ShCandidate = { id, name, since, household, status: ""|"invited"|"coming"|"notnow", by, updatedAt, phone?, email? }   // oldest first
+```
+
+### Actions
+
+Every write answers with the whole fresh bundle, so the client never re-fetches. Errors are the canonical ones
+(`signed-out`, `forbidden`, `not-found`, `validation-error` with `field`, `busy`).
+
+| Action | Capability | Payload → reply |
+|---|---|---|
+| `shepherdingGet` | view | `{token}` → bundle. Stores this week's list the first time. |
+| `shSetCare` | care | `{token, familyId, op, note?, personId?}` → bundle. `op`: `claim` ("I’ll reach out"; refused with "Already claimed by X." / "X already reached out this round."), `release` (only the claimer; not once reached), `reached` ("Mark reached"; only the claimer; stamps today and who), `undo` ("Undo reached"; back to claimed, last-reached date restored), `flag` ("Flag for follow-up"; `note` ≤ 140 characters about `personId`; a non-empty note is also queued as a "Follow-up: …" Elder Note), `resolve` ("Follow-up done"). Repeating an op that is already done changes nothing and is not audited. |
+| `shSaveNote` | notes | `{token, familyId, personId?, text (≤ 1000, required), toPC?: boolean}` → bundle. `toPC` queues it for Elder Notes in Planning Center ("Going to Elder Notes"); otherwise "Dashboard only". A person from another family falls back to the family's primary person. |
+| `shSavePrayer` | prayer | `{token, familyId, personId?, text (≤ 1000, required)}` → bundle. Queued for the prayer team ("Waiting to send"). |
+| `shSetInvite` | invites | `{token, candidateId, status: ""\|"invited"\|"coming"\|"notnow"}` → bundle. One `ShInvites` row per person. |
+
+Messages the client shows as the old page did: "Write the note first.", "Write the request first.", "Couldn’t save. …".
+
+### Care logging (`ShAudit`; not the hub `Log`, never shown by `getUpdates`)
+
+**Every read and write** by an elder adds one `ShAudit` row: `actorId` (the elder's `People.id`), `at` (UTC ISO), `kind`,
+`action`, `targetId` (a family or candidate id) and a short `detail` of counts and flags only (`families=27`, `op=claim`,
+`op=flag; note=1`, `toPC=1`, `status=invited`). **Never note, follow-up or prayer text, names, phones or emails.** The row is
+written *before* the data is returned or changed, so a failed audit write stops the call. Actions: `shepherding.get` (read),
+`shepherding.care.claim|release|reached|undo|flag|resolve`, `shepherding.note.add`, `shepherding.prayer.add`,
+`shepherding.invite` (write).
+
+### Sessions, sign-in and devices
+
+Elders' devices last **30 days sliding / 90 days absolute** (everyone else 90 / 180), so a Shepherding phone must be used at
+least monthly and is re-verified by emailed code at least every 90 days. Signing in on a new device emails the person a
+"New sign-in to Trinity Hub" notice (device label and time only; no code, no token) — tested for an elder's first device.
+Deactivating an elder or revoking a device ends access immediately (roles and `active` are re-read on every call).
+
+### Planning Center (built, **off by default**)
+
+Two independent switches, both unset by default; with both off **no Planning Center call is ever made**. Credentials are the
+existing `PC_APP_ID` / `PC_SECRET`. Demo and real rows never mix: the sync refuses (before any call) while any demo row exists.
+
+| Script Property | Default | Meaning |
+|---|---|---|
+| `SHEPHERDING_PC_SYNC_ENABLED` | unset (off) | `true` turns the roster sync on |
+| `SHEPHERDING_PC_PUSH_ENABLED` | unset (off) | `true` turns the Elder Notes / Prayer Request push-back on |
+| `SHEPHERDING_PC_NOTE_CATEGORY_ID` | unset | People note category id for "Elder Notes" (digits) |
+| `SHEPHERDING_PC_PRAYER_CATEGORY_ID` | unset | note category id prayer requests are filed under (digits) |
+| `SHEPHERDING_PC_MEMBER_VALUES` | `Member` | comma list of Planning Center membership values that count as members |
+
+- `syncShepherdingPlanningCenter()` (People API, read-only): active people with emails, phone numbers and households. A
+  household with at least one adult member becomes a family (adults first, children flagged, primary = the household's primary
+  contact); families are ordered by name and dealt into the groups. Adults who are not members and were added ≥ 6 months ago
+  fill the Journey Class tab. Upserted by `externalId` (`source: planningcenter`); removed people / families are soft-deleted;
+  nobody with an invitation marker is removed; a reply that would remove most of the roster removes nobody.
+- `pushShepherdingToPlanningCenter()` (People API, **writes** notes): queued Elder Notes (ticked, or follow-ups) and prayer
+  requests become a Planning Center note on the person (at most 20 per run, oldest first; a failure stops the run and leaves the
+  rest queued; the error message is the HTTP status only). Demo rows and people without a Planning Center id are never sent.
+  **The note categories and the prayer-request route must be checked against Planning Center before this is switched on** (see
+  docs/shepherding-handoff.md).
+- `setupShepherdingPcSync()` creates daily triggers (sync ≈ 3 am, push ≈ 6 am), only for a switch that is on.
+
+### Setup (run from the Apps Script editor)
+
+- `setupShepherding()`: creates the 10 tabs; idempotent.
+- `seedShepherdingDemo()`: 27 made-up families (with children), last week's list with some reached / claimed / flagged
+  families (so this week shows the carry-over at work), recent prayer requests, notes, prayer requests and 6 "Demo Attender"
+  Journey Class people. Refuses if demo rows already exist or real families exist.
+- `purgeShepherdingDemo()`: deletes every `demo = TRUE` Shepherding row (including notes, marks and invitations elders added
+  to demo people) and nothing else; `ShAudit` is never touched.
+
+## Preaching Calendar (owner request Dec 18, built Dec 19, 2026)
+
+Elders see who is preaching next. **Read-only in the hub**: the owner keeps editing his Google Sheet "Preaching_Calendar", and an
+hourly Apps Script sync copies it into the hub (the same pattern as the Planning Center calendar feed). Area `preaching`, state
+`built`, roles `["elder"]` (`PREACHING_AREA_ROLES`; Journey Class and Shepherding are elder-only too, and the request was "elders
+can see who's next"; to open it to the calendar team later, add `calendar` to `PREACHING_AREA_ROLES` and to the `preaching` entry
+in `AREAS`). Handoff and owner steps: `docs/preaching-calendar-handoff.md`.
+
+### Sheet tab (created lazily; `ensureTab_`, or by `setupPreachingSync()`)
+
+`PreachingCalendar`: `id, date, passage, series, preacher, notes, source, externalId, createdAt, updatedAt, deletedAt`.
+- `source` is `"preaching_sheet"` on every synced row. `externalId` = `YYYY-MM-DD#n` (`n` = 0 for the first row dated that day,
+  1 for a second row on the same day). Nothing in the hub writes this tab except the sync; there is no save or delete action.
+- `date` is `YYYY-MM-DD` (text). Every cell goes through `safeCell_` on write and `unq_` on read, so a cell that starts `=` is
+  stored safely and read back as typed.
+
+### Source sheet and how it is read (the sync)
+
+The source is the owner's spreadsheet "Preaching_Calendar": one tab per year named `2026`, `2027`, …; row 1 headers; columns
+**A Date, B Passage, C Series, D Preacher, E Notes**. Each sync reads the **current year's and next year's tab** that exist (a
+missing tab is skipped).
+- **Date (A)**: a real date cell (read in the *source spreadsheet's* timezone), `2026-12-20`, `12/20/2026`, `12/20/26`, `12/20` or
+  `Dec 20` (tab year used when the year is missing), `December 20th, 2026`, a leading weekday ("Sun, Dec 20") is ignored. Anything
+  else is **not guessed**: a row with content but no readable date is skipped and counted in `skippedRows`. A row with a date and
+  nothing else is kept (an open Sunday). Header and wholly blank rows are ignored.
+- **Passage (B), Series (C), Preacher (D), Notes (E)**: stored as written (one line, `<` `>` and control characters stripped, capped
+  at 200 / 200 / 120 / 500 characters). A blank cell stays blank. **A blank passage is never inferred.** The hub has no separate
+  sermon-title column: it shows Series and Notes exactly as the sheet gives them, and only when they are not blank.
+- **Advent quirk**: when column B begins `Vintage Christmas:` (any case) the sheet has put the series in B and the Scripture in C,
+  so the sync swaps them: `series` = B as written, `passage` = C (a blank C leaves the passage blank). `Vintage Christmas` without a
+  colon is not swapped.
+- **Upsert** by `externalId`: new rows inserted, changed fields updated (a soft-deleted row that comes back is revived), and a
+  synced row whose **year was read this run** but that is no longer in the sheet is soft-deleted. Rows of a year whose tab was not
+  read are left alone. Rows with another `source` are never read, changed or deleted. If no year tab exists, or the tabs hold no
+  readable date, the run changes **nothing** (the calendar is never cleared by a bad read).
+- **Script Properties**: `PREACHING_SHEET_ID` (the spreadsheet id; **unset = the sync no-ops cleanly**: one log line, no error,
+  no change; an id that doesn't look like a sheet id also no-ops with a log line). The special value `local` reads the year tabs
+  from *this* spreadsheet (see Scope). `PREACHING_LAST_SYNC` is written by the sync (ISO time of the last good run).
+- **Functions** (run from the editor): `setupPreachingSync()` (once, after setting the property: creates the tab, replaces any old
+  trigger with one hourly trigger, runs a first sync) and `syncPreachingCalendar()` (the hourly target; also safe by hand). It
+  returns `{ok, skipped?, reason?, fetched, inserted, updated, deleted, unchanged, skippedRows}`; `reason` is `not-configured`,
+  `invalid-id`, `no-year-tabs` or `no-rows`. A sheet that cannot be opened throws (one log line, nothing changed), so Apps Script's
+  trigger-failure email reaches the owner.
+- **Scope (decision pending, not made in this build).** Opening another spreadsheet (`SpreadsheetApp.openById`) is refused under
+  the `spreadsheets.currentonly` scope the project runs on since security batch 1. `appsscript.json` is **not** changed by this
+  build. Until the owner / Austin decide, either leave `PREACHING_SHEET_ID` unset (the area shows "not connected yet"), or set it
+  to `local` after copying the year tab(s) into the hub spreadsheet, or widen the scope. Full options: the handoff.
+
+### `getPreaching`
+
+Request `{ token }`. **Elders only** (`authenticate` → `PREACHING_AREA_ROLES`; else `forbidden`, "The preaching calendar is for
+elders."). Reads only; writes nothing and writes no audit row (it holds no care or personal data).
+
+Response:
+
+```ts
+PreachingRow = { id: string, date: "YYYY-MM-DD", passage: string, series: string, preacher: string, notes: string,
+                 source: "preaching_sheet" }          // any of passage / series / preacher / notes may be ""
+{ ok: true,
+  today: "YYYY-MM-DD",            // hub timezone (Settings.timezone)
+  next: PreachingRow | null,      // the first row dated today or later (a Sunday that is today counts), else null
+  upcoming: PreachingRow[],       // date >= today, oldest first; two rows on one day keep the sheet's order; includes `next` first
+  earlier: PreachingRow[],        // January 1 of this year up to yesterday, most recent first
+  configured: boolean,            // PREACHING_SHEET_ID is set (so an empty list can say "not connected yet")
+  lastSyncedAt: string }          // ISO time of the last good sync, "" if none
+```
+
+Rows come from January 1 of the current year (hub timezone) forward, including next year's rows once its tab has synced. No
+paging (about 55 rows a year).
+
+### Tests (`runTests`, no live sheet calls; fixture rows via `TEST_PREACHING_SOURCE` / `TEST_PREACHING_ID`)
+
+Date forms and rejects; the Advent swap (plain, any case, blank Scripture, no colon); a blank passage stays blank; tab parsing
+(header / blank / undated rows); the sync (unset and bad id no-op, insert, idempotent re-run, update, soft-delete, revive, a year
+whose tab was not read is kept, no-tab and no-rows never clear the calendar, a non-synced row is untouched, formula-looking cells);
+`getPreaching` (elder gets the shape, group leader / no role / signed out refused, no write action exists, the tile is elder-only,
+`configured`); and the pure `preachingView_` (a Sunday that is today is next, same-day order, nothing upcoming → `next: null`).
+
 ## Client routes
 
 Hash routes: `#home`, `#projects`, `#project/{id}`, `#updates`, `#me`, `#people`, `#design`, `#calendar`, and (Part 2)
@@ -1268,6 +1484,22 @@ Attendance = the week's chapter title (eyebrow "Ch. 3 & 4 · Week 3 · date"), S
 "Almost *home.*", Childcare "Little ones, *loved.*". Attendance and Childcare › Kids in use big round toggles that flip at
 once and flip back with a toast if the server refuses; a quiet `journeyGet` refresh follows 1.5 s after the last tap. One
 bottom sheet (`#jcSheet`) holds every Journey form and detail view. A "Demo data" banner shows while `bundle.demo` is true.
+
+Shepherding (Dec 18–19): `#shepherding/{tab}`, tab = `week` (default) | `follow` | `all` | `class`; needs the `shepherding`
+area (else `#home`; a `forbidden` answer also leaves the area). The hub's bottom bar stays (Home lit). The screen is the old
+page's own look (ribbon "Treasure · Grow · Proclaim Christ", "Trinity", "Shepherding · Elders", the 1 Peter 5:2 line, the four
+tabs "This week" / "Follow-ups & prayer" (red badge = families flagged) / "All families" / "Journey Class"). The old "I'm
+[name]" dropdown is gone: the signed-in elder is the actor and the header shows "I’m {name}". The bundle is re-fetched quietly
+every 90 s and when the app returns to the foreground (so one elder's claim shows up for the others), but never while an elder
+is typing in a field. Typed drafts, open cards and focus survive a redraw. The "Demo data" banner shows while `bundle.demo`.
+
+Preaching (Dec 19): `#preaching`; needs the `preaching` area (else `#home`; a `forbidden` answer also leaves the area). The hub's
+bottom bar stays (Home lit). One call, `getPreaching`, on entry and whenever the app returns to the foreground. The screen: a big
+brand card headed "Next sermon" (date with "Today" / "Tomorrow" / "In n days|weeks", then Preacher, Text, and Series / Notes only
+when the sheet has them; a blank preacher or text reads "Not set yet"), then "Coming up" from that Sunday forward in one card per
+month (each row: day, preacher, text, "series · notes"; the next one carries a "Next" pill), then a collapsed "Earlier this year
+(n)". Empty states: not connected yet (`configured: false`), connected but no Sundays, and Sundays that are all past. Read-only: no
+buttons that change anything.
 
 Community Groups tab bar (Dec 11, Cristian: "restore the little tabs" of the old leaders app, without Lessons). On every
 Community Groups screen the hub's bottom bar is replaced by the area's own bar, so there is only ever one bar:
@@ -1288,7 +1520,7 @@ sign-in and opens the project afterwards. Guards (the server refuses anyway):
   `projects`, `projects`, `updates`, `design_requests`, `calendar` respectively. `#project` with no id shows `#projects`.
 
 The Projects and Updates tabs in the bottom bar are drawn only when `areas` includes them. Home tiles: Projects, Design requests,
-Calendar, Community Groups and (Dec 11) Journey Class are live when present; the rest (Shepherding) are "Coming soon". The This week card's top project links to `#project/{id}`.
+Calendar, Community Groups, (Dec 11) Journey Class, (Dec 18) Shepherding and (Dec 19) Preaching are live when present (every area is built; "Coming soon" tiles no longer exist). The This week card's top project links to `#project/{id}`.
 
 Step 3 screens: Projects list (Mine / All (elders) / Done segments, + for elders, cards with due date, owner, progress bar,
 avatar stack and "x of y"), project detail (dark header with owner, people count, progress and Edit for owner/elders; task
