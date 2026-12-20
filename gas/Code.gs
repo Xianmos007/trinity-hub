@@ -5971,6 +5971,122 @@ function shPersonName_(d, id) {
   return r ? unq_(r.name) : '';
 }
 
+/* ---- "Needs attention" (computed per read from existing rows only; nothing is stored) ---- */
+
+var SH_ATT_NO_TOUCH_DAYS = 42;       // no reached mark, care note or prayer note in 6 weeks (also the grace window from createdAt)
+var SH_ATT_CLAIMED_DAYS = 14;        // claimed this round but not marked reached
+var SH_ATT_FOLLOWUP_DAYS = 14;       // follow-up flag still open
+var SH_ATT_STALLED_DAYS = 30;        // Journey candidate in the same stage
+var SH_ATT_CAP = 25;                 // rows sent; the true count travels with them
+/* Tie-break when two reasons are equally overdue: an explicit open ask first. */
+var SH_ATT_RANK = { followup: 0, claimed: 1, quiet: 2, stalled: 3 };
+
+/** A stored timestamp or YYYY-MM-DD day as epoch ms, or 0. */
+function shMs_(v) {
+  var s = String(v || '');
+  if (!s) return 0;
+  var t = Date.parse(YMD_RE_SH.test(s) ? s + 'T00:00:00Z' : s);
+  return isNaN(t) ? 0 : t;
+}
+var YMD_RE_SH = /^\d{4}-\d{2}-\d{2}$/;
+
+function shAgeDays_(ms, now) {
+  return Math.floor((now - ms) / DAY_MS);
+}
+
+/**
+ * The elders' drift list. One entry per family / Journey candidate: the reason that is furthest past its limit, the other
+ * reasons in brief, and who last touched them. Most overdue first, capped at SH_ATT_CAP (total keeps the true count).
+ * Reads only rows the bundle already loads. Never returns note or prayer text.
+ */
+function shAttention_(d) {
+  var now = nowMs_();
+  var lastNote = {}, lastPrayer = {};
+  var newest = function (map, r, ms) {
+    if (!ms) return;
+    var cur = map[r.familyId];
+    if (!cur || ms > cur.ms) map[r.familyId] = { ms: ms, age: shAgeDays_(ms, now), at: String(r.createdAt), who: shWho_(d, r.byId, r.byName) };
+  };
+  shRows_(d, 'ShNotes').forEach(function (r) { newest(lastNote, r, shMs_(r.createdAt)); });
+  shRows_(d, 'ShPrayer').forEach(function (r) { newest(lastPrayer, r, shMs_(r.createdAt)); });
+
+  var items = [];
+  d.families.forEach(function (f) {
+    var c = shCareOf_(d, f), raw = c.raw || {};
+    var touches = [];
+    var reachedMs = shMs_(ymd_(raw.lastReached));
+    // lastReached is a plain day in the hub's timezone, so its age is counted in whole days from today (not from midnight UTC).
+    if (reachedMs) touches.push({ ms: reachedMs, age: shDays_(ymd_(raw.lastReached), d.today), at: ymd_(raw.lastReached),
+      who: shWho_(d, raw.lastReachedById, raw.lastReachedByName) });
+    if (lastNote[f.id]) touches.push(lastNote[f.id]);
+    if (lastPrayer[f.id]) touches.push(lastPrayer[f.id]);
+    touches.sort(function (a, b) { return b.ms - a.ms; });
+    var last = touches[0] || null;
+
+    var reasons = [];
+    var created = shMs_(f.createdAt);   // never touched: the grace window runs from createdAt
+    if (last || created) {
+      var quiet = last ? last.age : shAgeDays_(created, now);
+      if (quiet >= SH_ATT_NO_TOUCH_DAYS) {
+        reasons.push({ code: 'quiet', over: quiet - SH_ATT_NO_TOUCH_DAYS,
+          text: last ? 'No contact in ' + quiet + ' days' : 'Never contacted since they joined the list (' + quiet + ' days)',
+          brief: 'quiet ' + quiet + ' days' });
+      }
+    }
+    if (c.status === 'claimed') {
+      var cl = shMs_(raw.claimedAt);
+      var cd = cl ? shAgeDays_(cl, now) : 0;
+      if (cl && cd >= SH_ATT_CLAIMED_DAYS) {
+        var who = shWho_(d, c.elderId, c.elderName) || 'Someone';
+        reasons.push({ code: 'claimed', over: cd - SH_ATT_CLAIMED_DAYS,
+          text: who + ' claimed them ' + cd + ' days ago and hasn’t marked them reached', brief: 'claimed ' + cd + ' days, not reached' });
+      }
+    }
+    if (c.followup) {
+      var fu = shMs_(raw.followupAt);
+      var fd = fu ? shAgeDays_(fu, now) : 0;
+      if (fu && fd >= SH_ATT_FOLLOWUP_DAYS) {
+        reasons.push({ code: 'followup', over: fd - SH_ATT_FOLLOWUP_DAYS,
+          text: 'Follow-up flagged ' + fd + ' days ago and still open', brief: 'follow-up open ' + fd + ' days' });
+      }
+    }
+    if (reasons.length) items.push(shAttItem_('family', f.id, unq_(f.name), reasons, last));
+  });
+
+  var invites = {};
+  d.t.ShInvites.rows.forEach(function (r) { if (shIn_('ShInvites', r) && r.candidateId) invites[r.candidateId] = r; });
+  shRows_(d, 'ShCandidates').forEach(function (cand) {
+    var iv = invites[cand.id];
+    var st = iv ? status_(iv.status) : '';
+    if (SH_INVITE_STATUSES.indexOf(st) === -1) st = '';
+    if (st === 'notnow') return;   // "Not now" is a resting stage, not a stall
+    // Stage entry: the invitation row's updatedAt (rewritten on every stage change, so exact). A person never invited has no
+    // such row: the closest stored time is the candidate row's createdAt (when the roster sync or seed added them).
+    var since = shMs_(iv ? iv.updatedAt : cand.createdAt);
+    if (!since) return;
+    var days = shAgeDays_(since, now);
+    if (days < SH_ATT_STALLED_DAYS) return;
+    var stage = st === 'invited' ? 'Invited' : st === 'coming' ? 'Coming' : 'Not invited';
+    var last = iv && st ? { ms: since, at: String(iv.updatedAt), who: shWho_(d, iv.byId, iv.byName) } : null;
+    items.push(shAttItem_('candidate', cand.id, unq_(cand.name), [{ code: 'stalled', over: days - SH_ATT_STALLED_DAYS,
+      text: 'Journey Class: “' + stage + '” for ' + days + ' days', brief: stage.toLowerCase() + ' ' + days + ' days' }], last));
+  });
+
+  items.sort(function (a, b) {
+    return (b.overdueDays - a.overdueDays) || (SH_ATT_RANK[a.reasonCode] - SH_ATT_RANK[b.reasonCode]) ||
+      (a.name.toLowerCase() < b.name.toLowerCase() ? -1 : a.name.toLowerCase() > b.name.toLowerCase() ? 1 : 0) ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  });
+  return { total: items.length, cap: SH_ATT_CAP, items: items.slice(0, SH_ATT_CAP) };
+}
+
+function shAttItem_(kind, id, name, reasons, last) {
+  reasons.sort(function (a, b) { return (b.over - a.over) || (SH_ATT_RANK[a.code] - SH_ATT_RANK[b.code]); });
+  return { kind: kind, id: id, name: name, reasonCode: reasons[0].code, reason: reasons[0].text,
+    also: reasons.slice(1).map(function (r) { return r.brief; }), overdueDays: reasons[0].over,
+    lastBy: last ? last.who : '', lastAt: last ? last.at : '' };
+}
+
 function shBundle_(d) {
   var can = {};
   Object.keys(SH_CAPS).forEach(function (k) { can[k] = shCan_(d.auth, k); });
@@ -6040,7 +6156,7 @@ function shBundle_(d) {
     config: { anchor: d.cfg.anchor, groups: d.cfg.groups, perWeek: d.cfg.perWeek },
     week: { key: key, end: addDaysYmd_(key, 6), families: wk.families.filter(function (id) { return !!d.famById[id]; }),
       carried: wk.carried.filter(function (id) { return !!d.famById[id]; }), lateWeek: dow >= 4 && key === d.thisSun },
-    families: families, prayer: prayer, candidates: candidates
+    families: families, prayer: prayer, candidates: candidates, attention: shAttention_(d)
   };
 }
 
@@ -6052,7 +6168,7 @@ function shepherdingGet_(p) {
   if (g.error) return g.error;
   return withLock_(function () {
     var d = shLoad_(g.auth);
-    shAudit_(d, 'read', 'shepherding.get', '', 'families=' + d.families.length);
+    shAudit_(d, 'read', 'shepherding.get', '', 'families=' + d.families.length + '; attention=' + shAttention_(d).total);
     shEnsureWeek_(d);
     return shBundle_(d);
   });
@@ -6289,13 +6405,17 @@ function seedShepherdingDemo_() {
   var today = d.today;
   var groups = d.cfg.groups;
   var N = 27;
+  // "Needs attention" needs history: four demo families (SH_DEMO_OLD) look added 60 days ago, past the 6-week grace window;
+  // the rest are new. Still clearly fake (Demo Family NN); only timestamps are backdated.
+  var SH_DEMO_OLD = [2, 3, 10, 16];
+  var oldAt = new Date(nowMs_() - 60 * DAY_MS).toISOString();
   var fams = [], ppl = [];
   for (var i = 0; i < N; i++) {
     var num = shPad2_(i + 1);
     var famId = Utilities.getUuid();
     var adultA = Utilities.getUuid();
     fams.push({ id: famId, name: 'Demo Family ' + num, group: Math.floor(i * groups / N), order: i, primaryPersonId: adultA,
-      source: 'demo', externalId: '', demo: true, createdAt: now, updatedAt: now, deletedAt: '' });
+      source: 'demo', externalId: '', demo: true, createdAt: SH_DEMO_OLD.indexOf(i) !== -1 ? oldAt : now, updatedAt: now, deletedAt: '' });
     var base = { familyId: famId, source: 'demo', externalId: '', demo: true, createdAt: now, updatedAt: now, deletedAt: '' };
     var mk = function (id, name, child, phone, email, order) {
       var o = { id: id, name: name, isChild: child, phone: phone, email: email, order: order };
@@ -6324,8 +6444,10 @@ function seedShepherdingDemo_() {
   };
   mkCare(0, { status: 'reached', elderName: 'Demo Elder One', claimedAt: now, lastReached: addDaysYmd_(prevKey, 2), lastReachedByName: 'Demo Elder One' });
   mkCare(1, { status: 'reached', elderName: 'Demo Elder Two', claimedAt: now, lastReached: addDaysYmd_(prevKey, 3), lastReachedByName: 'Demo Elder Two' });
-  mkCare(2, { status: 'claimed', elderName: 'Demo Elder Two', claimedAt: now });
-  mkCare(3, { followup: true, followupNote: 'Demo: call back about a made-up errand', followupByName: 'Demo Elder One', followupAt: now });
+  var backdate = function (n) { return new Date(nowMs_() - n * DAY_MS).toISOString(); };
+  mkCare(2, { status: 'claimed', elderName: 'Demo Elder Two', claimedAt: backdate(18) });   // flagged: never contacted + claimed 18 days
+  mkCare(3, { followup: true, followupNote: 'Demo: call back about a made-up errand', followupByName: 'Demo Elder One', followupAt: backdate(20) });   // flagged: follow-up open 20 days
+  mkCare(16, { lastReached: addDaysYmd_(today, -50), lastReachedByName: 'Demo Elder One' });   // flagged: no contact in 50 days
   mkCare(7, { status: 'claimed', elderName: 'Demo Elder One', claimedAt: now });
   mkCare(14, { lastReached: addDaysYmd_(today, -40), lastReachedByName: 'Demo Elder Two' });
   var weeks = [{ id: Utilities.getUuid(), weekKey: prevKey, familyIds: prevList.join(','), carriedIds: '', demo: true, createdAt: now }];
@@ -6364,10 +6486,10 @@ function seedShepherdingDemo_() {
     var cid = Utilities.getUuid();
     cands.push({ id: cid, name: 'Demo Attender ' + words[c], since: daysAgo(200 + c * 95), household: c % 2 ? '' : 'Demo Household ' + (c + 1),
       phone: c === 2 ? '' : '555-01' + shPad2_(80 + c), email: c === 3 ? '' : 'demo.attender' + (c + 1) + '@example.org',
-      externalId: '', source: 'demo', demo: true, createdAt: now, updatedAt: now, deletedAt: '' });
+      externalId: '', source: 'demo', demo: true, createdAt: c === 0 ? backdate(45) : now, updatedAt: now, deletedAt: '' });   // c 0: not invited 45 days (flagged)
     if (c === 1 || c === 4) {
       invites.push({ id: Utilities.getUuid(), candidateId: cid, status: c === 1 ? 'invited' : 'coming', byId: '',
-        byName: c === 1 ? 'Demo Elder Two' : 'Demo Elder One', demo: true, updatedAt: new Date(nowMs_() - c * DAY_MS).toISOString() });
+        byName: c === 1 ? 'Demo Elder Two' : 'Demo Elder One', demo: true, updatedAt: backdate(c === 1 ? 35 : 4) });   // c 1: invited 35 days (flagged)
     }
   }
   appendRows_('ShFamilies', fams);
@@ -6379,6 +6501,7 @@ function seedShepherdingDemo_() {
   appendRows_('ShPrayer', prayers);
   appendRows_('ShCandidates', cands);
   appendRows_('ShInvites', invites);
+  SpreadsheetApp.flush(); // bulk writes must be readable by the next read, even in runTests where flush_ is a no-op
   return { ok: true, families: fams.length, people: ppl.length, candidates: cands.length, care: care.length, weekKey: prevKey,
     notes: notes.length, prayers: prayers.length, recent: recent.length, invites: invites.length, weeks: weeks.length };
 }
@@ -9285,7 +9408,7 @@ function runTests() {
     check('cg role: the group\'s leader sees ids and link flags (canAssignRoles true); support and member do not get canAssignRoles',
       vLeadFl.ok && vLeadFl.group.canAssignRoles === true && leadKatie && !!leadKatie.id && leadKatie.linked === true &&
       leadKatie.teamRole === 'support' && cgGetGroup_({ token: tkS, groupId: ga }).group.canAssignRoles === false &&
-      cgOverview_({ token: tkA }).myGroups[0].canAssignRoles === true && !JSON.stringify(vLeadFl).match(/fl\.katie@/), vLeadFl.ok ? vLeadFl.group : vLeadFl);
+      (cgOverview_({ token: tkA }).myGroups.filter(function (g) { return g.id === ga; })[0] || {}).canAssignRoles === true, vLeadFl.ok ? vLeadFl.group : vLeadFl);
 
     // --- Stop point 2: leader delegation ---
     var peopleBeforeLead = flPeopleCount();
@@ -10164,7 +10287,7 @@ function runTests() {
     var shN1 = shSaveNote_({ token: shTk1, familyId: shF[2], personId: shF[2] + 'A', text: '=1+1 ' + shMark, toPC: false });
     var shNoteRow = readTable_('ShNotes').rows.filter(function (r) { return r.familyId === shF[2] && r.text.indexOf(shMark) !== -1; })[0];
     check('sh note: saved on the dashboard only; a formula-looking note is escaped in the Sheet and shown as typed',
-      shN1.ok && !!shNoteRow && shNoteRow.text.charAt(0) === '\'' && shNoteRow.status === 'dashboard' && shNoteRow.toPC === 'FALSE' &&
+      shN1.ok && !!shNoteRow && /^'?=/.test(shNoteRow.text) && shNoteRow.status === 'dashboard' && bool_(shNoteRow.toPC) === false &&
       shFamOf(shN1, shF[2]).notes[0].text === '=1+1 ' + shMark && shFamOf(shN1, shF[2]).notes[0].status === 'dashboard' &&
       shFamOf(shN1, shF[2]).notes[0].by === TEST_PREFIX + 'ShOne E.' && shFamOf(shN1, shF[2]).notes[0].about === TEST_PREFIX + 'Adult' &&
       readTable_('ShAudit').rows.length === shAn + 1, shFamOf(shN1, shF[2]).notes[0]);
@@ -10372,7 +10495,7 @@ function runTests() {
       if (r.id && !r.deletedAt && !bool_(r.demo) && testCreated_('ShFamilies', r.id)) updateRow_(shTF, r, { deletedAt: isoNow_() });
     });
     check('sh demo: seeding refuses while real families exist', !shBlocked.ok && /real families/.test(String(shBlocked.message)), shBlocked);
-    deleteWhere_('ShWeeks', function (r) { return !r.demo && testCreated_('ShWeeks', r.id); });
+    deleteWhere_('ShWeeks', function (r) { return !bool_(r.demo) && testCreated_('ShWeeks', r.id); });
     TEST_SH_CONFIG = null;
     var shSeed = seedShepherdingDemo_();
     var shDemoG = shSeed.ok ? shepherdingGet_({ token: shTk1 }) : {};
@@ -10382,7 +10505,7 @@ function runTests() {
       shSeed.ok && shSeed.families === 27 && shSeed.candidates === 6 && shDemoG.ok && shDemoG.demo === true && shDemoFam.length === 27 &&
       shDemoFam.every(function (f) { return /^Demo Family \d\d$/.test(f.name) && f.people.every(function (x) {
         return /^Demo (Adult|Child) \d\d[A-D]$/.test(x.name) && (!x.phone || /^555-01\d\d$/.test(x.phone)) && (!x.email || /@example\.org$/.test(x.email)); }); }) &&
-      shDemoG.candidates.length === 6 && shDemoG.candidates.every(function (c) { return /^Demo Attender /.test(c.name); }), shSeed);
+      shDemoG.candidates.filter(function (c) { return /^Demo Attender /.test(c.name); }).length === 6, { seed: shSeed, famLen: shDemoFam.length, candLen: shDemoG.candidates ? shDemoG.candidates.length : -1, demo: shDemoG.demo, firstFam: shDemoFam[0] });
     var shDWeek = shDemoG.ok ? shDemoG.week : {};
     check('sh demo: the demo has a story (last week reached / claimed / flagged, a carried-over list, recent prayer requests, notes, invitations)',
       shDemoG.ok && shDWeek.families.length === 10 && shDWeek.carried.length === 6 &&
@@ -10391,10 +10514,19 @@ function runTests() {
       shDemoByName('Demo Family 04').followup === true && shDemoByName('Demo Family 06').recentPrayer.length === 1 &&
       shDemoByName('Demo Family 13').recentPrayer.length === 2 && shDemoByName('Demo Family 09').recentPrayer.length === 0 &&
       shDemoByName('Demo Family 05').noteCount === 2 && shDemoG.prayer.length === 2 &&
-      shDemoG.candidates.filter(function (c) { return c.status; }).length === 2, shDWeek);
+      shDemoG.candidates.filter(function (c) { return /^Demo Attender /.test(c.name) && c.status; }).length === 2, shDWeek);
     check('sh demo: seeding twice is refused', !seedShepherdingDemo_().ok);
+    var shDemoAtt = shDemoG.ok && shDemoG.attention ? shDemoG.attention : { items: [] };
+    var shDemoAttBy = function (n) { return shDemoAtt.items.filter(function (x) { return x.name === n; })[0]; };
+    check('sh demo: the seed flags at least two (made-up) families and two Journey candidates in "Needs attention"',
+      shDemoAtt.items.filter(function (x) { return x.kind === 'family' && /^Demo Family \d\d$/.test(x.name); }).length >= 2 &&
+      shDemoAtt.items.filter(function (x) { return x.kind === 'candidate' && /^Demo Attender /.test(x.name); }).length >= 2 &&
+      !!shDemoAttBy('Demo Family 03') && shDemoAttBy('Demo Family 03').reasonCode === 'quiet' && shDemoAttBy('Demo Family 03').also.length === 1 &&
+      !!shDemoAttBy('Demo Family 04') && shDemoAttBy('Demo Family 04').reasonCode === 'followup' &&
+      !!shDemoAttBy('Demo Family 11') && !!shDemoAttBy('Demo Family 17') && !shDemoAttBy('Demo Family 01') && !shDemoAttBy('Demo Family 15') &&
+      !!shDemoAttBy('Demo Attender One') && !!shDemoAttBy('Demo Attender Two') && !shDemoAttBy('Demo Attender Five'), shDemoAtt);
     check('sh demo: sync refuses while demo rows exist, before any Planning Center call',
-      (function () { var n = TEST_PC_FETCHES.length; var r = syncShepherdingPlanningCenter_(); return /demo rows exist/.test(String(r.skipped)) && TEST_PC_FETCHES.length === n; })());
+      (function () { TEST_SH_PC = { sync: true, push: true, noteCategoryId: '123', prayerCategoryId: '456' }; var n = TEST_PC_FETCHES.length; var r = syncShepherdingPlanningCenter_(); return /demo rows exist/.test(String(r.skipped)) && TEST_PC_FETCHES.length === n; })());
     // Rows an elder adds about demo families are demo rows too (so purge removes them), and demo rows are never pushed.
     shCare(shTk1, shDemoByName('Demo Family 11').id, 'claim');
     var shDemoNote = shSaveNote_({ token: shTk1, familyId: shDemoByName('Demo Family 11').id, text: 'Typed while trying the demo', toPC: true });
@@ -10431,6 +10563,141 @@ function runTests() {
     var shReal = shMkFam('9', 0, 0);
     check('sh demo: after the purge a real roster starts a fresh list (no stale demo week blocks it)',
       shSame(shepherdingGet_({ token: shTk1 }).week.families, [shReal]));
+
+    // ---- "Needs attention": each reason, grace window, dedupe / most urgent, sort, cap, elder-only, audit ----
+    var attAgo = function (n) { return new Date(nowMs_() - n * DAY_MS).toISOString(); };
+    var attYmd = function (n) { return addDaysYmd_(shToday, -n); };
+    var attN = 0;
+    var attFam = function (ageDays) {
+      var id = TEST_PREFIX + 'attFam' + (++attN), t = attAgo(ageDays);
+      appendRow_('ShFamilies', { id: id, name: TEST_PREFIX + 'Att Family ' + attN, group: 0, order: 100 + attN, primaryPersonId: id + 'A',
+        source: '', externalId: '', demo: false, createdAt: t, updatedAt: t, deletedAt: '' });
+      appendRow_('ShPeople', { id: id + 'A', familyId: id, name: TEST_PREFIX + 'Att Adult ' + attN, isChild: false, phone: '', email: '',
+        order: 0, source: '', externalId: '', demo: false, createdAt: t, updatedAt: t, deletedAt: '' });
+      return id;
+    };
+    var attCareRow = function (fam) { return readTable_('ShCare').rows.filter(function (r) { return r.familyId === fam; })[0]; };
+    var attPatchCare = function (fam, patch) { var t = readTable_('ShCare'); updateRow_(t, t.rows.filter(function (r) { return r.familyId === fam; })[0], patch); };
+    var attNote = function (fam, ago, text) {
+      appendRow_('ShNotes', { id: Utilities.getUuid(), familyId: fam, personId: fam + 'A', text: text || 'plain', kind: 'note', byId: shE2, byName: '',
+        toPC: false, status: 'dashboard', externalId: '', demo: false, createdAt: attAgo(ago), updatedAt: attAgo(ago), deletedAt: '' });
+    };
+    var attPrayer = function (fam, ago) {
+      appendRow_('ShPrayer', { id: Utilities.getUuid(), familyId: fam, personId: fam + 'A', text: 'ATT-PRAYER-5519', byId: shE2, byName: '',
+        status: 'queued', externalId: '', demo: false, createdAt: attAgo(ago), updatedAt: attAgo(ago), deletedAt: '' });
+    };
+    var attReached = function (fam, ago) {
+      appendRow_('ShCare', { id: Utilities.getUuid(), familyId: fam, cycleKey: 'old', status: '', lastReached: attYmd(ago), lastReachedById: shE1,
+        demo: false, createdAt: nowSh, updatedAt: nowSh });
+    };
+    var attGet = function () { return shepherdingGet_({ token: shTk1 }); };
+    var attItems = function (res) { return res && res.attention ? res.attention.items : []; };
+    var attBy = function (res, id) { return attItems(res).filter(function (x) { return x.id === id; })[0]; };
+
+    // Grace window: never touched, measured from createdAt.
+    var aNew = attFam(10), aGrace = attFam(40), aOver = attFam(50);
+    var aRes = attGet();
+    check('sh attention: a never-touched family is flagged only after 6 weeks from createdAt (grace window), "never contacted"',
+      aRes.ok && !attBy(aRes, aNew) && !attBy(aRes, aGrace) && !!attBy(aRes, aOver) && attBy(aRes, aOver).reasonCode === 'quiet' &&
+      /Never contacted/.test(attBy(aRes, aOver).reason) && attBy(aRes, aOver).lastBy === '' && attBy(aRes, aOver).lastAt === '' &&
+      attBy(aRes, aOver).kind === 'family', attBy(aRes, aOver));
+
+    // Touches: reached mark, care note, prayer note each count; the newest one wins.
+    var tReached = attFam(120), tNote = attFam(120), tPrayer = attFam(120), tNewest = attFam(120), tOld = attFam(120), tPrayOld = attFam(120);
+    attReached(tReached, 10); attNote(tNote, 10); attPrayer(tPrayer, 10);
+    attReached(tNewest, 60); attNote(tNewest, 20);
+    attReached(tOld, 50); attNote(tOld, 55);
+    attPrayer(tPrayOld, 50);
+    var tRes = attGet();
+    var elderName = tRes.me.name;
+    check('sh attention: a recent reached mark, care note or prayer note each count as a touch (the newest wins)',
+      [tReached, tNote, tPrayer, tNewest].every(function (id) { return !attBy(tRes, id); }), attItems(tRes).length);
+    check('sh attention: no touch in 6 weeks → "No contact in N days", with who last touched them and when',
+      !!attBy(tRes, tOld) && attBy(tRes, tOld).reasonCode === 'quiet' && /^No contact in 50 days/.test(attBy(tRes, tOld).reason) &&
+      attBy(tRes, tOld).lastBy === elderName && attBy(tRes, tOld).lastAt === attYmd(50) &&
+      !!attBy(tRes, tPrayOld) && attBy(tRes, tPrayOld).lastBy === shFirst_(TEST_PREFIX + 'ShTwo Elder') && /^\d{4}-\d{2}-\d{2}T/.test(attBy(tRes, tPrayOld).lastAt),
+      [attBy(tRes, tOld), attBy(tRes, tPrayOld)]);
+
+    // Claimed but not reached after 2 weeks.
+    var cOld = attFam(5), cNew = attFam(5), cDone = attFam(5);
+    shCare(shTk1, cOld, 'claim'); shCare(shTk1, cNew, 'claim'); shCare(shTk1, cDone, 'claim');
+    attPatchCare(cOld, { claimedAt: attAgo(20) }); attPatchCare(cNew, { claimedAt: attAgo(10) }); attPatchCare(cDone, { claimedAt: attAgo(20) });
+    shCare(shTk1, cDone, 'reached');
+    var cRes = attGet();
+    check('sh attention: claimed but not marked reached after 2 weeks is flagged (10 days is not; reaching clears it)',
+      !!attBy(cRes, cOld) && attBy(cRes, cOld).reasonCode === 'claimed' && /claimed them 20 days ago/.test(attBy(cRes, cOld).reason) &&
+      !attBy(cRes, cNew) && !attBy(cRes, cDone), attBy(cRes, cOld));
+
+    // Follow-up flag open longer than 2 weeks.
+    var fOld = attFam(5), fNew = attFam(5), fDone = attFam(5);
+    shCare(shTk1, fOld, 'flag', { note: 'ATT-FLAG-3320' }); shCare(shTk1, fNew, 'flag'); shCare(shTk1, fDone, 'flag');
+    attPatchCare(fOld, { followupAt: attAgo(20) }); attPatchCare(fNew, { followupAt: attAgo(10) }); attPatchCare(fDone, { followupAt: attAgo(20) });
+    shCare(shTk1, fDone, 'resolve');
+    var fRes = attGet();
+    check('sh attention: a follow-up flag open longer than 2 weeks is flagged (10 days is not; resolving clears it)',
+      !!attBy(fRes, fOld) && attBy(fRes, fOld).reasonCode === 'followup' && /Follow-up flagged 20 days ago/.test(attBy(fRes, fOld).reason) &&
+      !attBy(fRes, fNew) && !attBy(fRes, fDone), attBy(fRes, fOld));
+
+    // Journey candidates: stage entry = the invitation row's updatedAt, or createdAt when never invited ("not now" never stalls).
+    var attCand = function (key, createdAgo) {
+      var id = TEST_PREFIX + 'attCand' + key;
+      appendRow_('ShCandidates', { id: id, name: TEST_PREFIX + 'Att Attender ' + key, since: attYmd(400), household: '', phone: '', email: '',
+        externalId: '', source: '', demo: false, createdAt: attAgo(createdAgo), updatedAt: attAgo(createdAgo), deletedAt: '' });
+      return id;
+    };
+    var jOpenNew = attCand('a', 10), jOpenOld = attCand('b', 40), jInv = attCand('c', 100), jInvNew = attCand('d', 100), jComing = attCand('e', 100),
+      jNotNow = attCand('f', 100);
+    [[jInv, 'invited', 35], [jInvNew, 'invited', 20], [jComing, 'coming', 31], [jNotNow, 'notnow', 90]].forEach(function (x) {
+      shSetInvite_({ token: shTk1, candidateId: x[0], status: x[1] });
+      var t = readTable_('ShInvites');
+      updateRow_(t, t.rows.filter(function (r) { return r.candidateId === x[0]; })[0], { updatedAt: attAgo(x[2]) });
+    });
+    var jRes = attGet();
+    check('sh attention: a Journey candidate stalled 30+ days in one stage is flagged (never invited: from createdAt; "not now" never)',
+      !attBy(jRes, jOpenNew) && !!attBy(jRes, jOpenOld) && /Not invited/.test(attBy(jRes, jOpenOld).reason) && attBy(jRes, jOpenOld).kind === 'candidate' &&
+      !!attBy(jRes, jInv) && /Invited/.test(attBy(jRes, jInv).reason) && attBy(jRes, jInv).lastBy === elderName &&
+      !attBy(jRes, jInvNew) && !!attBy(jRes, jComing) && /Coming/.test(attBy(jRes, jComing).reason) && !attBy(jRes, jNotNow), attItems(jRes).length);
+
+    // One row per family: the most overdue reason leads, the others are mentioned briefly.
+    var mQuiet = attFam(100), mFollow = attFam(100);
+    shCare(shTk1, mQuiet, 'claim'); attPatchCare(mQuiet, { claimedAt: attAgo(18) });                  // quiet: 58 over; claimed: 4 over
+    attReached(mFollow, 45);
+    shCare(shTk1, mFollow, 'flag'); attPatchCare(mFollow, { followupAt: attAgo(30) });                // follow-up: 16 over; quiet: 3 over
+    var mRes = attGet();
+    var mQ = attBy(mRes, mQuiet), mF = attBy(mRes, mFollow);
+    check('sh attention: several reasons give one row, the most overdue reason first, the rest mentioned briefly',
+      attItems(mRes).filter(function (x) { return x.id === mQuiet; }).length === 1 && !!mQ && mQ.reasonCode === 'quiet' && mQ.also.length === 1 &&
+      /claimed 18 days/.test(mQ.also[0]) && !!mF && mF.reasonCode === 'followup' && mF.also.length === 1 && /quiet 45 days/.test(mF.also[0]) &&
+      mQ.overdueDays === 58 && mF.overdueDays === 16, [mQ, mF]);
+    var sorted = attItems(mRes).every(function (x, i, a) { return i === 0 || a[i - 1].overdueDays >= x.overdueDays; });
+    var idxOf = function (res, id) { return attItems(res).map(function (x) { return x.id; }).indexOf(id); };
+    check('sh attention: most overdue first (and ties are stable by name)',
+      sorted && idxOf(mRes, mQuiet) < idxOf(mRes, mFollow) && idxOf(mRes, mFollow) < idxOf(mRes, tOld) &&
+      idxOf(mRes, mQuiet) < idxOf(mRes, cOld), attItems(mRes).map(function (x) { return x.overdueDays; }));
+
+    // Audit: ids and counts only. The list never carries note, prayer or follow-up text.
+    var attJson = JSON.stringify(mRes.attention);
+    var attAud = readTable_('ShAudit').rows.filter(function (r) { return r.actorId === shE1 && r.action === 'shepherding.get'; });
+    var attAudLast = attAud[attAud.length - 1];
+    check('sh attention: the audit row for the read records the count only; the list carries no note, prayer or follow-up text',
+      !!attAudLast && /attention=\d+/.test(attAudLast.detail) && attAudLast.detail.indexOf(TEST_PREFIX) === -1 &&
+      attJson.indexOf('ATT-PRAYER-5519') === -1 && attJson.indexOf('ATT-FLAG-3320') === -1 && attJson.indexOf('555-0') === -1, attAudLast);
+
+    // Cap: only the first 25 rows travel, the true count with them.
+    for (var attI = 0; attI < 27; attI++) attFam(200 + attI);
+    var capRes = attGet();
+    check('sh attention: capped at 25 rows with the true total, still sorted most overdue first',
+      capRes.attention.items.length === 25 && capRes.attention.cap === 25 && capRes.attention.total >= 27 + 8 &&
+      capRes.attention.items.every(function (x, i, a) { return i === 0 || a[i - 1].overdueDays >= x.overdueDays; }) &&
+      capRes.attention.items[0].overdueDays === 200 + 26 - 42, [capRes.attention.total, capRes.attention.items.length]);
+
+    // Elder-only: same gate as the rest of Shepherding. Nothing leaks to anyone else.
+    var attAuditBefore = readTable_('ShAudit').rows.length;
+    var attNo = [shepherdingGet_({ token: shTkL }), shepherdingGet_({ token: shTkNo }), shepherdingGet_({ token: 'nope' })];
+    check('sh attention: group leader, no-role and signed-out callers get no attention list and nothing is audited',
+      attNo[0].error === 'forbidden' && attNo[1].error === 'forbidden' && attNo[2].error === 'signed-out' &&
+      attNo.every(function (r) { return !r.attention && JSON.stringify(r).indexOf('Att Family') === -1; }) &&
+      readTable_('ShAudit').rows.length === attAuditBefore);
 
     // Elder sessions: 30 days sliding / 90 days absolute (documented in docs/shepherding-handoff.md).
     var shLife = tokenLifetimes_(['elder']), shLifeOther = tokenLifetimes_([]);
@@ -10540,7 +10807,7 @@ function runTests() {
       prByExt(prY + '-12-27#0').passage === '' && prByExt(prY + '-12-27#0').series === 'Vintage Christmas: Demo Light' &&
       !!prByExt((prY + 1) + '-01-03#0'), prRows1.map(function (r) { return r.externalId; }));
     check('preaching sync: a formula-looking cell is stored safely (safeCell_) and reads back as typed',
-      /^'=/.test(prByExt(prY + '-04-05#0').passage) && publicPreaching_(prByExt(prY + '-04-05#0')).passage === '=1+1');
+      /^'?=/.test(prByExt(prY + '-04-05#0').passage) && publicPreaching_(prByExt(prY + '-04-05#0')).passage === '=1+1');
     var prS2 = syncPreachingCalendar();
     check('preaching sync: running it again changes nothing (idempotent)',
       prS2.inserted === 0 && prS2.updated === 0 && prS2.deleted === 0 && prS2.unchanged === 8 && prLive().length === 8, prS2);

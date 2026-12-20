@@ -827,6 +827,14 @@ font-family:var(--sh-head)}
 .sh-empty{background:var(--sh-surface);border:1px dashed var(--sh-line);border-radius:var(--sh-r);padding:26px;color:var(--sh-muted);text-align:center;font-family:var(--sh-serif);font-size:.88rem}
 .sh-status{margin:20px 16px 0}
 .sh-h3{font:600 .72rem var(--sh-head);letter-spacing:.18em;text-transform:uppercase;color:var(--sh-muted);margin:10px 0 0}
+.sh-att{display:grid;gap:10px}
+.sh-att-count{display:inline-block;margin-left:8px;min-width:20px;padding:1px 7px;border-radius:99px;background:var(--sh-follow-soft);color:var(--sh-follow);font:600 .7rem var(--sh-head);letter-spacing:0;text-align:center}
+.sh-att-row{display:grid;gap:3px;width:100%;min-height:44px;text-align:left;cursor:pointer;background:var(--sh-surface);color:var(--sh-text);border:0;border-left:4px solid var(--sh-follow);border-radius:var(--sh-r);box-shadow:var(--sh-shadow);padding:12px 16px;font:inherit}
+.sh-att-row[data-kind="candidate"]{border-left-color:var(--sh-claimed)}
+.sh-att-name{font:600 .95rem var(--sh-head)}
+.sh-att-reason{font:400 .86rem/1.4 var(--sh-serif)}
+.sh-att-also,.sh-att-last{font:300 .78rem/1.4 var(--sh-serif);color:var(--sh-muted)}
+.sh-att-row:focus-visible{outline:2px solid var(--sh-accent);outline-offset:2px}
 .sh-pr{background:var(--sh-surface);border-radius:var(--sh-r);box-shadow:var(--sh-shadow);padding:14px 18px;display:grid;gap:6px}
 .sh-pr p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:300 .9rem/1.6 var(--sh-serif);color:var(--sh-text)}
 .sh-pname{font:600 1rem var(--sh-head);color:var(--sh-fg)}

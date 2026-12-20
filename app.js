@@ -1966,6 +1966,31 @@
     return p ? firstName(p.name) : (name || (id ? "someone" : ""));
   }
 
+  /**
+   * "Needs attention" fixture (the server computes the real one from timestamps). Same made-up story as the demo seed:
+   * four families and two Journey candidates, most overdue first. ?mock=1&att=empty shows the empty state.
+   */
+  function mockShAttention(db) {
+    if (params.get("att") === "empty") return { total: 0, cap: 25, items: [] };
+    const f = function (i) { return db.fams[i]; };
+    const items = [
+      { kind: "family", id: f(2).id, name: f(2).name, reasonCode: "quiet", overdueDays: 18, reason: "Never contacted since they joined the list (60 days)",
+        also: ["claimed 18 days, not reached"], lastBy: "", lastAt: "" },
+      { kind: "family", id: f(10).id, name: f(10).name, reasonCode: "quiet", overdueDays: 18, reason: "Never contacted since they joined the list (60 days)",
+        also: [], lastBy: "", lastAt: "" },
+      { kind: "family", id: f(3).id, name: f(3).name, reasonCode: "followup", overdueDays: 6, reason: "Follow-up flagged 20 days ago and still open",
+        also: [], lastBy: "Demo Elder One", lastAt: mockIso(1) },
+      { kind: "family", id: f(16).id, name: f(16).name, reasonCode: "quiet", overdueDays: 8, reason: "No contact in 50 days",
+        also: [], lastBy: "Demo Elder One", lastAt: addDaysYmd(db.today, -50) },
+      { kind: "candidate", id: db.cands[1].id, name: db.cands[1].name, reasonCode: "stalled", overdueDays: 5, reason: "Journey Class: “Invited” for 35 days",
+        also: [], lastBy: "Demo Elder Two", lastAt: mockIso(35) },
+      { kind: "candidate", id: db.cands[0].id, name: db.cands[0].name, reasonCode: "stalled", overdueDays: 15, reason: "Journey Class: “Not invited” for 45 days",
+        also: [], lastBy: "", lastAt: "" }
+    ];
+    items.sort(function (a, b) { return b.overdueDays - a.overdueDays; });
+    return { total: items.length, cap: 25, items: items };
+  }
+
   function mockShBundle(me, ctx) {
     const db = mockShDb;
     const wk = db.weeks[ctx.sun];
@@ -2009,7 +2034,8 @@
         const iv = db.invites[c.id] || {};
         return { id: c.id, name: c.name, since: c.since, household: c.household, phone: c.phone, email: c.email, status: iv.status || "",
           by: iv.status ? mockShWho(iv.byId, iv.byName) : "", updatedAt: iv.status ? iv.updatedAt : "" };
-      }).sort(function (a, b) { return a.since < b.since ? -1 : 1; }) };
+      }).sort(function (a, b) { return a.since < b.since ? -1 : 1; }),
+      attention: mockShAttention(db) };
   }
 
   /** Shepherding actions (elder personas only, like the server). &fail=care makes shSetCare answer busy (to see the error toast). */
@@ -8299,8 +8325,52 @@
     return [sum, list];
   }
 
+  /** "Needs attention": families and Journey candidates the team is losing track of (computed on the server, newest bundle). */
+  function shAttentionBlock(d) {
+    const a = d.attention || { total: 0, items: [] };
+    const box = el("section", "sh-att");
+    box.setAttribute("aria-label", "Needs attention");
+    const head = el("h3", "sh-h3", "Needs attention");
+    if (a.total) head.appendChild(el("span", "sh-att-count", String(a.total)));
+    box.appendChild(head);
+    if (!a.items.length) {
+      box.appendChild(shEmptyBox("Nobody is drifting. Every family has been touched recently."));
+      return box;
+    }
+    box.appendChild(el("div", "sh-note", a.total > a.items.length
+      ? "Showing the " + a.items.length + " most overdue of " + a.total + "."
+      : "Most overdue first."));
+    const list = el("div", "sh-list");
+    a.items.forEach(function (it) {
+      const row = el("button", "sh-att-row");
+      row.type = "button";
+      row.dataset.kind = it.kind;
+      row.appendChild(el("span", "sh-att-name", it.name));
+      row.appendChild(el("span", "sh-att-reason", it.reason));
+      if (it.also && it.also.length) row.appendChild(el("span", "sh-att-also", "Also: " + it.also.join(", ")));
+      row.appendChild(el("span", "sh-att-last", it.lastBy
+        ? "Last touched by " + it.lastBy + (shFmt(it.lastAt) ? " · " + shFmt(it.lastAt) : "")
+        : (it.kind === "candidate" ? "Nobody has followed up yet" : "Nobody has touched them yet")));
+      row.addEventListener("click", function () {
+        if (it.kind === "candidate") { setHash("shepherding/class"); shRender(); return; }
+        // Same card as everywhere else: open the family on All families (search narrowed to the name).
+        state.shQ = it.name;
+        state.shAllFilter = "all";
+        state.shOpen[it.id] = true;
+        setHash("shepherding/all");
+        shRender();
+        const card = document.querySelector("#shBody details.sh-fam[open]");
+        if (card && card.scrollIntoView) card.scrollIntoView({ block: "center" });
+      });
+      list.appendChild(row);
+    });
+    box.appendChild(list);
+    return box;
+  }
+
   function shFollowPane(d) {
     const out = [];
+    out.push(shAttentionBlock(d));
     out.push(el("h3", "sh-h3", "Needs follow-up"));
     const fl = el("div", "sh-list");
     const flagged = d.families.filter(function (f) { return f.followup; });
