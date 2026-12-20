@@ -8267,6 +8267,120 @@
 
   function shEmptyBox(text) { return el("div", "sh-empty", text); }
 
+  /** "Dec 20 – 26" or "Dec 27 – Jan 2" (plain days, formatted in UTC so the phone's timezone never shifts them). */
+  function shWeekRange(startYmd, endYmd) {
+    if (!YMD_RE.test(String(startYmd || "")) || !YMD_RE.test(String(endYmd || ""))) return "";
+    const fmt = function (ymd, o) { return new Date(ymd + "T00:00:00Z").toLocaleDateString(undefined, Object.assign({ timeZone: "UTC" }, o)); };
+    const md = { month: "short", day: "numeric" };
+    const sameYear = startYmd.slice(0, 4) === endYmd.slice(0, 4);
+    if (sameYear && startYmd.slice(5, 7) === endYmd.slice(5, 7)) return fmt(startYmd, md) + " – " + fmt(endYmd, { day: "numeric" });
+    if (sameYear) return fmt(startYmd, md) + " – " + fmt(endYmd, md);
+    const mdy = { month: "short", day: "numeric", year: "numeric" };
+    return fmt(startYmd, mdy) + " – " + fmt(endYmd, mdy);
+  }
+
+  /** Progress ring (SVG, no library). */
+  function shRing(pct, label) {
+    const R = 44, C = 2 * Math.PI * R;
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", "sh-ring");
+    svg.setAttribute("viewBox", "0 0 100 100");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", label);
+    const mk = function (cls) {
+      const c = document.createElementNS(SVG_NS, "circle");
+      c.setAttribute("class", cls);
+      c.setAttribute("cx", "50");
+      c.setAttribute("cy", "50");
+      c.setAttribute("r", String(R));
+      c.setAttribute("fill", "none");
+      svg.appendChild(c);
+      return c;
+    };
+    mk("sh-ring-track");
+    const bar = mk("sh-ring-bar");
+    bar.setAttribute("transform", "rotate(-90 50 50)");
+    bar.setAttribute("stroke-dasharray", (C * pct / 100).toFixed(2) + " " + C.toFixed(2));
+    return svg;
+  }
+
+  /** Dashboard header of the This week tab: title, week range, progress card with day strip, "Who's reaching out". */
+  function shWeekHeader(d, n) {
+    const wrap = el("div", "sh-dash");
+    wrap.appendChild(el("h2", "sh-dash-title", "This week"));
+    const row = el("div", "sh-dash-row");
+    row.appendChild(el("span", "sh-dash-range", shWeekRange(d.week.key, d.week.end)));
+    row.appendChild(el("span", "sh-dash-sub", "New list Sunday" + (n.nCo ? " · " + n.nCo + " carried over" : "")));
+    wrap.appendChild(row);
+
+    const card = el("section", "sh-dcard");
+    card.setAttribute("aria-label", "Families to pray for and reach this week");
+    const taken = n.claimed + n.reached;
+    const pctClaimed = n.total ? Math.round(100 * taken / n.total) : 0;
+    const head = el("div", "sh-dcard-head");
+    const left = el("div", "sh-dcard-left");
+    left.appendChild(el("div", "sh-dcard-label", "Families to pray for and reach"));
+    const big = el("div", "sh-dcard-big");
+    big.appendChild(el("b", "", String(n.reached)));
+    big.appendChild(el("span", "", " / " + n.total));
+    left.appendChild(big);
+    left.appendChild(el("div", "sh-dcard-label", "reached so far"));
+    head.appendChild(left);
+    const ringBox = el("div", "sh-ringbox");
+    ringBox.appendChild(shRing(pctClaimed, pctClaimed + " percent claimed: " + taken + " of " + n.total + " families"));
+    const mid = el("div", "sh-ring-text");
+    mid.setAttribute("aria-hidden", "true");
+    mid.appendChild(el("b", "", pctClaimed + "%"));
+    mid.appendChild(el("span", "", "claimed"));
+    ringBox.appendChild(mid);
+    head.appendChild(ringBox);
+    card.appendChild(head);
+
+    const tiles = el("div", "sh-tiles");
+    [["r", n.reached, "Reached"], ["c", n.claimed, "Claimed"], ["o", n.open, "Open"]].forEach(function (t) {
+      const tile = el("div", "sh-tile");
+      tile.appendChild(el("b", "", String(t[1])));
+      const lab = el("span", "sh-tile-label");
+      lab.appendChild(el("span", "sh-dot " + t[0]));
+      lab.appendChild(document.createTextNode(t[2]));
+      tile.appendChild(lab);
+      tiles.appendChild(tile);
+    });
+    card.appendChild(tiles);
+    if (d.week.lateWeek && n.open) card.appendChild(el("p", "sh-dcard-late", "Unclaimed families carry over to next week."));
+
+    const today = localYmd();
+    const strip = el("ol", "sh-days");
+    strip.setAttribute("aria-label", "Days of this week");
+    for (let i = 0; i < 7; i++) {
+      const ymd = addDaysYmd(d.week.key, i);
+      const dt = new Date(ymd + "T00:00:00Z");
+      const li = el("li", "sh-day" + (ymd === today ? " today" : ""));
+      if (ymd === today) li.setAttribute("aria-current", "date");
+      li.appendChild(el("span", "", "SMTWTFS".charAt(dt.getUTCDay())));
+      li.appendChild(el("b", "", String(dt.getUTCDate())));
+      strip.appendChild(li);
+    }
+    card.appendChild(strip);
+    wrap.appendChild(card);
+
+    const who = el("section", "sh-who");
+    who.setAttribute("aria-label", "Who’s reaching out");
+    who.appendChild(el("h3", "sh-who-h", "Who’s reaching out"));
+    const grid = el("ul", "sh-who-grid");
+    Object.keys(n.per).forEach(function (name) {
+      const first = firstName(name) || name;
+      const li = el("li", "sh-who-item");
+      li.appendChild(el("span", "sh-who-av", first.charAt(0).toUpperCase()));
+      li.appendChild(el("span", "sh-who-name", first));
+      li.appendChild(el("b", "sh-who-n", String(n.per[name])));
+      grid.appendChild(li);
+    });
+    who.appendChild(grid);
+    wrap.appendChild(who);
+    return wrap;
+  }
+
   function shWeekPane(d) {
     const byId = {};
     d.families.forEach(function (f) { byId[f.id] = f; });
@@ -8280,49 +8394,17 @@
     const per = {};
     d.elders.forEach(function (e) { per[e.name] = 0; });
     fs.forEach(function (f) { if (f.elder) per[f.elder] = (per[f.elder] || 0) + 1; });
-    const pct = function (x) { return fs.length ? (100 * x / fs.length) : 0; };
     const rank = { "": 0, claimed: 1, reached: 2 };
     const sorted = fs.slice().sort(function (a, b) {
       return (rank[a.status] - rank[b.status]) || ((co[b.id] ? 1 : 0) - (co[a.id] ? 1 : 0)) || a.name.localeCompare(b.name);
     });
 
-    const sum = el("div", "sh-summary");
-    const top = el("div");
-    top.appendChild(el("div", "sh-eyebrow", "This week · through " + shFmt(d.week.end) + " · new list Sunday" + (nCo ? " · " + nCo + " carried over" : "")));
-    top.appendChild(el("h2", "sh-h2", fs.length + " families to pray for and reach this week"));
-    sum.appendChild(top);
-    const meter = el("div", "sh-meter");
-    meter.setAttribute("aria-hidden", "true");
-    const mr = el("i", "r"), mc = el("i", "c");
-    mr.style.width = pct(reached) + "%";
-    mc.style.width = pct(claimed) + "%";
-    meter.appendChild(mr);
-    meter.appendChild(mc);
-    sum.appendChild(meter);
-    const stats = el("div", "sh-stats");
-    const stat = function (dotCls, text) {
-      const s = el("span");
-      s.appendChild(el("span", "sh-dot " + dotCls));
-      s.appendChild(document.createTextNode(text));
-      return s;
-    };
-    stats.appendChild(stat("r", reached + " reached"));
-    stats.appendChild(stat("c", claimed + " claimed"));
-    const openStat = stat("o", open + " still open");
-    if (d.week.lateWeek && open) {
-      openStat.appendChild(document.createTextNode(" · "));
-      openStat.appendChild(el("b", "sh-late", "unclaimed families carry over to next week"));
-    }
-    stats.appendChild(openStat);
-    sum.appendChild(stats);
-    const elders = el("div", "sh-elders");
-    Object.keys(per).forEach(function (name) { elders.appendChild(shChip(per[name] ? "claimed" : "", name + " " + per[name])); });
-    sum.appendChild(elders);
+    const header = shWeekHeader(d, { total: fs.length, reached: reached, claimed: claimed, open: open, nCo: nCo, per: per });
 
     const list = el("div", "sh-list");
     if (!sorted.length) list.appendChild(shEmptyBox("No member families on this week’s list."));
     sorted.forEach(function (f) { list.appendChild(shFamCard(f, { week: true, carried: !!co[f.id] })); });
-    return [sum, list];
+    return [header, list];
   }
 
   /** "Needs attention": families and Journey candidates the team is losing track of (computed on the server, newest bundle). */

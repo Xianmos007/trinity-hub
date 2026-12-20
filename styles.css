@@ -881,3 +881,44 @@ font-family:var(--sh-head)}
 #viewPreaching .pr-earlier .card{box-shadow:none;padding:0 0 0 0;background:transparent}
 #viewPreaching .pr-note{margin-top:16px;padding:0 4px}
 @media (prefers-contrast:more){#viewPreaching .pr-row{border-bottom-color:var(--muted)}#viewPreaching .pr-v.none{color:#fff}}
+
+/* Shepherding This week dashboard header (Dec 20, 2026; docs/dashboard-header-handoff.md). Same palette variables as above; no new fonts (condensed system stack). */
+.sh-dash{display:grid;gap:14px;min-width:0}
+.sh-dash-title{margin:0;font:700 2.6rem/1 "Arial Narrow","Helvetica Neue",Arial,sans-serif;font-stretch:condensed;text-transform:uppercase;letter-spacing:.01em;color:var(--sh-fg)}
+.sh-dash-row{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 12px;margin-top:-6px}
+.sh-dash-range{font:400 1.15rem/1.3 var(--sh-head);color:var(--sh-muted)}
+.sh-dash-sub{font:400 .85rem/1.3 var(--sh-head);color:var(--sh-muted)}
+.sh-dcard{display:grid;gap:18px;background:var(--sh-brand);color:#fff;border-radius:28px;padding:22px 20px;box-shadow:var(--sh-shadow);min-width:0}
+.sh-dcard-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.sh-dcard-left{min-width:0}
+.sh-dcard-label{font:400 .95rem/1.4 var(--sh-head);color:rgba(255,255,255,.78)}
+.sh-dcard-big{display:flex;align-items:baseline;gap:2px;font-variant-numeric:tabular-nums}
+.sh-dcard-big b{font:700 3.6rem/1.05 "Arial Narrow","Helvetica Neue",Arial,sans-serif;font-stretch:condensed}
+.sh-dcard-big span{font:400 1.5rem var(--sh-head);color:rgba(255,255,255,.7)}
+.sh-ringbox{position:relative;flex:none;width:104px;height:104px}
+.sh-ring{display:block;width:100%;height:100%}
+.sh-ring-track{stroke:rgba(255,255,255,.18);stroke-width:9}
+.sh-ring-bar{stroke:#9fd8bd;stroke-width:9}
+.sh-ring-text{position:absolute;inset:0;display:grid;place-content:center;text-align:center;line-height:1.15}
+.sh-ring-text b{font:700 1.5rem/1.1 "Arial Narrow","Helvetica Neue",Arial,sans-serif;font-stretch:condensed}
+.sh-ring-text span{font-size:.72rem;color:rgba(255,255,255,.78)}
+.sh-tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.sh-tile{display:grid;gap:4px;background:rgba(255,255,255,.1);border-radius:18px;padding:12px 12px 10px;min-width:0}
+.sh-tile b{font:700 2rem/1 "Arial Narrow","Helvetica Neue",Arial,sans-serif;font-stretch:condensed;font-variant-numeric:tabular-nums}
+.sh-tile-label{font-size:.82rem;color:rgba(255,255,255,.85);white-space:nowrap}
+.sh-dcard .sh-dot.r{background:#79cf98}.sh-dcard .sh-dot.c{background:#e5b65c}.sh-dcard .sh-dot.o{background:#aab4af}
+.sh-dcard-late{margin:-6px 0 0;font-size:.8rem;color:#ffc9c3}
+.sh-days{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:2px}
+.sh-day{display:grid;justify-items:center;gap:2px;padding:8px 0;border-radius:16px;font-variant-numeric:tabular-nums}
+.sh-day span{font-size:.8rem;color:rgba(255,255,255,.72)}
+.sh-day b{font:700 1.2rem/1.1 "Arial Narrow","Helvetica Neue",Arial,sans-serif;font-stretch:condensed}
+.sh-day.today{background:#101a18}
+.sh-day.today span{color:#fff}
+.sh-who{background:var(--sh-surface);border:1px solid var(--sh-line);border-radius:28px;padding:18px 18px 12px;box-shadow:var(--sh-shadow)}
+.sh-who-h{margin:0 0 8px;font:700 1.1rem/1.3 var(--sh-head);color:var(--sh-fg)}
+.sh-who-grid{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 12px}
+.sh-who-item{display:flex;align-items:center;gap:10px;min-height:48px;min-width:0}
+.sh-who-av{flex:none;width:40px;height:40px;border-radius:50%;display:grid;place-items:center;background:var(--sh-sunk);color:var(--sh-muted);font:600 1rem var(--sh-head)}
+.sh-who-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--sh-fg);font-size:1rem}
+.sh-who-n{font:700 1.1rem "Arial Narrow","Helvetica Neue",Arial,sans-serif;font-stretch:condensed;color:var(--sh-fg);font-variant-numeric:tabular-nums}
+@media (prefers-contrast:more){.sh-dcard,.sh-who{box-shadow:0 0 0 1px var(--sh-line)}.sh-dcard-label,.sh-day span,.sh-tile-label,.sh-ring-text span{color:#fff}}
