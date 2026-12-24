@@ -224,7 +224,7 @@ Match docs/design-reference/ (7 screens) and reuse classes/tokens from docs/refe
 - brand #1d4a3f, accent #2c7a5f, sage #d6eadf, sage2 #e9f3ee, on-brand #d7e6df, mint #9fd8bd
 - amber-bg #f6e7c4, amber #6b4600, amber-label #7d5200, grey-bg #e5e8e6, grey #4a5450
 - Radii 28 / 22 / 16 / 12, pill buttons 999px, shadows, dark mode, reduced motion, and high contrast exactly as in docs/reference-styles.css.
-- Fonts: Source Serif 4 (600) headings, DM Sans body. Touch targets >= 44px. Real `<button>`, `<a>`, `<label>`.
+- Fonts: the device's system font (since Dec 24, 2026; before that Source Serif 4 and DM Sans). Touch targets >= 44px. Real `<button>`, `<a>`, `<label>`.
 
 ---
 

@@ -1478,7 +1478,7 @@ Community Groups routes need the `community_groups` area; `#groups-admin` and `#
 
 Journey Class (Dec 11): `#journey/{tab}`, tab = `invite` | `dashboard` (default) | `schedule` | `attendance` | `students`
 | `interviews` | `childcare`; needs the `journey_class` area (else `#home`). The hub's own bottom tab bar stays (Home lit).
-Each tab is the brand hero card (eyebrow, serif headline with one mint word, lede), the sideways-scrolling tab pills, then
+Each tab is the brand hero card (headline with one mint word, lede), the sideways-scrolling tab pills, then
 list cards. Headlines: Invite "Invite them *in.*", Dashboard "Where the class *stands.*", Schedule "Week by *week.*",
 Attendance = the week's chapter title (eyebrow "Ch. 3 & 4 · Week 3 · date"), Students "Who’s in the *room.*", Interviews
 "Almost *home.*", Childcare "Little ones, *loved.*". Attendance and Childcare › Kids in use big round toggles that flip at

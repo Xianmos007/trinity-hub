@@ -4,13 +4,13 @@
      intercepts any cross-origin request (script.google.com, script.googleusercontent.com, ...): those go straight to
      the network as if there were no service worker.
    - Shell files are cache-first, so a deploy reaches phones only when CACHE changes. On every front-end deploy
-     (index.html, styles.css, app.js, config.js, manifest, icons, fonts) bump the version number below.
+     (index.html, styles.css, app.js, config.js, manifest, icons) bump the version number below.
    - Opening the app (index.html or the scope root, with any ?query) is served from the cached index.html, so the app
      still opens offline; the data screens then show the offline banner.
    - On activate, every older trinity_hub_shell_* cache is deleted. */
 "use strict";
 
-const CACHE = "trinity_hub_shell_v12"; // v12: UI cleanup (Dec 24); v11: Shepherding This week dashboard header (Dec 20); v10: Shepherding "Needs attention" list (Dec 20); v9: Preaching calendar area (elders only, read-only; Dec 19); v8: Shepherding styles + docs pass (Dec 19; v7 was the same area without its stylesheet, never deployed); v7: Shepherding area (elders only, demo data); v6: Community Groups people linking + roles from the family list (Dec 16); v5: Journey Class area; v4: security batch 1 (Me › Your devices, read-only group view, https links); v3: Community Groups tab bar + old-app look (Dec 11); v2: Part 2 front end
+const CACHE = "trinity_hub_shell_v12"; // v12: UI cleanup, system fonts (Dec 24); v11: Shepherding This week dashboard header (Dec 20); v10: Shepherding "Needs attention" list (Dec 20); v9: Preaching calendar area (elders only, read-only; Dec 19); v8: Shepherding styles + docs pass (Dec 19; v7 was the same area without its stylesheet, never deployed); v7: Shepherding area (elders only, demo data); v6: Community Groups people linking + roles from the family list (Dec 16); v5: Journey Class area; v4: security batch 1 (Me › Your devices, read-only group view, https links); v3: Community Groups tab bar + old-app look (Dec 11); v2: Part 2 front end
 const CACHE_PREFIX = "trinity_hub_shell_";
 
 // Needed for the app to open at all: install fails (and the old worker stays) if one of these can't be fetched.
@@ -20,12 +20,7 @@ const EXTRA = [
   "./icons/apple-touch-icon.png",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
-  "./icons/icon-maskable-512.png",
-  "./fonts/dm-sans-latin-400.woff2",
-  "./fonts/dm-sans-latin-500.woff2",
-  "./fonts/dm-sans-latin-600.woff2",
-  "./fonts/dm-sans-latin-700.woff2",
-  "./fonts/source-serif-4-latin-600.woff2"
+  "./icons/icon-maskable-512.png"
 ];
 
 const SCOPE = self.registration.scope; // e.g. https://xianmos007.github.io/trinity-hub/

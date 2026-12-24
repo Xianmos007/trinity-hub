@@ -1,5 +1,7 @@
 # Step 4 stop point: Polish (PWA, offline, dark mode, empty states, 390 px)
 
+> **Update, Dec 24, 2026:** the hub now uses each device's system font. `fonts/` and `tools/fetch_fonts.py` are gone, so skip the font steps below.
+
 Built from spec Part 8 Step 4 and the CLAUDE.md Step 4 font rule. The API contract, the screens and how they behave are
 unchanged. `gas/Code.gs` was **not touched**.
 

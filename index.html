@@ -57,7 +57,6 @@
     <!-- Sign-in -->
     <section id="viewSignIn" class="stack" hidden>
       <div class="card welcome-card">
-        <p class="eyebrow">Trinity · Team Hub</p>
         <h1>One sign-in for <em>every team</em></h1>
         <p class="lede muted">Sign in once on this phone. You’ll see the areas for your role.</p>
       </div>
@@ -127,7 +126,6 @@
         <h1 class="home-hello">Welcome, <em id="homeFirst"></em></h1>
 
         <div class="card brand week" id="weekCard">
-          <p class="eyebrow">This week</p>
           <p class="week-line" id="weekLine"></p>
           <div class="week-tasks" id="weekTasks" hidden></div>
           <a class="week-proj" id="weekProject" href="#projects">
@@ -180,10 +178,9 @@
       <div class="stack" id="projDetail" hidden>
         <div class="card brand proj-head" id="projHead">
           <div class="row between ph-top">
-            <p class="eyebrow" id="phEyebrow"></p>
+            <h2 id="phTitle"></h2>
             <button class="btn on-brand sm" type="button" id="phEdit" hidden><span class="btn-label">Edit</span></button>
           </div>
-          <h2 id="phTitle"></h2>
           <p class="ph-sub" id="phSub"></p>
           <p class="ph-notes" id="phNotes" hidden></p>
           <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" id="phBarWrap"><i id="phBar"></i></div>
@@ -342,10 +339,8 @@
     <!-- Community Groups Home (the old app's Home). Route: #groups -->
     <section id="viewGroups" class="stack cg" hidden>
       <div class="titlebar">
-        <a class="cg-exit" href="#home" aria-label="Back to Trinity Hub">
-          <span class="icon-btn" aria-hidden="true"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></span>
-          <span class="eyebrow">Trinity Hub</span>
-        </a>
+        <a class="icon-btn" href="#home" aria-label="Back to Trinity Hub"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
+        <h2>Community Groups</h2>
       </div>
       <div class="stack" id="cgOvSkel" aria-busy="true" aria-label="Loading Community Groups">
         <div class="card skel-card"><span class="skel w40"></span><span class="skel h32 w80"></span><span class="skel w60"></span></div>
@@ -368,7 +363,7 @@
     </section>
 
     <!-- One group. Routes: #group/{id}, and #mygroup (the My group tab; resolves to the caller's own group, never someone
-         else's). Eyebrow: "My group" (member) or "Admin view" (elder, not a member). -->
+         else's). -->
     <section id="viewGroup" class="stack cg" hidden>
       <div class="titlebar">
         <a class="icon-btn" href="#groups" id="cgGrBack" aria-label="Back to Community Groups"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back"/></svg></a>
@@ -382,10 +377,9 @@
       <div class="stack" id="cgGrBody" hidden>
         <div class="card brand cg-grhead">
           <div class="row between ph-top">
-            <p class="eyebrow" id="cgGrEyebrow"></p>
+            <h2 id="cgGrName"></h2>
             <button class="btn white sm" type="button" id="cgGrEdit" hidden><span class="btn-label">Edit</span></button>
           </div>
-          <h2 id="cgGrName"></h2>
           <p class="ph-sub" id="cgGrSub"></p>
           <div class="cg-team" id="cgGrTeam"></div>
           <p class="week-sub" id="cgGrCounts"></p>

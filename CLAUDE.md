@@ -30,7 +30,7 @@ GitHub Pages publishes the whole branch, docs/ included: never add scripts, endp
 - Sign-in: requestCode writes Codes rows only for active people (unknown emails use the CacheService counters); keep the per-email (60 s / 3 per hour / 10 per day) and global (60 per 10 min) limits and the identical generic reply. Elder devices last 30 days sliding / 90 absolute.
 - updateRow_ writes a row in one setValues call; keep every value going through safeCell_.
 - Any new Apps Script service must also be added to the explicit oauthScopes in the project manifest (appsscript.json), or it will fail with an authorization error.
-- Step 4 only (added by Ron at Cristian's app checklist): self-host Source Serif 4 and DM Sans font files in the repo instead of loading them from Google Fonts at runtime.
+- Fonts (Cristian's pick, Dec 24, 2026): the system font on each device, set by --sans and --quote in styles.css. No font files in the repo and none loaded at runtime. This replaces the Step 4 rule to self-host Source Serif 4 and DM Sans. The look on main since cache v12 (plain headings, no repeated small labels, Shepherding in the hub's style with shorter tab names) is approved by Cristian and wins over docs/design-reference/ and docs/reference-styles.css.
 
 ## Stop-Point Handoff (Required at End of Each Step)
 End every stop point with:

@@ -2854,7 +2854,7 @@
     let line;
     if (!due && !waiting) line = "Nothing due this week";
     else {
-      line = (due ? plural(due, "task due", "tasks due") : "Nothing due") + ", " +
+      line = (due ? plural(due, "task due", "tasks due") : "Nothing due") + " this week, " +
         (waiting ? waiting + " waiting on others" : "nothing waiting");
     }
     $("weekLine").textContent = line;
@@ -4325,16 +4325,12 @@
     const today = projToday();
     const archived = p.status === "archived";
     $("projTitle").textContent = p.title;
-    let eb = "Project";
-    if (p.status === "done") eb += " · done";
-    else if (archived) eb += " · archived";
-    if (p.dueDate) eb += " · due " + fmtDay(p.dueDate);
-    $("phEyebrow").textContent = eb;
     $("phTitle").textContent = p.title;
     const people = Array.isArray(p.people) ? p.people.length : 0;
     const mine = !!(state.me && p.ownerId === state.me.id);
-    $("phSub").textContent = (mine ? "You own this" : "Owner " + personName(p.ownerId, p.ownerName, p.ownerActive)) +
-      " · " + plural(people, "person", "people");
+    $("phSub").textContent = [p.status === "done" ? "Done" : archived ? "Archived" : "", p.dueDate ? "Due " + fmtDay(p.dueDate) : "",
+      mine ? "You own this" : "Owner " + personName(p.ownerId, p.ownerName, p.ownerActive),
+      plural(people, "person", "people")].filter(Boolean).join(" · ");
     $("phNotes").textContent = p.notes || "";
     $("phNotes").hidden = !p.notes;
     setBar($("phBarWrap"), $("phBar"), p.progress, "Progress: " + p.title);
@@ -4953,7 +4949,6 @@
     return parts.length ? parts.join(" · ") : "No one added yet";
   }
 
-  function cgRoleLine(role) { return role && role !== "member" ? " · " + (CG_ROLE_LABELS[role] || "") : ""; }
 
   /** Team badge next to a church-list name (server sends teamRole only for a linked, active, live team member). */
   function cgRoleBadge(role) {
@@ -5079,7 +5074,7 @@
     els.forEach(function (e, i) { e.style.transitionDelay = Math.min(i, 5) * 60 + "ms"; io.observe(e); });
   }
 
-  /* ---- shared card parts (old app look: eyebrow + serif title, tiles, stat blocks) ---- */
+  /* ---- shared card parts (old app look: title, tiles, stat blocks) ---- */
 
   function cgStats(c) {
     c = c || {};
@@ -5108,12 +5103,11 @@
     return node;
   }
 
-  /** White card: eyebrow, group name, Open, meeting line and the three stat blocks (Home "Your group", All groups). */
+  /** White card: group name, Open, meeting line and the three stat blocks (Home "Your group", All groups). */
   function cgGroupStatCard(o) {
     const card = el("section", "card cg-card cg-lift");
     const top = el("div", "row between cg-card-top");
     const t = el("div", "grow");
-    t.appendChild(el("p", "eyebrow", o.eyebrow));
     t.appendChild(el("h2", "cg-card-title", o.title));
     top.appendChild(t);
     const open = el("a", "btn sage sm", "Open");
@@ -5174,7 +5168,6 @@
 
     // Welcome: name, then "role · group", or "Admin · all groups" for an elder in no group
     const hello = el("section", "cg-welcome cg-lift");
-    hello.appendChild(el("p", "eyebrow", "Community Groups"));
     const h1 = el("h1", "", "Welcome, ");
     h1.appendChild(el("em", "", firstName(me.name)));
     hello.appendChild(h1);
@@ -5188,8 +5181,9 @@
 
     // Your group(s): explicit membership only
     mine.forEach(function (g) {
-      body.appendChild(cgGroupStatCard({ eyebrow: "Your group" + cgRoleLine(g.myTeamRole), title: g.name,
-        href: "#group/" + encodeURIComponent(g.id), sub: cgWhere(g), counts: g.counts }));
+      body.appendChild(cgGroupStatCard({ title: g.name,
+        href: "#group/" + encodeURIComponent(g.id),
+        sub: [mine.length > 1 ? CG_ROLE_LABELS[g.myTeamRole] : "", cgWhere(g)].filter(Boolean).join(" · "), counts: g.counts }));
     });
     if (!mine.length && admin) {
       const groups = (Array.isArray(d.groups) ? d.groups : []).filter(function (g) { return !g.archived; });
@@ -5200,12 +5194,11 @@
         sum.reached += Number(c.reached) || 0;
         sum.newGuests += Number(c.newGuests) || 0;
       });
-      body.appendChild(cgGroupStatCard({ eyebrow: "Admin view", title: "All groups", href: "#all-groups",
+      body.appendChild(cgGroupStatCard({ title: "All groups", href: "#all-groups",
         sub: groups.length ? plural(groups.length, "group", "groups") + ". You’re not in a group, so there’s no My group."
           : "No groups yet. Add the first one in Admin.", counts: sum }));
     } else if (!mine.length) {
       const none = el("section", "card cg-card cg-lift");
-      none.appendChild(el("p", "eyebrow", "Your group"));
       none.appendChild(el("h2", "cg-card-title", "No group yet"));
       none.appendChild(el("p", "small muted cg-card-sub", "You haven’t been assigned to a group yet. An elder assigns leaders in Groups admin. The Guide is open to you meanwhile."));
       body.appendChild(none);
@@ -5221,9 +5214,8 @@
       a.href = f.url;
       a.target = "_blank";
       a.rel = "noopener noreferrer";
-      a.appendChild(el("p", "eyebrow", "New this week"));
       a.appendChild(el("h2", "cg-feature-title", f.title));
-      if (f.note) a.appendChild(el("p", "small muted cg-feature-note", f.note));
+      a.appendChild(el("p", "small muted cg-feature-note", ["New this week", f.note].filter(Boolean).join(" · ")));
       a.appendChild(cgArrowLabel(el("span", "btn sage sm cg-feature-go"), "Open"));
       body.appendChild(a);
     }
@@ -5262,7 +5254,7 @@
     const top = el("div", "row cg-guide-top");
     top.appendChild(cgTile("guide"));
     const t = el("div", "grow");
-    t.appendChild(el("p", "eyebrow", latest ? "From the Guide · Section " + (idx + 1) : "Leaders’ Guide"));
+    if (latest) t.appendChild(el("p", "eyebrow", "From the Guide · Section " + (idx + 1)));
     t.appendChild(el("h2", "cg-guide-title", latest ? latest.title : "Guide and materials"));
     const sub = latest ? latest.subtitle : "How-tos for leading a group, and shared materials.";
     if (sub) t.appendChild(el("p", "small muted cg-guide-sub", sub));
@@ -5308,8 +5300,8 @@
     const groups = (Array.isArray(d.groups) ? d.groups : []).filter(function (g) { return !g.archived; });
     if (!groups.length) body.appendChild(emptyState("community_groups", "No groups yet", "Add the first group in Admin."));
     groups.forEach(function (g) {
-      body.appendChild(cgGroupStatCard({ eyebrow: g.mine ? "My group" + cgRoleLine(g.myTeamRole) : "Admin view", title: g.name,
-        href: "#group/" + encodeURIComponent(g.id), sub: [cgWhere(g), cgLeaders(g)].filter(Boolean).join(" · "), counts: g.counts }));
+      body.appendChild(cgGroupStatCard({ title: g.name,
+        href: "#group/" + encodeURIComponent(g.id), sub: [g.mine ? "My group" : "", cgWhere(g), cgLeaders(g)].filter(Boolean).join(" · "), counts: g.counts }));
     });
     $("cgAllSkel").hidden = true;
     body.hidden = false;
@@ -5412,7 +5404,6 @@
     if (!d || !d.group) return;
     const g = d.group;
     $("cgGrTitle").textContent = g.name;
-    $("cgGrEyebrow").textContent = g.mine ? "My group" + cgRoleLine(g.myTeamRole) : "Admin view";
     // Back: your own group → Community Groups Home; a group seen in admin view → the list it was opened from.
     const back = $("cgGrBack");
     if (!g.mine && cgIsAdmin()) { back.href = "#all-groups"; back.setAttribute("aria-label", "Back to all groups"); }
@@ -6861,10 +6852,10 @@
     if (cur) nav.scrollLeft = Math.max(0, cur.offsetLeft - (nav.clientWidth - cur.offsetWidth) / 2);
   }
 
-  /** Brand hero: eyebrow, serif headline with one mint word, short lede. */
+  /** Brand hero: headline with one mint word, short lede. The small line above is only for a chapter and week. */
   function jcHero(eyebrow, lead, accent, tail, lede) {
     const card = el("section", "card brand jc-hero");
-    card.appendChild(el("p", "eyebrow", eyebrow));
+    if (eyebrow) card.appendChild(el("p", "eyebrow", eyebrow));
     const h = el("h1", "");
     if (lead) h.appendChild(document.createTextNode(lead));
     if (accent) h.appendChild(el("em", "", accent));
@@ -7109,9 +7100,9 @@
       parked: list.filter(function (p) { return p.status === "not_now"; })
     };
     const unclaimed = groups.open.filter(function (p) { return !p.claimedBy && !p.claimedByName; }).length;
-    const hero = jcHero("Invite · " + plural(groups.open.length, "person", "people") + " to reach", "Invite them ", "in.", "",
-      unclaimed ? plural(unclaimed, "person isn’t", "people aren’t") + " claimed yet. Claim someone so nobody gets two calls."
-        : "Everyone on the list has someone reaching out.");
+    const hero = jcHero("", "Invite them ", "in.", "",
+      plural(groups.open.length, "person", "people") + " to reach. " + (unclaimed ? plural(unclaimed, "person isn’t", "people aren’t") + " claimed yet. Claim someone so nobody gets two calls."
+        : "Everyone on the list has someone reaching out."));
     const nodes = [];
     const seg = el("div", "seg jc-seg");
     seg.setAttribute("role", "group");
@@ -7256,12 +7247,12 @@
   /* ---- Dashboard ---- */
 
   function jcDashboardPane(d) {
-    if (!d.term) return { hero: jcHero("Journey Class", "No term yet", "", "", ""), nodes: [jcNoTerm()] };
+    if (!d.term) return { hero: jcHero("", "No term yet", "", "", ""), nodes: [jcNoTerm()] };
     const s = d.dashboard || {};
     const T = d.term;
     const wk = jcFindWeek(d.currentWeek);
-    const hero = jcHero(T.name, Math.min(s.weeksDone || 0, T.weeks) + " of " + plural(T.weeks, "week", "weeks") + " done", "", "",
-      plural(s.enrolled, "student", "students") +
+    const hero = jcHero("", Math.min(s.weeksDone || 0, T.weeks) + " of " + plural(T.weeks, "week", "weeks") + " done", "", "",
+      T.name + " · " + plural(s.enrolled, "student", "students") +
       (wk && wk.status === "this_week" ? " · this week: " + jcWeekTitle(wk) : ""));
     const nodes = [];
     const st1 = el("div", "cg-stats jc-stats");
@@ -7331,19 +7322,19 @@
     if (!d.term) {
       const nodes = [jcNoTerm()];
       if (d.terms && d.terms.length) nodes.push(jcOtherTerms(d));
-      return { hero: jcHero("Schedule", "Week by ", "week.", "", "The curriculum, milestones and teachers for each term."), nodes: nodes };
+      return { hero: jcHero("", "Week by ", "week.", "", "The curriculum, milestones and teachers for each term."), nodes: nodes };
     }
     const T = d.term;
-    const hero = jcHero("Schedule · " + T.name, "Week by ", "week.", "",
+    const hero = jcHero("", "Week by ", "week.", "",
       fmtDay(T.startDate) + " to " + fmtDay(T.endDate) + " · " + plural(T.weeks, "class", "classes"));
     const nodes = [];
     const card = el("section", "card jc-term");
-    card.appendChild(el("p", "eyebrow", T.status === "archived" ? "Archived term" : T.current ? "This term" : "Term"));
     card.appendChild(el("h2", "cg-card-title", T.name));
     const lines = [];
+    const st = T.status === "archived" ? "Archived term" : T.current ? "This term" : "";
     if (T.classRoom) lines.push("Class in " + T.classRoom);
     if (T.childcareRoom) lines.push("childcare in " + T.childcareRoom);
-    if (lines.length) card.appendChild(el("p", "small muted", lines.join(", ")));
+    if (st || lines.length) card.appendChild(el("p", "small muted", [st, lines.join(", ")].filter(Boolean).join(" · ")));
     card.appendChild(el("p", "small muted", T.sessionsRequired + " classes needed for membership · questionnaires due week " + T.questionnaireDueWeek));
     if (jcCan("terms")) {
       const r = jcBtnRow([actionBtn("btn sage sm", "Edit term", function () { jcTermSheet(T); }),
@@ -7442,7 +7433,7 @@
   /* ---- Attendance ---- */
 
   function jcAttendancePane(d) {
-    if (!d.term) return { hero: jcHero("Attendance", "Who’s ", "here.", "", "No term yet."), nodes: [jcNoTerm()] };
+    if (!d.term) return { hero: jcHero("", "Who’s ", "here.", "", "No term yet."), nodes: [jcNoTerm()] };
     const n = state.jcWeek && jcFindWeek(state.jcWeek) ? state.jcWeek : d.currentWeek;
     const w = jcFindWeek(n) || { week: n, chapter: "", chapterTitle: "", date: "" };
     const present = (d.attendance.student[n] || []).length;
@@ -7522,9 +7513,9 @@
   /* ---- Students ---- */
 
   function jcStudentsPane(d) {
-    if (!d.term) return { hero: jcHero("Students", "Who’s in the ", "room.", "", "No term yet."), nodes: [jcNoTerm()] };
+    if (!d.term) return { hero: jcHero("", "Who’s in the ", "room.", "", "No term yet."), nodes: [jcNoTerm()] };
     const complete = d.students.filter(function (s) { return s.complete; }).length;
-    const hero = jcHero("Students · " + d.term.name, "Who’s in the ", "room.", "",
+    const hero = jcHero("", "Who’s in the ", "room.", "",
       plural(d.students.length, "student", "students") + " · " + complete + " with full contact info");
     const nodes = [];
     if (jcCan("students") && !jcFrozen()) nodes.push(jcBtnRow([actionBtn("btn sage sm", "Add student", function () { jcStudentForm(null); })]));
@@ -7607,9 +7598,9 @@
   /* ---- Interviews ---- */
 
   function jcInterviewsPane(d) {
-    if (!d.term) return { hero: jcHero("Pastoral interviews", "Almost ", "home.", "", "No term yet."), nodes: [jcNoTerm()] };
+    if (!d.term) return { hero: jcHero("", "Almost ", "home.", "", "No term yet."), nodes: [jcNoTerm()] };
     const s = d.dashboard || {};
-    const hero = jcHero("Pastoral interviews · " + d.term.name, "Almost ", "home.", "",
+    const hero = jcHero("", "Almost ", "home.", "",
       (s.ready || 0) + " ready · " + plural(s.interviewsScheduled || 0, "interview", "interviews") + " booked · " +
       (s.questionnairesIn || 0) + " of " + d.students.length + " questionnaires in");
     const order = { ready: 0, scheduled: 1, undecided: 2, needs_sessions: 3, needs_interview_date: 4, needs_questionnaire: 5, not_joining: 6 };
@@ -7661,10 +7652,10 @@
   /* ---- Childcare ---- */
 
   function jcChildcarePane(d) {
-    if (!d.term) return { hero: jcHero("Childcare", "Little ones, ", "loved.", "", "No term yet."), nodes: [jcNoTerm()] };
+    if (!d.term) return { hero: jcHero("", "Little ones, ", "loved.", "", "No term yet."), nodes: [jcNoTerm()] };
     const cc = (d.dashboard && d.dashboard.childcare) || { unstaffed: [], notCleared: [], unconfirmed: [] };
-    const hero = jcHero("Childcare · " + (d.term.childcareRoom || "Room not set"), "Little ones, ", "loved.", "",
-      plural(d.children.length, "child", "children") + " · " + plural(d.volunteers.length, "volunteer", "volunteers") + " on the roster");
+    const hero = jcHero("", "Little ones, ", "loved.", "",
+      (d.term.childcareRoom || "Room not set") + " · " + plural(d.children.length, "child", "children") + " · " + plural(d.volunteers.length, "volunteer", "volunteers") + " on the roster");
     const nodes = [];
     const warn = [];
     if (cc.unstaffed.length) warn.push("No volunteers yet for week " + cc.unstaffed.join(", ") + ".");
@@ -8516,9 +8507,8 @@
     const cnt = function (k) { return d.candidates.filter(function (c) { return c.status === k; }).length; };
     const sum = el("div", "sh-summary");
     const top = el("div");
-    top.appendChild(el("div", "sh-eyebrow", "Regular attenders · 6+ months"));
     top.appendChild(el("h2", "sh-h2", "Journey Class Invitations"));
-    top.appendChild(el("div", "sh-note", d.candidates.length + " people to consider inviting"));
+    top.appendChild(el("div", "sh-note", d.candidates.length + " regular attenders (6+ months) to consider inviting"));
     sum.appendChild(top);
     sum.appendChild(el("div", "sh-note", "“Since” is the date they were added to Planning Center, which is the closest record available. Some have attended far longer, and some may have stopped coming, so look over the list before inviting."));
     const stats = el("div", "sh-stats");

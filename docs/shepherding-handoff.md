@@ -69,9 +69,7 @@ the docs, and the handoff. I read all of it against the reference and the projec
 ## Unavoidable differences from the old page
 
 - **Who you are**: the "I’m [dropdown]" is now "I’m {your name}" from hub sign-in. The "Choose your name" gate and toasts are gone.
-- **Fonts**: Montserrat and Merriweather are not self-hosted (the hub's CSP allows only `'self'` fonts and I could not fetch
-  font files). The same stacks fall back to Helvetica / Georgia, so letterforms differ slightly. To match exactly, add the
-  two woff2 families to `fonts/`, `@font-face` rules and the `sw.js` EXTRA list (see tools/fetch_fonts.py).
+- **Fonts**: the area uses the hub's fonts, which since Dec 24, 2026 are each device's system font. No font files are needed.
 - **Phone column**: the hub is a 560 px phone layout with its own back bar and the demo banner above the old page's header.
   The old page's 900 px desktop width is not reproduced.
 - **44 px touch targets** on buttons, tabs and cards (the old buttons were smaller); chips and copy buttons unchanged.
