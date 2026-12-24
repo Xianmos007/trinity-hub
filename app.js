@@ -2807,9 +2807,6 @@
   const AREA_ICONS = { projects: 1, shepherding: 1, community_groups: 1, design_requests: 1, calendar: 1, journey_class: 1, preaching: 1 };
   const AREA_ROUTES = { projects: "#projects", design_requests: "#design", calendar: "#calendar", community_groups: "#groups",
     journey_class: "#journey", shepherding: "#shepherding", preaching: "#preaching" };
-  const AREA_SUBS = { design_requests: "Requests and files", calendar: "What’s coming up", community_groups: "Groups, guests and guide",
-    journey_class: "Invite, class and interviews", shepherding: "Families, follow-ups and prayer",
-    preaching: "Who’s preaching next" };
   // Area keys that are tabs, not Home tiles.
   const NON_TILE_AREAS = { updates: true };
 
@@ -2850,7 +2847,6 @@
     const h = state.home || {};
     const me = state.me || {};
     $("homeFirst").textContent = firstName(me.name);
-    fillRolePills($("rolePills"), me.roles);
 
     const wk = h.thisWeek || {};
     const due = Number(wk.dueThisWeek) || 0;
@@ -2935,10 +2931,9 @@
       chip.appendChild(icon(AREA_ICONS[a.key] ? a.key : "area"));
       tile.appendChild(chip);
       tile.appendChild(el("span", "area-title", a.title));
-      let sub = "Coming soon";
-      if (href && a.key === "projects") sub = due > 0 ? due + " due this week" : "Projects and tasks";
-      else if (href) sub = AREA_SUBS[a.key] || "";
-      tile.appendChild(el("span", "area-sub", sub));
+      // A second line only when it says something new: a live count, or that the area isn't open yet.
+      const sub = !href ? "Coming soon" : a.key === "projects" && due > 0 ? due + " due this week" : "";
+      if (sub) tile.appendChild(el("span", "area-sub", sub));
       grid.appendChild(tile);
       n++;
     });
@@ -5178,7 +5173,7 @@
     const admin = !!d.isAdmin;
 
     // Welcome: name, then "role · group", or "Admin · all groups" for an elder in no group
-    const hello = el("section", "card cg-welcome cg-lift");
+    const hello = el("section", "cg-welcome cg-lift");
     hello.appendChild(el("p", "eyebrow", "Community Groups"));
     const h1 = el("h1", "", "Welcome, ");
     h1.appendChild(el("em", "", firstName(me.name)));
@@ -5190,9 +5185,6 @@
     } else line = admin ? "Admin · all groups" : "Group leader · no group yet";
     hello.appendChild(el("p", "muted", line));
     body.appendChild(hello);
-
-    // From the Guide: the dark card where the old app had lesson progress
-    body.appendChild(cgHomeGuideCard());
 
     // Your group(s): explicit membership only
     mine.forEach(function (g) {
@@ -5219,17 +5211,20 @@
       body.appendChild(none);
     }
 
+    // From the Guide: the one dark card on this screen, after the group itself
+    body.appendChild(cgHomeGuideCard());
+
     // New this week: a featured guide link
     const f = d.featured;
     if (f && HTTPS_RE.test(String(f.url || ""))) {
-      const a = el("a", "card brand cg-feature cg-lift");
+      const a = el("a", "card cg-feature cg-lift");
       a.href = f.url;
       a.target = "_blank";
       a.rel = "noopener noreferrer";
       a.appendChild(el("p", "eyebrow", "New this week"));
       a.appendChild(el("h2", "cg-feature-title", f.title));
       if (f.note) a.appendChild(el("p", "small muted cg-feature-note", f.note));
-      a.appendChild(cgArrowLabel(el("span", "btn white sm cg-feature-go"), "Open"));
+      a.appendChild(cgArrowLabel(el("span", "btn sage sm cg-feature-go"), "Open"));
       body.appendChild(a);
     }
 
@@ -7261,12 +7256,12 @@
   /* ---- Dashboard ---- */
 
   function jcDashboardPane(d) {
-    if (!d.term) return { hero: jcHero("Journey Class", "Where the class ", "stands.", "", "No term yet."), nodes: [jcNoTerm()] };
+    if (!d.term) return { hero: jcHero("Journey Class", "No term yet", "", "", ""), nodes: [jcNoTerm()] };
     const s = d.dashboard || {};
     const T = d.term;
     const wk = jcFindWeek(d.currentWeek);
-    const hero = jcHero(T.name, "Where the class ", "stands.", "",
-      "Week " + Math.min(s.weeksDone || 0, T.weeks) + " of " + T.weeks + " done · " + plural(s.enrolled, "student", "students") +
+    const hero = jcHero(T.name, Math.min(s.weeksDone || 0, T.weeks) + " of " + plural(T.weeks, "week", "weeks") + " done", "", "",
+      plural(s.enrolled, "student", "students") +
       (wk && wk.status === "this_week" ? " · this week: " + jcWeekTitle(wk) : ""));
     const nodes = [];
     const st1 = el("div", "cg-stats jc-stats");
@@ -7935,7 +7930,7 @@
   // One bundle (shepherdingGet) feeds every tab; writes answer with a fresh bundle. The weekly rotation (groups, anchor,
   // families per week, unclaimed carry-over) runs on the server, so every elder sees the same list. The signed-in elder
   // is the actor: the old "I'm [name]" picker is gone. Everything is drawn with createElement / textContent.
-  const SH_TAB_LIST = [["week", "This week"], ["follow", "Follow-ups & prayer"], ["all", "All families"], ["class", "Journey Class"]];
+  const SH_TAB_LIST = [["week", "This week"], ["follow", "Follow-ups"], ["all", "Families"], ["class", "Journey"]];
   const SH_INV = [["", "Not invited"], ["invited", "Invited"], ["coming", "Coming"], ["notnow", "Not now"]];
   const SH_REFRESH_MS = 90 * 1000;   // a quiet refresh while the screen is open, so one elder's claim shows up for the others
 
@@ -8574,7 +8569,7 @@
     return [sum, seg, list];
   }
 
-  /** Draws the whole screen: header (who you are, the four tabs), then the open tab. Typed drafts and focus survive a redraw. */
+  /** Draws the whole screen: the verse, the four tabs, then the open tab. Typed drafts and focus survive a redraw. */
   function shRender() {
     const d = state.sh;
     if (!d) return;
@@ -8592,21 +8587,7 @@
     const caret = act && act.id === "sh-q" ? act.value.length : 0;
 
     body.textContent = "";
-    const ribbon = el("div", "sh-ribbon", "Treasure · Grow · Proclaim Christ");
-    body.appendChild(ribbon);
-    const head = el("header", "sh-head");
-    const brand = el("div", "sh-brand");
-    const lead = el("div");
-    lead.appendChild(el("div", "sh-word", "Trinity"));
-    const h1 = el("h1", "sh-h1", "Shepherding · ");
-    h1.appendChild(el("b", "", "Elders"));
-    lead.appendChild(h1);
-    lead.appendChild(el("div", "sh-verse", "“Feed the flock of God which is among you.” 1 Peter 5:2"));
-    brand.appendChild(lead);
-    const me = el("div", "sh-me", "I’m ");
-    me.appendChild(el("span", "sh-me-name", d.me.name));
-    brand.appendChild(me);
-    head.appendChild(brand);
+    body.appendChild(el("p", "sh-verse", "“Feed the flock of God which is among you.” 1 Peter 5:2"));
     const nav = el("nav", "sh-tabs");
     nav.setAttribute("role", "tablist");
     const flagged = d.families.filter(function (f) { return f.followup; }).length;
@@ -8620,8 +8601,7 @@
       b.addEventListener("click", function () { setHash("shepherding/" + x[0]); shRender(); });
       nav.appendChild(b);
     });
-    head.appendChild(nav);
-    body.appendChild(head);
+    body.appendChild(nav);
 
     if (!d.families.length) {
       body.appendChild(el("div", "sh-empty sh-status", "The roster hasn’t been loaded yet. It fills in from Planning Center on the next sync."));
@@ -8631,6 +8611,9 @@
       nodes.forEach(function (n) { pane.appendChild(n); });
       body.appendChild(pane);
     }
+    // Large text can make the tabs wider than the phone: keep the open one in view (without scrolling the page).
+    const cur = nav.querySelector("[aria-selected=true]");
+    if (cur) nav.scrollLeft = Math.max(0, cur.offsetLeft - (nav.clientWidth - cur.offsetWidth) / 2);
 
     Object.keys(drafts).forEach(function (id) { const x = document.getElementById(id); if (x) x.value = drafts[id]; });
     Object.keys(checks).forEach(function (id) { const x = document.getElementById(id); if (x) x.checked = true; });
