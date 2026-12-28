@@ -390,6 +390,7 @@ a.proj:active{transform:scale(.98)}
 .ph-top h2,.cg-grhead .ph-top h2{flex:1;min-width:0;margin:0 0 4px}
 .ph-sub{margin-bottom:14px;font-size:0.875rem;color:var(--on-brand)}
 .ph-notes{margin:-6px 0 14px;font-size:0.875rem;line-height:1.45;color:var(--on-brand);white-space:pre-line;overflow-wrap:anywhere}
+.ph-finish-note{margin:0;text-align:center;font-size:0.875rem;line-height:1.45;color:var(--ink2)}
 .btn.on-brand{background:rgba(255,255,255,.14);color:#fff;min-height:44px;padding:8px 16px}
 .btn.on-brand:active{background:rgba(255,255,255,.22)}
 

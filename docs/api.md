@@ -830,6 +830,8 @@ Success: `{ ok: true, project, tasks }` (`ProjectDetail`).
 - Validation: title required (≤ 200, one line), notes ≤ 2000, `dueDate` a real `YYYY-MM-DD` or blank, `status` in
   `active | done | archived`. Setting `archived` hides it from every list, Home and Updates, and ends invitations that
   depended on it.
+- "Mark project done" on the project screen (owner and elders, once every top-level task is done) calls `getProject` and
+  then this action with those fresh values and `status: "done"`, so it never writes back a stale title, note or date.
 
 ### `saveTask`
 

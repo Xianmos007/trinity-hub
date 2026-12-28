@@ -190,6 +190,11 @@
           <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-warn"/></svg>
           <span>This project is archived, so only its owner and elders can open it. Tap Edit and set it to Active to bring it back.</span>
         </div>
+        <!-- Shown to the owner and elders once every task is done and the project is still active -->
+        <div class="stack-sm" id="phFinish" hidden>
+          <button class="btn primary block" type="button" id="phFinishBtn"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-check"/></svg><span class="btn-label">Mark project done</span></button>
+          <p class="ph-finish-note" id="phFinishNote" hidden></p>
+        </div>
         <p class="label">Tasks</p>
         <div class="stack-sm tasks" id="taskList"></div>
         <button class="btn sage block" type="button" id="addTaskBtn" hidden><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span class="btn-label">Add task</span></button>

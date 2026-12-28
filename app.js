@@ -225,7 +225,10 @@
       status: "active" },
     { id: "mock-project-4", title: "Fall retreat recap", notes: "", ownerId: "mock-person-2", dueDate: mockYmd(-30),
       status: "done" },
-    { id: "mock-project-5", title: "Elders planning day", notes: "", ownerId: "mock-person-2", dueDate: "", status: "active" }
+    { id: "mock-project-5", title: "Elders planning day", notes: "", ownerId: "mock-person-2", dueDate: "", status: "active" },
+    // Finished but never closed: past due, every task done ("Mark project done"). The second has a subtask left open.
+    { id: "mock-project-6", title: "Fall cookout", notes: "", ownerId: "mock-person-1", dueDate: mockYmd(-6), status: "active" },
+    { id: "mock-project-7", title: "Welcome table refresh", notes: "", ownerId: "mock-person-1", dueDate: mockYmd(-3), status: "active" }
   ].map(function (p, i) { return Object.assign({ createdAt: mockIso(30 - i), updatedAt: mockIso(i) }, p); });
   const mockTasks = MOCK_EMPTY ? [] : [
     ["mock-task-1", "mock-project-1", "", "Order candles", "mock-person-2", mockYmd(-3), "done"],
@@ -243,7 +246,13 @@
     ["mock-task-13", "mock-project-3", "", "Sign-up page", "mock-person-5", mockYmd(12), "done"],
     ["mock-task-14", "mock-project-3", "", "Host welcome emails", "mock-person-6", mockYmd(25), "open"],
     ["mock-task-15", "mock-project-4", "", "Photos to the slideshow", "mock-person-2", mockYmd(-31), "done"],
-    ["mock-task-16", "mock-project-5", "", "Budget draft", "mock-person-2", mockYmd(9), "open"]
+    ["mock-task-16", "mock-project-5", "", "Budget draft", "mock-person-2", mockYmd(9), "open"],
+    ["mock-task-17", "mock-project-6", "", "Book the pavilion", "mock-person-1", mockYmd(-9), "done"],
+    ["mock-task-18", "mock-project-6", "", "Food sign-up", "mock-person-5", mockYmd(-7), "done"],
+    ["mock-task-19", "mock-project-6", "", "Clean-up crew", "mock-person-2", mockYmd(-6), "done"],
+    ["mock-task-20", "mock-project-7", "", "New signs", "mock-person-1", mockYmd(-4), "done"],
+    ["mock-task-21", "mock-project-7", "", "Restock guest cards", "mock-person-2", mockYmd(-3), "done"],
+    ["mock-task-22", "mock-project-7", "mock-task-21", "Order extra pens", "mock-person-2", "", "open"]
   ].map(function (r, i) {
     return { id: r[0], projectId: r[1], parentId: r[2], title: r[3], notes: i === 1 ? "Both services. Lyrics in the shared folder." : "",
       assigneeId: r[4], notifiedAssigneeId: r[4], dueDate: r[5], status: r[6], order: i + 1,
@@ -4098,6 +4107,7 @@
   const statusPending = {};   // task id → status being saved (optimistic check toggles in flight)
   let taskEditing = null;     // task sheet: {mode: "new"|"newSub"|"edit", task, parent, statusOnly}
   let projectEditing = null;  // project sheet: project being edited (null = new)
+  let finishing = "";         // project id whose "Mark project done" is being saved
 
   function projToday() {
     const t = (state.project && state.project.today) || (state.projects && state.projects.today) || "";
@@ -4105,6 +4115,9 @@
   }
 
   function isOverdue(t, today) { return t.status !== "done" && YMD_RE.test(String(t.dueDate || "")) && t.dueDate < today; }
+
+  /** Active, with every top-level task done (the same count the progress bar uses). */
+  function tasksAllDone(p) { return p.status === "active" && p.total > 0 && p.done === p.total; }
 
   function dueText(t, today) {
     if (!YMD_RE.test(String(t.dueDate || ""))) return "";
@@ -4203,6 +4216,7 @@
     top.appendChild(txt);
     let pill = null;
     if (p.status === "done") pill = el("span", "pill ok", "Done");
+    else if (tasksAllDone(p)) pill = el("span", "pill ok", "Tasks done"); // nothing left to do, so never "Overdue"
     else if (p.dueDate && p.dueDate < today) pill = el("span", "pill amber", "Overdue");
     else if (p.dueDate && p.dueDate <= addDaysYmd(today, 7)) pill = el("span", "pill amber", "This week");
     if (pill) top.appendChild(pill);
@@ -4341,6 +4355,7 @@
     const list = $("taskList");
     list.textContent = "";
     const tasks = Array.isArray(d.tasks) ? d.tasks : [];
+    renderFinish(p, tasks);
     if (!tasks.length) {
       list.appendChild(emptyState("projects", "No tasks yet",
         p.canEdit && !archived ? "Tap Add task to break this project into steps." : "Tasks show up here once they’re added."));
@@ -4349,6 +4364,51 @@
     $("projDetailSkel").hidden = true;
     $("projDetailMsg").hidden = true;
     $("projDetail").hidden = false;
+  }
+
+  /** "Mark project done": for whoever may edit the project, once every task is done. Open subtasks are named, not blocking. */
+  function renderFinish(p, tasks) {
+    const show = !!p.canEdit && tasksAllDone(p);
+    $("phFinish").hidden = !show;
+    if (!show) return;
+    const openSubs = tasks.reduce(function (n, t) { return n + (Number(t.totalSubtasks) || 0) - (Number(t.doneSubtasks) || 0); }, 0);
+    $("phFinishNote").textContent = openSubs ? plural(openSubs, "subtask is", "subtasks are") + " still open." : "";
+    $("phFinishNote").hidden = !openSubs;
+    const btn = $("phFinishBtn");
+    setBusy(btn, finishing === p.id);
+    // A check still being saved could answer with the old project status, so wait for it.
+    if (tasks.some(function (t) {
+      return statusPending[t.id] || (t.subtasks || []).some(function (s) { return statusPending[s.id]; });
+    })) btn.disabled = true;
+  }
+
+  // saveProject replaces every field, so read the project fresh first: someone else's edit is never undone by this button.
+  async function finishProject() {
+    const d = state.project;
+    if (!d || !d.project || finishing) return;
+    const pid = d.project.id;
+    const onScreen = function () { return !$("viewProject").hidden && !!state.project && state.project.project.id === pid; };
+    finishing = pid;
+    setBusy($("phFinishBtn"), true);
+    let res = await api("getProject", { token: token(), id: pid });
+    let saved = false;
+    if (res.ok && res.project && res.project.canEdit && tasksAllDone(res.project)) {
+      const p = res.project;
+      res = await api("saveProject", { token: token(), id: pid, title: p.title, notes: p.notes || "", dueDate: p.dueDate || "",
+        ownerId: p.ownerId, status: "done" });
+      saved = !!(res.ok && res.project);
+    }
+    finishing = "";
+    if (res.ok && res.project) {
+      applyProjectResult(res);
+      if (onScreen()) renderProject();
+      toast(saved ? "Project done. It’s under Done now." : "This project changed. Take another look.");
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    if (onScreen()) renderProject();
+    toast(messageFor(res));
+    if (onScreen() && (res.error === "not-found" || res.error === "forbidden")) loadProject(pid);
   }
 
   function taskCard(t, p, today, frozen) {
@@ -4534,6 +4594,7 @@
   $("phEdit").addEventListener("click", function () {
     if (state.project && state.project.project) openProjectSheet(state.project.project);
   });
+  $("phFinishBtn").addEventListener("click", finishProject);
   $("addTaskBtn").addEventListener("click", function () { openTaskSheet({ mode: "new" }); });
   $("addProjectBtn").addEventListener("click", function () { openProjectSheet(null); });
 
