@@ -105,6 +105,9 @@ var TABS = {
                       'loggedByName', 'createdAt', 'updatedAt', 'deletedAt', 'legacyId'],
   CgGuide:           ['id', 'kind', 'title', 'subtitle', 'body', 'url', 'note', 'featured', 'order', 'createdBy',
                       'createdAt', 'updatedAt', 'deletedAt', 'legacyId'],
+  // Weekly discussion questions (Dec 30, 2026): one row per sermon date (sunday). Its own tab, so an older Code.gs still works.
+  CgQuestions:       ['id', 'sunday', 'title', 'passage', 'preacher', 'body', 'emailedAt', 'createdBy', 'createdAt', 'updatedAt',
+                      'deletedAt'],
   CgLegacyLeaders:   ['legacyId', 'name', 'groupId', 'groupName', 'teamRole', 'wasAdmin', 'note', 'importedAt'],
   // Journey Class (Dec 11, 2026; docs/journey-mini-spec.md). A term is a first-class record, so each cohort starts fresh
   // without cloning a sheet. demo = TRUE marks rows written by seedJourneyDemo(); purgeJourneyDemo() removes exactly those.
@@ -159,7 +162,7 @@ var TABS = {
  * (Community Groups tabs are also created by setupCommunityGroups(), which Cristian runs once from the editor.)
  */
 var LAZY_TABS = { DesignRequests: true, Events: true, CgGroups: true, CgMembers: true, CgHouseholds: true,
-  CgHouseholdPeople: true, CgPlacements: true, CgGuests: true, CgGuide: true, CgLegacyLeaders: true,
+  CgHouseholdPeople: true, CgPlacements: true, CgGuests: true, CgGuide: true, CgQuestions: true, CgLegacyLeaders: true,
   JcTerms: true, JcWeeks: true, JcProspects: true, JcStudents: true, JcChildren: true, JcAttendance: true,
   JcChildcare: true, JcVolunteers: true, ShFamilies: true, ShPeople: true, ShCare: true, ShWeeks: true, ShPrayer: true,
   ShNotes: true, ShRecentPrayer: true, ShCandidates: true, ShInvites: true, ShAudit: true, PreachingCalendar: true };
@@ -168,7 +171,7 @@ var LAZY_TABS = { DesignRequests: true, Events: true, CgGroups: true, CgMembers:
  * Per-column cell caps for safeCell_ (default 2000). Only Community Groups guide pages need more: a guide page body is
  * a long reading (old lesson text). Every other column keeps the 2000-character cap exactly as before.
  */
-var CELL_MAX = { CgGuide: { body: 20000 } };
+var CELL_MAX = { CgGuide: { body: 20000 }, CgQuestions: { body: 20000 } };
 
 /**
  * Role allowlist (spec Part 4; Elder role merge, Dec 10 2026). Empty roles = Projects-only team member
@@ -279,6 +282,8 @@ var ACTIONS = {
   cgListGuide:         function (p) { return cgListGuide_(p); },          // guide pages + materials (read-only)
   cgSaveGuide:         function (p) { return cgSaveGuide_(p); },          // elders
   cgDeleteGuide:       function (p) { return cgDeleteGuide_(p); },        // elders (soft)
+  cgSaveQuestions:     function (p) { return cgSaveQuestions_(p); },      // elders: post / edit a week's discussion questions (first post may email)
+  cgDeleteQuestions:   function (p) { return cgDeleteQuestions_(p); },    // elders (soft)
   cgAdmin:             function (p) { return cgAdmin_(p); },              // elders: groups, assignments, guests
   // Journey Class (Dec 11, 2026). Every call: authenticate → JC_AREA_ROLES → the capability in JC_CAPS (all elder today).
   journeyGet:          function (p) { return journeyGet_(p); },           // the whole term bundle (+ prospects)
@@ -931,6 +936,7 @@ function getHome_(p) {
     areas: areasFor_(auth.person, { projects: projects, tasks: tasks }),
     thisWeek: { dueThisWeek: dueThisWeek, waiting: waiting, today: today, tasks: dueTasks.slice(0, HOME_TASKS_MAX) },
     topProject: topProject,
+    questions: hasAnyRole_(auth.roles, CG_AREA_ROLES) ? cgLatestQuestions_() : null,   // the Home tile's "New questions"
     device: publicDevice_(auth.device)
   };
 }
@@ -2570,6 +2576,7 @@ function setupPlanningCenterSync() {
  */
 function syncPlanningCenter() {
   var r;
+  if (!TEST_MODE) remindQuestions_();   // Thursday reminder for discussion questions (does nothing at any other time)
   try {
     r = syncPlanningCenter_();
   } catch (err) {
@@ -2806,7 +2813,7 @@ var CG_PLACEMENT_STATUSES = ['committed', 'reached', 'notnow'];
 var CG_GUEST_STATUSES = ['new', 'reached', 'came'];
 var CG_GUIDE_KINDS = ['page', 'link'];                  // page = readable guide page; link = material (Drive / web link)
 var CG_TABS = ['CgGroups', 'CgMembers', 'CgHouseholds', 'CgHouseholdPeople', 'CgPlacements', 'CgGuests', 'CgGuide',
-  'CgLegacyLeaders'];
+  'CgQuestions', 'CgLegacyLeaders'];
 var CG_GROUP_NAME_MAX = 60;
 var CG_FIELD_MAX = 80;                                  // meets, area, guest name/area/usher
 var CG_CONTACT_MAX = 120;
@@ -3157,6 +3164,7 @@ function cgOverview_(p) {
     myGroups: mine,
     groups: d.elder ? all.map(function (gr) { return cgGroupSummary_(gr, d); }) : mine,
     featured: featured ? cgPublicGuide_(featured) : null,
+    questions: cgLatestQuestions_(),
     guidePages: guide.filter(function (r) { return status_(r.kind) === 'page'; }).length
   };
 }
@@ -3797,7 +3805,12 @@ function cgListGuide_(p) {
   var links = rows.filter(function (r) { return r.kind === 'link' && (elder || !r.needsLink); }).sort(function (a, b) {
     return parseMs_(b.createdAt) - parseMs_(a.createdAt);
   });
-  return { ok: true, pages: pages, links: links, canEdit: elder };
+  var out = { ok: true, pages: pages, links: links, questions: cgLiveQuestions_().map(cgPublicQuestions_), canEdit: elder };
+  if (elder) {                                            // the form says who the email goes to, before anything is posted
+    var to = cgQuestionRecipients_(g.auth.person.id);
+    out.questionsEmail = { count: to.people.length, groups: to.groups };
+  }
+  return out;
 }
 
 /**
@@ -3899,6 +3912,273 @@ function cgDeleteGuide_(p) {
   });
 }
 
+/* ---- weekly discussion questions (Dec 30, 2026) ---- */
+/*  Elders paste the preacher's questions; group leaders read them in Materials. The first post can email the leaders and     */
+/*  support leaders of the groups that discuss the sermon. On Thursday morning, if Sunday's questions are missing, the        */
+/*  preacher gets one reminder. No trigger of its own: the hourly syncs call remindQuestions_ (see there).                    */
+
+/** Groups with their own material: their leaders see the questions in Materials but aren't emailed. Matched on the group's name. */
+var CG_Q_OWN_CONTENT_RE = /marriage|relational wisdom|training/i;
+var CG_Q_APP_URL = 'https://hub.trinityfla.org/';       // where leaders sign in (Settings.app_url wins when it is set)
+var CG_Q_REMIND_HOUR = 9;                               // Thursday, from this hour (hub timezone)
+var CG_Q_REMINDED_PROP = 'QUESTIONS_REMINDED_FOR';      // Script Property: the sermon date last handled (one reminder a week)
+/**
+ * Sermon dates whose questions groups discuss, as [first, last] (the groups meet the Wednesday / Thursday after). From the
+ * church's 2027 schedule. Outside these, no reminder. A year with nothing listed here is reminded every week.
+ */
+var CG_Q_WEEKS = [['2027-01-17', '2027-02-14'], ['2027-02-28', '2027-03-21'], ['2027-05-02', '2027-06-20'],
+  ['2027-08-15', '2027-09-26'], ['2027-10-24', '2027-11-14']];
+
+function cgPublicQuestions_(r) {
+  return { id: r.id, kind: 'questions', sunday: ymd_(r.sunday), title: unq_(r.title), passage: unq_(r.passage),
+    preacher: unq_(r.preacher), body: unq_(r.body), createdAt: r.createdAt, updatedAt: r.updatedAt };
+}
+
+/** Live rows, latest sermon first. runTests sees only its own rows and real calls never see test rows. */
+function cgLiveQuestions_() {
+  return readTable_('CgQuestions').rows.filter(function (r) {
+    return r.id && !r.deletedAt && cgQuestionInScope_(r);
+  }).sort(function (a, b) { return ymd_(a.sunday) < ymd_(b.sunday) ? 1 : -1; });
+}
+
+function cgQuestionInScope_(r) {
+  var isTestRow = String(r.title || '').indexOf(TEST_PREFIX) === 0;
+  return TEST_MODE ? isTestRow : !isTestRow;
+}
+
+/** The latest set without its text (Community Groups Home, the Guide tab's dot, the hub Home tile), or null. */
+function cgLatestQuestions_() {
+  if (!ensureTab_('CgQuestions')) return null;
+  var r = cgLiveQuestions_()[0];
+  if (!r) return null;
+  var q = cgPublicQuestions_(r);
+  delete q.body;
+  return q;
+}
+
+/** Active leaders and support leaders of the live groups that discuss the sermon, once each, without exceptId. */
+function cgQuestionRecipients_(exceptId) {
+  var groups = {}, names = [], seen = {}, people = [];
+  readTable_('CgGroups').rows.sort(cgSortGroups_).forEach(function (r) {
+    if (!r.id || r.archivedAt || CG_Q_OWN_CONTENT_RE.test(unq_(r.name))) return;
+    if (TEST_MODE !== (String(r.name).indexOf(TEST_PREFIX) === 0)) return;
+    groups[r.id] = true;
+    names.push(unq_(r.name));
+  });
+  var byId = indexById_(readTable_('People').rows);
+  readTable_('CgMembers').rows.forEach(function (m) {
+    if (!m.id || m.removedAt || !groups[m.groupId]) return;
+    var role = cgTeamRole_(m.teamRole);
+    if (role !== 'leader' && role !== 'support') return;
+    var who = byId[m.personId];
+    var email = who ? normEmail_(who.email) : '';
+    if (!who || !bool_(who.active) || !isEmail_(email) || who.id === exceptId || seen[email]) return;
+    seen[email] = true;
+    people.push({ email: email, firstName: String(who.name || '').split(' ')[0] });
+  });
+  return { groups: names, people: people };
+}
+
+function cgQuestionsUrl_() {
+  return String(setting_('app_url', '') || '').trim() ? appUrl_() : CG_Q_APP_URL;
+}
+
+/** "Sunday, January 17" */
+function cgLongDay_(ymd) {
+  return Utilities.formatDate(new Date(ymd + 'T12:00:00Z'), 'UTC', 'EEEE, MMMM d');
+}
+
+/**
+ * Emails each person on their own (no shared To line). Returns {sent, failed, paused}. Never throws: the questions are
+ * already saved. Paused when the day's email allowance is low, because sign-in codes come first (QUOTA_WARN_BELOW).
+ */
+function sendQuestionEmails_(people, subject, lines) {
+  var out = { sent: 0, failed: 0, paused: false };
+  var q = mailQuota_();
+  if (q === null || q - people.length < QUOTA_WARN_BELOW) {
+    console.log('Discussion questions email paused: daily email quota is low (' + q + ' left).');
+    out.paused = people.length > 0;
+    return out;
+  }
+  people.forEach(function (who) {
+    try {
+      sendEmail_(who.email, subject, ['Hi ' + (who.firstName || 'there') + ',', ''].concat(lines).join('\n'));
+      out.sent++;
+    } catch (e) {
+      out.failed++;
+      console.error('Discussion questions email failed: ' + e);
+    }
+  });
+  return out;
+}
+
+/**
+ * cgSaveQuestions {token, id?, sunday, passage, title, body, preacher?, email? (new only)} → {item, emailed, emailFailed,
+ * emailPaused}. Elders only. One live set per sermon date. email: true on a NEW post emails the group leaders once
+ * (emailedAt is set under the lock first); an edit never emails.
+ */
+function cgSaveQuestions_(p) {
+  var g = requireCgAdmin_(p);
+  if (g.error) return g.error;
+  var isNew = p.id === undefined || p.id === null || p.id === '';
+  if (!isNew && !cgIdOk_(p.id)) return invalid_('Unknown questions.');
+  var sunday = typeof p.sunday === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(p.sunday) ?
+    preachingYmd_(Number(p.sunday.slice(0, 4)), Number(p.sunday.slice(5, 7)), Number(p.sunday.slice(8))) : '';
+  if (!sunday) return invalid_('Pick the sermon date.', 'sunday');
+  var raw = { passage: optStr_(p.passage), title: optStr_(p.title), preacher: optStr_(p.preacher), body: optStr_(p.body) };
+  var bad = Object.keys(raw).filter(function (k) { return raw[k] === null; })[0];
+  if (bad) return invalid_('That must be text.', bad);
+  if (p.email !== undefined && typeof p.email !== 'boolean') return invalid_('email must be true or false.', 'email');
+  var fields = { sunday: sunday, passage: cleanLine_(raw.passage, PREACHING_MAX.passage), title: cleanLine_(raw.title, CG_GUIDE_TITLE_MAX),
+    preacher: cleanLine_(raw.preacher, PREACHING_MAX.preacher), body: cleanText_(raw.body, CG_BODY_MAX) };
+  if (!fields.passage) return invalid_('Add the passage.', 'passage');
+  if (!fields.title) return invalid_('Add the sermon title.', 'title');
+  if (reservedTestText_(fields.title)) return reservedFail_('title');
+  if (!fields.body) return invalid_('Paste the questions.', 'body');
+  if (raw.body.length > CG_BODY_MAX) return invalid_('That is too long. Keep it under ' + CG_BODY_MAX + ' characters.', 'body');
+  var mail = isNew && p.email === true;
+  var res = withLock_(function () {
+    var table = readTable_('CgQuestions');
+    var now = isoNow_();
+    var live = table.rows.filter(function (r) { return r.id && !r.deletedAt && cgQuestionInScope_(r); });
+    var row = isNew ? null : live.filter(function (r) { return r.id === p.id; })[0];
+    if (!isNew && !row) return fail_('not-found', 'Those questions were not found. They may have been deleted.');
+    if (live.some(function (r) { return ymd_(r.sunday) === sunday && r !== row; })) {
+      return invalid_('Questions for that date are already posted. Open them in Materials to change them.', 'sunday');
+    }
+    if (isNew) {
+      var obj = { id: Utilities.getUuid(), emailedAt: mail ? now : '', createdBy: g.auth.person.id, createdAt: now, updatedAt: now,
+        deletedAt: '' };
+      Object.keys(fields).forEach(function (k) { obj[k] = fields[k]; });
+      row = asStored_('CgQuestions', obj, appendRow_('CgQuestions', obj));
+    } else {
+      fields.updatedAt = now;
+      updateRow_(table, row, fields);
+    }
+    log_(g.auth.person.id, isNew ? 'cg.questions.add' : 'cg.questions.update', 'cg', row.id, '', 'sunday=' + sunday + '; title=' + fields.title);
+    return { ok: true, item: cgPublicQuestions_(row), emailed: 0, emailFailed: 0, emailPaused: false };
+  });
+  if (!res.ok || !mail) return res;
+  try {                                                   // after the lock: sending is slow, and the post already stands
+    var r = sendQuestionEmails_(cgQuestionRecipients_(g.auth.person.id).people, 'Discussion questions: ' + fields.title,
+      cgQuestionsPostedLines_(res.item));
+    res.emailed = r.sent;
+    res.emailFailed = r.failed;
+    res.emailPaused = r.paused;
+  } catch (e) {
+    res.emailFailed = 1;
+    console.error('cgSaveQuestions email: ' + e);
+  }
+  return res;
+}
+
+function cgQuestionsPostedLines_(q) {
+  return ['The discussion questions for ' + cgLongDay_(q.sunday) + ' are in ' + appName_() + '. The sermon is “' + q.title + '” from ' +
+    q.passage + '.', '', 'Open ' + appName_() + ' from your Home Screen and tap Community Groups. They are also in Guide › Materials.', '',
+    'In a browser: ' + cgQuestionsUrl_() + '#guide/' + encodeURIComponent(q.id)];
+}
+
+/** cgDeleteQuestions {token, id} → {id}. Elders only. Soft delete. */
+function cgDeleteQuestions_(p) {
+  var g = requireCgAdmin_(p);
+  if (g.error) return g.error;
+  if (!cgIdOk_(p.id)) return invalid_('Unknown questions.');
+  return withLock_(function () {
+    var table = readTable_('CgQuestions');
+    var row = table.rows.filter(function (r) { return r.id === p.id && !r.deletedAt && cgQuestionInScope_(r); })[0];
+    if (!row) return fail_('not-found', 'Those questions were not found. They may have been deleted.');
+    var now = isoNow_();
+    updateRow_(table, row, { deletedAt: now, updatedAt: now });
+    log_(g.auth.person.id, 'cg.questions.delete', 'cg', row.id, '', 'sunday=' + ymd_(row.sunday));
+    return { ok: true, id: row.id };
+  });
+}
+
+/** Do groups discuss the sermon of this date? (CG_Q_WEEKS; a year with nothing listed counts as yes.) */
+function cgQuestionWeek_(ymd) {
+  var year = ymd.slice(0, 4);
+  var listed = CG_Q_WEEKS.filter(function (w) { return w[0].slice(0, 4) === year; });
+  return !listed.length || listed.some(function (w) { return ymd >= w[0] && ymd <= w[1]; });
+}
+
+/**
+ * Who gets the reminder for one sermon: the elder(s) named in the calendar's Preacher column ("A / Maybe B" is read as two
+ * names), else every elder (a guest, someone who isn't an elder and so can't post, or a blank).
+ */
+function cgQuestionPreachers_(preacher) {
+  var key = function (v) { return String(v || '').toLowerCase().replace(/\s+/g, ' ').trim(); };
+  var names = String(preacher || '').split(/\s*[\/,&+]\s*|\s+and\s+/i).map(key).filter(Boolean);
+  var elders = readTable_('People').rows.filter(function (r) {
+    return r.id && bool_(r.active) && hasAnyRole_(parseRoles_(r.roles), CG_ADMIN_ROLES) && isEmail_(normEmail_(r.email)) &&
+      TEST_MODE === (String(r.name).indexOf(TEST_PREFIX) === 0);
+  });
+  var named = elders.filter(function (r) { return names.indexOf(key(r.name)) !== -1; });
+  return { named: named.length > 0, people: (named.length ? named : elders).map(function (r) {
+    return { email: normEmail_(r.email), firstName: String(r.name || '').split(' ')[0] };
+  }) };
+}
+
+/**
+ * The Thursday reminder. Called by the hourly syncs, so there is no trigger to set up; it does nothing except on a Thursday
+ * from CG_Q_REMIND_HOUR on, once per sermon date. Returns what it did (for tests and the log). Never throws.
+ */
+function remindQuestions_() {
+  try {
+    var tz = hubTimezone_();
+    var now = new Date(nowMs_());
+    if (Utilities.formatDate(now, tz, 'EEE') !== 'Thu' || Number(Utilities.formatDate(now, tz, 'H')) < CG_Q_REMIND_HOUR) return 'not-now';
+    var sunday = addDaysYmd_(todayIn_(tz), 3);
+    if (!cgQuestionWeek_(sunday)) return 'off-week';
+    if (!ensureTab_('CgQuestions') || !ensureTab_('PreachingCalendar')) return 'busy';
+    if (cgLiveQuestions_().some(function (r) { return ymd_(r.sunday) === sunday; })) return 'posted';
+    var claimed = withLock_(function () {                 // two syncs can run at once: only one may send
+      var props = PropertiesService.getScriptProperties();
+      if (props.getProperty(CG_Q_REMINDED_PROP) === sunday) return { ok: true, done: true };
+      props.setProperty(CG_Q_REMINDED_PROP, sunday);
+      return { ok: true };
+    });
+    if (!claimed.ok) return 'busy';
+    if (claimed.done) return 'already';
+    var row = readTable_('PreachingCalendar').rows.filter(function (r) {
+      return r.id && !r.deletedAt && r.source === PREACHING_SOURCE && preachingRowInScope_(r) && ymd_(r.date) === sunday;
+    })[0];
+    var cal = row ? publicPreaching_(row) : { passage: '', preacher: '' };
+    var to = cgQuestionPreachers_(cal.preacher);
+    var day = cgLongDay_(sunday);
+    var first = to.named ?
+      'You’re preaching ' + (cal.passage ? '“' + cal.passage + '” ' : '') + 'on ' + day + ', and the discussion questions aren’t in ' + appName_() + ' yet.' :
+      (cal.preacher ? cal.preacher + ' is on the calendar to preach on ' + day : 'The calendar has nobody to preach on ' + day) +
+        ', and the discussion questions aren’t in ' + appName_() + ' yet.';
+    var r = sendQuestionEmails_(to.people, 'Discussion questions for ' + day + ' are due tomorrow',
+      [first + ' They’re due to group leaders on Friday.', '',
+        'To post them, open ' + appName_() + ' from your Home Screen, then Community Groups › Guide › Post questions.', '',
+        'In a browser: ' + cgQuestionsUrl_() + '#guide', '', 'If groups are off that week, you can ignore this.']);
+    console.log('remindQuestions_: ' + sunday + ' sent=' + r.sent + ' failed=' + r.failed + ' paused=' + r.paused);
+    if (!r.sent && to.people.length) {                    // nothing went out (low allowance, mail trouble): try again next hour
+      PropertiesService.getScriptProperties().deleteProperty(CG_Q_REMINDED_PROP);
+      return r.paused ? 'paused' : 'failed';
+    }
+    return 'sent:' + r.sent;
+  } catch (e) {
+    console.error('remindQuestions_: ' + e);
+    return 'error';
+  }
+}
+
+/**
+ * Optional, by hand from the editor: sends ONE sample of each email to the first person in the People tab (the hub's owner,
+ * the row initHub made). Nobody else gets anything and nothing is saved.
+ */
+function sendSampleQuestionEmails() {
+  var me = readTable_('People').rows.filter(function (r) { return r.id && bool_(r.active) && hasAnyRole_(parseRoles_(r.roles), CG_ADMIN_ROLES); })[0];
+  if (!me) throw new Error('No active elder in the People tab.');
+  var to = [{ email: normEmail_(me.email), firstName: String(me.name || '').split(' ')[0] }];
+  var a = sendQuestionEmails_(to, 'SAMPLE: Discussion questions: Coming Home',
+    cgQuestionsPostedLines_({ id: 'sample', sunday: '2027-01-17', title: 'Coming Home', passage: 'Luke 15:11-32' }));
+  console.log('Sample sent to the owner only: ' + a.sent);
+  return a.sent;
+}
+
 /* ---- elder admin ---- */
 
 /**
@@ -3941,7 +4221,7 @@ function cgAdmin_(p) {
 /* ---- one-time setup + import (run from the Apps Script editor) ---- */
 
 /**
- * Run ONCE from the editor (Run › setupCommunityGroups). Creates the 8 Community Groups tabs with their headers. Safe to
+ * Run ONCE from the editor (Run › setupCommunityGroups). Creates the Community Groups tabs with their headers. Safe to
  * run again: existing tabs and their rows are left exactly as they are (a tab with unexpected headers stops it with an
  * error instead of being changed).
  */
@@ -7009,6 +7289,7 @@ function setupPreachingSync() {
  */
 function syncPreachingCalendar() {
   var r;
+  if (!TEST_MODE) remindQuestions_();   // Thursday reminder for discussion questions (does nothing at any other time)
   try {
     r = syncPreachingCalendar_();
   } catch (err) {
@@ -9576,6 +9857,34 @@ function runTests() {
     var gdDel = cgDeleteGuide_({ token: tkE1, id: gl.item.id });
     check('cg: guide delete is soft', gdDel.ok && !!findById_(readTable_('CgGuide').rows, gl.item.id).deletedAt &&
       !cgListGuide_({ token: tkE1 }).links.some(function (x) { return x.id === gl.item.id; }));
+
+    // Weekly discussion questions.
+    var qOk = { token: tkE1, sunday: '2031-01-05', passage: 'Luke 15:11-32', title: TEST_PREFIX + 'Coming Home', preacher: 'Sample', body: '1. What?\\n2. =Why?' };
+    var qWith = function (o) { var c = {}; Object.keys(qOk).forEach(function (k) { c[k] = qOk[k]; }); Object.keys(o).forEach(function (k) { c[k] = o[k]; }); return c; };
+    check('cg questions: writes are elder-only', cgSaveQuestions_(qWith({ token: tkL1 })).error === 'forbidden' &&
+      cgDeleteQuestions_({ token: tkL1, id: 'x' }).error === 'forbidden' && cgSaveQuestions_(qWith({ token: tkNo })).error === 'forbidden');
+    check('cg questions: validation', ['sunday', 'passage', 'title', 'body'].every(function (k) {
+      var o = {}; o[k] = ''; return cgSaveQuestions_(qWith(o)).field === k; }) && cgSaveQuestions_(qWith({ sunday: '2031-02-30' })).field === 'sunday' &&
+      cgSaveQuestions_(qWith({ email: 'yes' })).field === 'email');
+    var qMails = sentEmails.length;
+    var q1 = cgSaveQuestions_(qWith({ email: true }));
+    var qTo = sentEmails.slice(qMails).map(function (m) { return m.to; });
+    check('cg questions: a post emails leaders and support leaders once each, never members, the poster or turned-off accounts',
+      q1.ok && q1.emailed === qTo.length && qTo.length > 0 && qTo.indexOf(cgEmail('l1')) !== -1 && qTo.indexOf(cgEmail('m1')) === -1 &&
+      qTo.indexOf(cgEmail('off')) === -1 && qTo.indexOf(cgEmail('e1')) === -1 &&
+      qTo.every(function (x, i) { return qTo.indexOf(x) === i && x.indexOf(TEST_PREFIX) === 0; }), { q: q1, to: qTo.length });
+    check('cg questions: one set per date; an edit never emails', cgSaveQuestions_(qOk).field === 'sunday' &&
+      cgSaveQuestions_(qWith({ id: q1.item.id, title: TEST_PREFIX + 'Home', email: true })).item.title === TEST_PREFIX + 'Home' &&
+      sentEmails.length === qMails + qTo.length);
+    var qL = cgListGuide_({ token: tkL1 });
+    check('cg questions: leaders read them (no email list); Home and the overview carry the latest without its text',
+      qL.questions.length === 1 && qL.questions[0].body === '1. What?\\n2. =Why?' && qL.questionsEmail === undefined &&
+      cgListGuide_({ token: tkE1 }).questionsEmail.count >= 1 && cgOverview_({ token: tkL1 }).questions.id === q1.item.id &&
+      cgOverview_({ token: tkL1 }).questions.body === undefined && getHome_({ token: tkL1 }).questions.id === q1.item.id &&
+      getHome_({ token: tkNo }).questions === null, qL.questions);
+    check('cg questions: delete is soft and frees the date', cgDeleteQuestions_({ token: tkE1, id: q1.item.id }).ok &&
+      !cgListGuide_({ token: tkL1 }).questions.length && cgDeleteQuestions_({ token: tkE1, id: q1.item.id }).error === 'not-found' &&
+      cgSaveQuestions_(qOk).ok);
 
     // Remove a team member (soft; person and roles untouched).
     var rmL2 = cgRemoveMember_({ token: tkE1, id: mL2.member.id });

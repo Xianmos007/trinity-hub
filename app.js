@@ -1580,6 +1580,7 @@
       else { o.url = r.url; o.needsLink = !r.url; }
       return o;
     }
+    const questionLeaders = function () { return members().filter(function (m) { return m.teamRole === "leader" || m.teamRole === "support"; }); };
     const liveQuestions = function () {
       return mockQuestions.filter(function (q) { return !q.deletedAt; }).sort(function (a, b) { return a.sunday < b.sunday ? 1 : -1; });
     };
@@ -1829,6 +1830,7 @@
       case "cgListGuide": {
         const rows = liveGuide().map(publicGuide);
         return { ok: true, canEdit: elder, questions: liveQuestions().map(mockClone),
+          questionsEmail: elder ? { count: questionLeaders().length, groups: liveGroups().map(function (x) { return x.name; }) } : undefined,
           pages: rows.filter(function (r) { return r.kind === "page"; }).sort(function (a, b) { return a.order - b.order; }),
           links: rows.filter(function (r) { return r.kind === "link" && (elder || !r.needsLink); })
             .sort(function (a, b) { return a.createdAt < b.createdAt ? 1 : -1; }) };
@@ -1876,7 +1878,7 @@
         if (!q) { q = { id: "mock-dq-" + (++mockSeq), kind: "questions", createdAt: now, deletedAt: "" }; mockQuestions.push(q); }
         Object.assign(q, { title: title, passage: passage, sunday: body.sunday, preacher: txt(body.preacher, 120), body: text });
         // The live server would email leaders here (first post only, and only when asked).
-        return { ok: true, item: mockClone(q), emailed: !body.id && body.email === true ? members().filter(function (m) { return m.teamRole === "leader" || m.teamRole === "support"; }).length : 0 };
+        return { ok: true, item: mockClone(q), emailed: !body.id && body.email === true ? questionLeaders().length : 0, emailFailed: 0, emailPaused: false };
       }
       case "cgDeleteQuestions": {
         if (!elder) return ADMIN_ONLY;
@@ -6639,11 +6641,18 @@
     $("dqTitle").value = q ? q.title : "";
     if (q) dqTouched = { dqPassage: true, dqTitle: true };
     $("dqEmailWrap").hidden = !!q;
+    const to = (state.cgGuide && state.cgGuide.questionsEmail) || null;
+    $("dqEmailTo").hidden = !!q || !to;
+    if (to) $("dqEmailTo").textContent = to.count
+      ? "Goes to " + plural(to.count, "leader", "leaders") + " in " + dqNames(to.groups) + "."
+      : "No group has a leader with an account yet, so nobody would get it.";
     $("dqDeleteWrap").hidden = !q;
     $("dqSave").querySelector(".btn-label").textContent = q ? "Save changes" : "Post to Materials";
     dqPickSunday();
     dqCount();
   }
+
+  function dqNames(a) { return a.length < 2 ? a.join("") : a.slice(0, -1).join(", ") + " and " + a[a.length - 1]; }
 
   function dqRow() { return (state.dqSundays || []).filter(function (r) { return r.date === $("dqSunday").value; })[0] || null; }
 
@@ -6689,7 +6698,10 @@
       state.cgGuideSeg = "links";
       renderGuide();
       window.scrollTo(0, 0);
-      toast(was ? "Saved." : res.emailed ? "Posted, and " + plural(res.emailed, "leader", "leaders") + " emailed." : "Posted.");
+      toast(was ? "Saved."
+        : res.emailPaused ? "Posted. The email didn’t go out because today’s email limit is close."
+        : res.emailFailed ? "Posted. " + plural(res.emailed, "leader", "leaders") + " emailed, but " + res.emailFailed + " didn’t go through."
+        : res.emailed ? "Posted, and " + plural(res.emailed, "leader", "leaders") + " emailed." : "Posted.");
       cgRefreshOverview();
       return;
     }

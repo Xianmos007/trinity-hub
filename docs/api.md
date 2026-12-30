@@ -1026,10 +1026,28 @@ updatedAt}`. Guide item: `{id, kind, title, subtitle, note, featured, order, cre
 | `cgRemoveMember` | elder | `{token, id}` → `{id}` (soft `removedAt`) |
 | `cgLinkHouseholdPerson` | elder | `{token, householdPersonId, personId \| ""}` → `{householdPersonId, linked}`. Links a church-list person to an existing **active** hub account by hand (for emails that differ), or unlinks with `""`. Refused (`validation-error`) for children (`isChild`, or an `age` under 18) and inactive accounts; `not-found` for a removed person / household or unknown account. A pointer only: no `People` change, no membership. Logs `cg.link` / `cg.unlink` |
 | `cgSetFamilyRole` | elder; the group's `leader` (guardrails above) | `{token, groupId, householdPersonId, teamRole: "leader" \| "support" \| "connector" \| "member" \| "none"}` → group detail + `{account: "linked" \| "existing" \| "created" \| "none", grantedAreaRole}`. **No email, name or person id of an account is in the request**: everything comes from the church list on the server. See "cgSetFamilyRole rules" below |
-| `cgListGuide` | area | `{token}` → `{pages, links, canEdit}`; links that still need a link (old uploads) only for elders |
+| `cgListGuide` | area | `{token}` → `{pages, links, questions, canEdit}`; links that still need a link (old uploads) only for elders. Elders also get `questionsEmail: {count, groups}` (who a new post's email reaches) |
+| `cgSaveQuestions` | elder | `{token, id?, sunday (YYYY-MM-DD), passage (≤200), title (≤120), body (≤20,000), preacher? (≤120), email? (new only)}` → `{item, emailed, emailFailed, emailPaused}`. One live set per `sunday`. See [discussion questions](#weekly-discussion-questions-dec-30-2026) |
+| `cgDeleteQuestions` | elder | `{token, id}` → `{id}` (soft `deletedAt`; the date can be posted again) |
 | `cgSaveGuide` | elder | `{token, id?, kind (create), title (≤120), …}` page: `body` (≤20,000, required), `subtitle?`, `order?` (1–9999); link: `url` (https only, ≤500), `note?`, `featured?` → `{item}`. Kind can't change |
 | `cgDeleteGuide` | elder | `{token, id}` → `{id}` (soft `deletedAt`) |
 | `cgAdmin` | elder | `{token}` → `{groups (live by order, then archived), members, people: [{id, name, groupLeader, elder}] (active, no emails), unassignedLeaders, guests (all live groups, with groupName), households: {total, unplaced}}` |
+
+#### Weekly discussion questions (Dec 30, 2026)
+
+Tab `CgQuestions` (lazy): `id, sunday, title, passage, preacher, body, emailedAt, createdBy, createdAt, updatedAt, deletedAt`. It is its own
+tab, so an older `Code.gs` keeps working beside it. `questions[]` in `cgListGuide` is latest sermon first:
+`{id, kind: "questions", sunday, title, passage, preacher, body, createdAt, updatedAt}`. `cgOverview.questions` and `getHome.questions`
+are the latest set without `body`, or `null` (`getHome`: `null` outside the area).
+
+- **Email**: only the first post, only with `email: true`, never on an edit. To active leaders and support leaders of live groups, once
+  each, never the poster. Groups whose name matches `CG_Q_OWN_CONTENT_RE` (marriage, relational wisdom, training) have their own
+  material and are skipped. The post is saved first; a mail failure never undoes it. `emailPaused`: the daily allowance was low, nothing sent.
+- **Reminder**: `remindQuestions_()` runs at the start of `syncPreachingCalendar()` and `syncPlanningCenter()` (both hourly), so it needs no
+  trigger. On Thursdays from `CG_Q_REMIND_HOUR`, if Sunday's date is inside `CG_Q_WEEKS` and has no questions, one email goes to the
+  elder the preaching calendar names, else to all elders. Script Property `QUESTIONS_REMINDED_FOR` keeps it to one per date.
+  **`CG_Q_WEEKS` lists 2027 only: add each new year's weeks.** A year with none listed is reminded every week.
+- `sendSampleQuestionEmails()`: run by hand; mails samples to the first active elder in `People` and nobody else.
 
 #### `cgSetFamilyRole` rules (Dec 16, 2026; design consult `build-cg-people-link-consult.log`)
 
