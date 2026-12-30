@@ -462,6 +462,9 @@
           areas: mockAreasFor(me.roles, me.id),
           thisWeek: wk.thisWeek,
           topProject: wk.topProject,
+          questions: mockHas(me.roles, ["elder", "group_leader"]) ? mockQuestions.filter(function (q) { return !q.deletedAt; })
+            .sort(function (a, b) { return a.sunday < b.sunday ? 1 : -1; })
+            .map(function (q) { return { id: q.id, createdAt: q.createdAt }; })[0] || null : null,
           device: { id: dev.id, label: dev.label, createdAt: dev.createdAt, lastSeenAt: dev.lastSeenAt, revoked: false }
         };
       }
@@ -950,6 +953,18 @@
       url: "https://docs.google.com/spreadsheets/d/example-signup/edit" },
     { id: "mock-guide-6", kind: "link", title: "Welcome night slides", note: "Uploaded file in the old app", featured: false, url: "" }
   ].map(function (r, i) { return Object.assign({ createdAt: mockIso(30 - i), updatedAt: mockIso(10 - i), deletedAt: "" }, r); });
+  // Weekly discussion questions (kind "questions"): sunday = the sermon's date, passage + title + body as the elder pasted them.
+  const mockSunday = function (weeks) { return mockYmd((7 - new Date().getDay()) % 7 + weeks * 7); };
+  const mockQuestions = [
+    { weeks: -1, preacher: "Sample Preacher C", title: "Better Together", passage: "Ephesians 4:1-16",
+      body: "1. What stood out to you from Sunday?\n2. Paul asks for humility, gentleness and patience. Which one is hardest for you right now?\n3. What gifts do you see in the people in this room?\n4. Who could we encourage this week, and how?" },
+    { weeks: -2, preacher: "Sample Preacher B", title: "Joy in Hard Places", passage: "James 1:2-12",
+      body: "What is a trial you have come through?\nHow did God use it?\nWhat does James say steadfastness leads to?\nHow can we pray for each other this week?" }
+  ].map(function (q, i) {
+    return { id: "mock-dq-" + (i + 1), kind: "questions", title: q.title, passage: q.passage, sunday: mockSunday(q.weeks), preacher: q.preacher,
+      body: q.body, createdAt: new Date(mockSunday(q.weeks) + "T12:00:00").toISOString(), deletedAt: "" };
+  });
+  mockQuestions.forEach(function (q) { q.createdAt = new Date(Date.parse(q.createdAt) - 2 * MOCK_DAY).toISOString(); });
   const MOCK_CG_RANK = { leader: 0, support: 1, connector: 2, member: 3 };
 
   /* ---- Journey Class mock: the same made-up demo people as seedJourneyDemo in Code.gs, and a port of jcBundle_ ---- */
@@ -1565,6 +1580,9 @@
       else { o.url = r.url; o.needsLink = !r.url; }
       return o;
     }
+    const liveQuestions = function () {
+      return mockQuestions.filter(function (q) { return !q.deletedAt; }).sort(function (a, b) { return a.sunday < b.sunday ? 1 : -1; });
+    };
     const liveGuide = function () { return mockCgGuide.filter(function (r) { return !r.deletedAt; }); };
     const txt = function (v, max) { return String(v == null ? "" : v).replace(/[<>]/g, " ").replace(/\s+/g, " ").trim().slice(0, max); };
 
@@ -1573,7 +1591,9 @@
         const all = liveGroups().map(summary);
         const my = all.filter(function (g) { return g.mine; });
         const featured = liveGuide().filter(function (r) { return r.kind === "link" && r.featured && r.url; })[0];
+        const dq = liveQuestions()[0];
         return { ok: true, isAdmin: elder, myGroups: my, groups: elder ? all : my, featured: featured ? publicGuide(featured) : null,
+          questions: dq ? { id: dq.id, title: dq.title, passage: dq.passage, sunday: dq.sunday, createdAt: dq.createdAt } : null,
           guidePages: liveGuide().filter(function (r) { return r.kind === "page"; }).length };
       }
       case "cgGetGroup": {
@@ -1808,7 +1828,7 @@
       }
       case "cgListGuide": {
         const rows = liveGuide().map(publicGuide);
-        return { ok: true, canEdit: elder,
+        return { ok: true, canEdit: elder, questions: liveQuestions().map(mockClone),
           pages: rows.filter(function (r) { return r.kind === "page"; }).sort(function (a, b) { return a.order - b.order; }),
           links: rows.filter(function (r) { return r.kind === "link" && (elder || !r.needsLink); })
             .sort(function (a, b) { return a.createdAt < b.createdAt ? 1 : -1; }) };
@@ -1839,6 +1859,31 @@
           mockCgGuide.push(r);
         } else Object.assign(r, fields);
         return { ok: true, item: publicGuide(r) };
+      }
+      case "cgSaveQuestions": {
+        if (!elder) return ADMIN_ONLY;
+        const title = txt(body.title, 120);
+        const passage = txt(body.passage, 200);
+        const text = String(body.body || "").replace(/\r\n?/g, "\n").trim().slice(0, 20000);
+        if (!YMD_RE.test(String(body.sunday || ""))) return bad("Pick the sermon date.", "sunday");
+        if (!passage) return bad("Add the passage.", "passage");
+        if (!title) return bad("Add the sermon title.", "title");
+        if (!text) return bad("Paste the questions.", "body");
+        const same = liveQuestions().filter(function (q) { return q.sunday === body.sunday && q.id !== body.id; })[0];
+        if (same) return bad("Questions for that date are already posted.", "sunday");
+        let q = body.id ? liveQuestions().filter(function (x) { return x.id === body.id; })[0] : null;
+        if (body.id && !q) return { ok: false, error: "not-found", message: "Those questions were not found. They may have been deleted." };
+        if (!q) { q = { id: "mock-dq-" + (++mockSeq), kind: "questions", createdAt: now, deletedAt: "" }; mockQuestions.push(q); }
+        Object.assign(q, { title: title, passage: passage, sunday: body.sunday, preacher: txt(body.preacher, 120), body: text });
+        // The live server would email leaders here (first post only, and only when asked).
+        return { ok: true, item: mockClone(q), emailed: !body.id && body.email === true ? members().filter(function (m) { return m.teamRole === "leader" || m.teamRole === "support"; }).length : 0 };
+      }
+      case "cgDeleteQuestions": {
+        if (!elder) return ADMIN_ONLY;
+        const q = liveQuestions().filter(function (x) { return x.id === body.id; })[0];
+        if (!q) return { ok: false, error: "not-found", message: "Those questions were not found. They may have been deleted." };
+        q.deletedAt = now;
+        return { ok: true, id: q.id };
       }
       case "cgDeleteGuide": {
         if (!elder) return ADMIN_ONLY;
@@ -2575,7 +2620,7 @@
     // (cgListGuide), the elder admin (cgAdmin) and its Groups/Leaders/Guests filter, and the "Add people" picker list.
     cg: null, cgGroup: null, cgFilter: "people", cgGuide: null, cgAdmin: null, cgAdmFilter: "groups", cgPick: null,
     // Dec 11: the Guide's Guide/Materials segment, and which family cards are expanded on the group screen.
-    cgGuideSeg: "pages", cgOpen: {},
+    cgGuideSeg: "pages", cgOpen: {}, dqEdit: null, dqSundays: null, dqAll: false,
     // Journey Class: the journeyGet bundle, which term is shown (null = the current one), the Attendance and Childcare
     // week, and the Invite filter (open | mine | committed | parked).
     jc: null, jcTermId: null, jcWeek: 0, jcCcWeek: 0, jcInvite: "open",
@@ -2650,6 +2695,9 @@
     state.cgAdmFilter = "groups";
     state.cgPick = null;
     state.cgGuideSeg = "pages";
+    state.dqEdit = null;
+    state.dqSundays = null;
+    state.dqAll = false;
     state.cgOpen = {};
     state.jc = null;
     state.jcTermId = null;
@@ -2941,7 +2989,8 @@
       tile.appendChild(chip);
       tile.appendChild(el("span", "area-title", a.title));
       // A second line only when it says something new: a live count, or that the area isn't open yet.
-      const sub = !href ? "Coming soon" : a.key === "projects" && due > 0 ? due + " due this week" : "";
+      const sub = !href ? "Coming soon" : a.key === "projects" && due > 0 ? due + " due this week"
+        : a.key === "community_groups" && state.home && dqIsNew(state.home.questions) ? "New questions" : "";
       if (sub) tile.appendChild(el("span", "area-sub", sub));
       grid.appendChild(tile);
       n++;
@@ -5077,6 +5126,10 @@
     badge.textContent = n ? (n > 99 ? "99+" : String(n)) : "";
     if (n) slot.setAttribute("aria-label", "My group, " + plural(n, "new guest", "new guests"));
     else slot.removeAttribute("aria-label");
+    const fresh = !!state.cg && dqIsNew(state.cg.questions);
+    $("cgGuideBadge").hidden = !fresh;
+    if (fresh) $("cgTabGuide").setAttribute("aria-label", "Guide, new discussion questions");
+    else $("cgTabGuide").removeAttribute("aria-label");
     const active = cgActiveTab();
     let cur = null;
     Array.prototype.forEach.call(nav.querySelectorAll("a[data-cgtab]"), function (a) {
@@ -5265,7 +5318,11 @@
       body.appendChild(none);
     }
 
-    // From the Guide: the one dark card on this screen, after the group itself
+    // This week's discussion questions, until this phone has opened them
+    const fresh = dqIsNew(d.questions);
+    if (fresh) body.appendChild(dqFeature(d.questions));
+
+    // From the Guide, after the group itself. One dark card per screen: the Guide steps back while there are new questions.
     body.appendChild(cgHomeGuideCard());
 
     // New this week: a featured guide link
@@ -5310,7 +5367,8 @@
       const at = String(p.updatedAt || p.createdAt || "");
       if (!latest || at > String(latest.updatedAt || latest.createdAt || "")) { latest = p; idx = i; }
     });
-    const card = el("section", "card brand cg-guidecard cg-lift");
+    const quiet = dqIsNew(state.cg && state.cg.questions); // new questions take the dark card
+    const card = el("section", "card" + (quiet ? "" : " brand") + " cg-guidecard cg-lift");
     card.id = "cgHomeGuide";
     const top = el("div", "row cg-guide-top");
     top.appendChild(cgTile("guide"));
@@ -5323,7 +5381,7 @@
     card.appendChild(top);
     const foot = el("div", "row between cg-guide-foot");
     foot.appendChild(el("span", "small muted", n ? plural(n, "page", "pages") + " in the Guide" : "Materials and how-tos"));
-    const go = el("a", "btn white");
+    const go = el("a", quiet ? "btn sage" : "btn white");
     go.href = latest ? "#guide/" + encodeURIComponent(latest.id) : "#guide";
     if (latest) cgArrowLabel(go, "Read");
     else go.textContent = "Open the Guide";
@@ -6198,7 +6256,7 @@
 
   function loadGuide() {
     if (state.cgGuide) renderGuide();
-    else { $("cgGuideSkel").hidden = false; $("cgGuideBody").hidden = true; }
+    else { $("cgGuideSkel").hidden = false; $("cgGuideBody").hidden = true; $("dqForm").hidden = true; }
     fetchGuide(function (err) {
       if (!err) { if (!$("viewGuide").hidden) renderGuide(); return; }
       if (!state.cgGuide) showListError($("cgGuideSkel"), $("cgGuideBody"), err, loadGuide);
@@ -6213,15 +6271,22 @@
     body.textContent = "";
     const pages = Array.isArray(d.pages) ? d.pages : [];
     const links = Array.isArray(d.links) ? d.links : [];
+    const questions = Array.isArray(d.questions) ? d.questions : [];
     const seg = el("div", "seg cg-lift");
     seg.setAttribute("role", "group");
     seg.setAttribute("aria-label", "Show");
-    [["pages", "Guide" + (pages.length ? " · " + pages.length : "")], ["links", "Materials" + (links.length ? " · " + links.length : "")]].forEach(function (o) {
+    const tabs = [["pages", "Guide" + (pages.length ? " · " + pages.length : "")],
+      ["links", "Materials" + (links.length + questions.length ? " · " + (links.length + questions.length) : "")]];
+    if (d.canEdit) tabs.push(["ask", "Post questions"]);
+    else if (state.cgGuideSeg === "ask") state.cgGuideSeg = "links";
+    if (tabs.length > 2) seg.classList.add("three");
+    tabs.forEach(function (o) {
       const b = el("button", "", o[1]);
       b.type = "button";
       b.setAttribute("aria-pressed", state.cgGuideSeg === o[0] ? "true" : "false");
       b.addEventListener("click", function () {
         if (state.cgGuideSeg === o[0]) return;
+        if (o[0] === "ask") dqStart(null);
         state.cgGuideSeg = o[0];
         renderGuide();
       });
@@ -6229,7 +6294,10 @@
     });
     body.appendChild(seg);
 
-    if (state.cgGuideSeg !== "links") {
+    $("dqForm").hidden = state.cgGuideSeg !== "ask";
+    if (state.cgGuideSeg === "ask") {
+      dqLoadSundays();
+    } else if (state.cgGuideSeg !== "links") {
       body.appendChild(el("p", "small muted cg-lift", "The Leaders’ Guide, section by section, to read anytime."));
       if (d.canEdit) body.appendChild(actionBtn("btn sage block cg-lift", "Add page", function () { openGuideSheet(null, "page"); }));
       const list = el("div", "stack-sm");
@@ -6248,9 +6316,10 @@
       });
       body.appendChild(list);
     } else {
+      if (questions.length) body.appendChild(dqList(questions));
       if (d.canEdit) body.appendChild(actionBtn("btn sage block cg-lift", "Add material", function () { openGuideSheet(null, "link"); }));
       const list = el("div", "stack-sm");
-      if (!links.length) list.appendChild(emptyState("link", "No materials yet", d.canEdit ? "Add articles, videos or Drive files for leaders here." : "Materials show up here once an elder adds them."));
+      if (!links.length && !questions.length) list.appendChild(emptyState("link", "No materials yet", d.canEdit ? "Add articles, videos or Drive files for leaders here." : "Materials show up here once an elder adds them."));
       links.forEach(function (m) {
         const item = el("div", "cg-item cg-lift");
         const head = el("div", "cg-item-head cg-static cg-mat");
@@ -6312,6 +6381,8 @@
     body.textContent = "";
     $("cgPageSkel").hidden = true;
     body.hidden = false;
+    const q = page ? null : dqFind(id);
+    if (q) { dqRenderPage(q, body, d.canEdit); return; }
     if (!page) {
       $("cgPageTitle").textContent = "Guide";
       $("cgPageEdit").hidden = true;
@@ -6343,8 +6414,311 @@
 
   $("cgPageEdit").addEventListener("click", function () {
     const id = routeParam("guide");
+    const q = dqFind(id);
+    if (q) { dqStart(q); state.cgGuideSeg = "ask"; location.hash = "#guide"; return; }
     const page = state.cgGuide && (state.cgGuide.pages || []).filter(function (p) { return p.id === id; })[0];
     if (page) openGuideSheet(page, "page");
+  });
+
+  /* ---- weekly discussion questions: elders post them (Guide › Post questions), leaders read them in Materials ---- */
+
+  // Which questions this phone has opened, so "New" goes away once they're read. Ids only, newest 60.
+  const DQ_SEEN_KEY = "questions_seen";
+  const DQ_NEW_DAYS = 14;   // unread questions stop saying "New" after two weeks
+  const DQ_SHORT = 3;       // weeks shown before "Show earlier weeks"
+
+  function dqSeen() {
+    try { const a = JSON.parse(store.get(DQ_SEEN_KEY) || "[]"); return Array.isArray(a) ? a : []; } catch (e) { return []; }
+  }
+  function dqMarkSeen(id) {
+    const a = dqSeen();
+    if (a.indexOf(id) !== -1) return;
+    store.set(DQ_SEEN_KEY, JSON.stringify([id].concat(a).slice(0, 60)));
+    cgTabs();
+  }
+  function dqIsNew(q) {
+    return !!q && dqSeen().indexOf(q.id) === -1 && Date.now() - Date.parse(q.createdAt) < DQ_NEW_DAYS * 24 * 60 * 60 * 1000;
+  }
+  /** "Jan 3" (or "Sun, Jan 3"); the year only when it is more than six months away, so New Year weeks stay short. */
+  function dqDay(ymd, weekday) {
+    if (!YMD_RE.test(String(ymd || ""))) return "";
+    const d = new Date(ymd + "T00:00:00Z");
+    const opts = { month: "short", day: "numeric", timeZone: "UTC" };
+    if (weekday) opts.weekday = "short";
+    if (Math.abs(d.getTime() - Date.now()) > 183 * 24 * 60 * 60 * 1000) opts.year = "numeric";
+    return d.toLocaleDateString(undefined, opts);
+  }
+  /** "Sunday, January 3" */
+  function dqLongDay(ymd) {
+    if (!YMD_RE.test(String(ymd || ""))) return "";
+    return new Date(ymd + "T00:00:00Z").toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric", timeZone: "UTC" });
+  }
+  function dqFind(id) {
+    const list = state.cgGuide && Array.isArray(state.cgGuide.questions) ? state.cgGuide.questions : [];
+    return list.filter(function (q) { return q.id === id; })[0] || null;
+  }
+
+  /** The latest set: a green card, with "New" until this phone has opened it. Used in Materials and on Community Groups Home. */
+  function dqFeature(q) {
+    const a = el("a", "card brand dq-feature cg-lift");
+    a.href = "#guide/" + encodeURIComponent(q.id);
+    const top = el("span", "dq-tags");
+    top.appendChild(el("span", "pill sm dq-tag", "Discussion questions"));
+    if (dqIsNew(q)) top.appendChild(el("span", "pill amber sm", "New"));
+    a.appendChild(top);
+    a.appendChild(el("h2", "dq-feature-title", q.title));
+    a.appendChild(el("p", "dq-passage", q.passage));
+    const foot = el("div", "row between dq-feature-foot");
+    foot.appendChild(el("span", "small muted", dqLongDay(q.sunday)));
+    foot.appendChild(cgArrowLabel(el("span", "btn white"), "Open"));
+    a.appendChild(foot);
+    return a;
+  }
+
+  /** An earlier week, as a plain row. */
+  function dqCard(q) {
+    const a = el("a", "cg-item cg-item-head cg-lift dq-card");
+    a.href = "#guide/" + encodeURIComponent(q.id);
+    a.appendChild(cgTile("guide"));
+    const t = el("span", "grow");
+    t.appendChild(el("span", "name", q.title));
+    t.appendChild(el("span", "sub", q.passage));
+    const meta = el("span", "dq-meta");
+    meta.appendChild(el("span", "pill ok sm", "Discussion questions"));
+    meta.appendChild(el("span", "tiny muted", dqDay(q.sunday)));
+    t.appendChild(meta);
+    a.appendChild(t);
+    a.appendChild(icon("chev", "chev"));
+    return a;
+  }
+
+  function dqList(questions) {
+    const box = el("div", "stack-sm");
+    const all = state.dqAll || questions.length <= DQ_SHORT;
+    (all ? questions : questions.slice(0, DQ_SHORT)).forEach(function (q, i) { box.appendChild(i === 0 ? dqFeature(q) : dqCard(q)); });
+    if (!all) box.appendChild(actionBtn("btn ghost block cg-lift", "Show earlier weeks", function () { state.dqAll = true; renderGuide(); }));
+    return box;
+  }
+
+  /** Pasted text → [{type: "q" | "sub" | "head" | "text", text}]. Numbered or bulleted lines are questions; with no
+      numbers at all, every line that ends in "?" is one. Nothing is ever dropped or reworded. */
+  function dqParse(src) {
+    const lines = String(src || "").replace(/\r\n?/g, "\n").split("\n").map(function (s) { return s.replace(/[\u00a0\t]+/g, " ").trim(); }).filter(Boolean);
+    const NUM = /^(?:q(?:uestion)?\s*)?\d{1,2}\s*[.):]\s*/i;
+    const BUL = /^[-*•●▪◦–]\s*/;
+    const SUB = /^(?:[a-h]|[ivx]{1,4})[.)]\s+/i;
+    const numbered = lines.some(function (s) { return NUM.test(s); });
+    const bulleted = !numbered && lines.some(function (s) { return BUL.test(s); });
+    return lines.map(function (s) {
+      if (numbered && NUM.test(s)) return { type: "q", text: s.replace(NUM, "") };
+      if (numbered && (BUL.test(s) || SUB.test(s))) return { type: "sub", text: s.replace(BUL, "").replace(SUB, "") };
+      if (bulleted && BUL.test(s)) return { type: "q", text: s.replace(BUL, "") };
+      if (!numbered && !bulleted && /\?["”’)]*$/.test(s)) return { type: "q", text: s };
+      if (s.length <= 40 && !/[.!?,;]$/.test(s)) return { type: "head", text: s.replace(/^#+\s*/, "").replace(/:$/, "") };
+      return { type: "text", text: s };
+    });
+  }
+
+  /** The questions as leaders read them: one card each with its number, follow-ups inside the card, headings between. */
+  function dqQuestions(src) {
+    const box = el("div", "dq-text");
+    let n = 0;
+    let ol = null;
+    let last = null;
+    dqParse(src).forEach(function (b) {
+      if (b.type === "q") {
+        n++;
+        if (!ol) { ol = el("ol"); ol.start = n; box.appendChild(ol); }
+        const li = el("li", "dq-q cg-lift");
+        const num = el("span", "dq-num", String(n));
+        num.setAttribute("aria-hidden", "true"); // the list numbers itself for screen readers
+        li.appendChild(num);
+        last = el("div", "grow");
+        const p = el("p");
+        cgInline(p, b.text);
+        last.appendChild(p);
+        li.appendChild(last);
+        ol.appendChild(li);
+      } else if (b.type === "sub" && ol) {
+        let ul = last.querySelector("ul");
+        if (!ul) { ul = el("ul"); last.appendChild(ul); }
+        const li = el("li");
+        cgInline(li, b.text);
+        ul.appendChild(li);
+      } else {
+        ol = null;
+        const p = el(b.type === "head" ? "h2" : "p", b.type === "head" ? "dq-head" : "dq-note");
+        cgInline(p, b.text);
+        box.appendChild(p);
+      }
+    });
+    return box;
+  }
+
+  function dqRenderPage(q, body, canEdit) {
+    $("cgPageTitle").textContent = "Discussion questions";
+    $("cgPageEdit").hidden = !canEdit;
+    state.cgGuideSeg = "links"; // Back goes to Materials, where the card is
+    const hero = el("section", "card brand dq-hero");
+    hero.appendChild(el("h1", "", q.title));
+    hero.appendChild(el("p", "dq-passage", q.passage));
+    hero.appendChild(el("p", "small muted dq-when", [dqLongDay(q.sunday), q.preacher].filter(Boolean).join(" · ")));
+    body.appendChild(hero);
+    body.appendChild(dqQuestions(q.body));
+    const foot = el("div", "cg-page-foot");
+    const a = el("a", "btn sage block", "Back to Materials");
+    a.href = "#guide";
+    foot.appendChild(a);
+    body.appendChild(foot);
+    cgLift(body);
+    dqMarkSeen(q.id);
+  }
+
+  /* the elders' form */
+
+  /** What the preaching calendar gives for one Sunday. Its Passage column sometimes holds a topic instead of a text, and
+      its Series column sometimes holds that week's title, so this only suggests; the elder can change both. */
+  function dqSuggest(row) {
+    const text = String((row && row.passage) || "").trim();
+    const series = String((row && row.series) || "").trim();
+    const isText = /\d/.test(text);
+    const seriesIsTitle = !!series && text.toLowerCase().indexOf(series.toLowerCase()) === -1;
+    return { passage: isText ? text : "", title: !isText && text ? text : seriesIsTitle ? series : "" };
+  }
+
+  /** The next Sundays, from the preaching calendar when it has them (plain dates otherwise). */
+  async function dqLoadSundays() {
+    if (state.dqSundays) { dqFillSundays(); return; }
+    $("dqSunday").textContent = "";
+    const wait = el("option", "", "Loading the calendar…");
+    wait.value = "";
+    $("dqSunday").appendChild(wait);
+    const res = await api("getPreaching", { token: token() });
+    if (!state.me) return;
+    if (handleSignedOut(res)) return;
+    let rows = res.ok && Array.isArray(res.upcoming) ? res.upcoming.slice(0, 10) : [];
+    if (!rows.length) {
+      let d = localYmd();
+      while (new Date(d + "T00:00:00Z").getUTCDay() !== 0) d = addDaysYmd(d, 1);
+      for (let i = 0; i < 10; i++) rows.push({ date: addDaysYmd(d, i * 7), passage: "", series: "", preacher: "" });
+    }
+    state.dqSundays = rows;
+    dqFillSundays();
+  }
+
+  let dqTouched = {};       // fields the elder has typed in, so changing the date never overwrites them
+  let dqFormReady = false;
+
+  function dqStart(q) {
+    state.dqEdit = q || null;
+    dqTouched = {};
+    dqFormReady = false;
+    $("dqBody").value = q ? q.body : "";
+    $("dqEmail").checked = true;
+    setError($("dqErr"), "");
+  }
+
+  function dqFillSundays() {
+    if (dqFormReady) return;
+    dqFormReady = true;
+    const q = state.dqEdit;
+    const posted = {};
+    ((state.cgGuide && state.cgGuide.questions) || []).forEach(function (x) { posted[x.sunday] = x; });
+    const rows = state.dqSundays.slice();
+    if (q && !rows.some(function (r) { return r.date === q.sunday; })) rows.unshift({ date: q.sunday, passage: q.passage, series: q.title, preacher: q.preacher });
+    const sel = $("dqSunday");
+    sel.textContent = "";
+    rows.forEach(function (r) {
+      const o = el("option", "", [dqDay(r.date, true), r.preacher].filter(Boolean).join(" · ") + (posted[r.date] && !(q && q.sunday === r.date) ? " (posted)" : ""));
+      o.value = r.date;
+      sel.appendChild(o);
+    });
+    const open = rows.filter(function (r) { return !posted[r.date]; })[0];
+    sel.value = q ? q.sunday : (open || rows[0]).date;
+    $("dqPassage").value = q ? q.passage : "";
+    $("dqTitle").value = q ? q.title : "";
+    if (q) dqTouched = { dqPassage: true, dqTitle: true };
+    $("dqEmailWrap").hidden = !!q;
+    $("dqDeleteWrap").hidden = !q;
+    $("dqSave").querySelector(".btn-label").textContent = q ? "Save changes" : "Post to Materials";
+    dqPickSunday();
+    dqCount();
+  }
+
+  function dqRow() { return (state.dqSundays || []).filter(function (r) { return r.date === $("dqSunday").value; })[0] || null; }
+
+  function dqPickSunday() {
+    const sg = dqSuggest(dqRow());
+    if (!dqTouched.dqPassage) $("dqPassage").value = sg.passage;
+    if (!dqTouched.dqTitle) $("dqTitle").value = sg.title;
+    $("dqHint").hidden = !!state.dqEdit || !(sg.passage || sg.title);
+    setError($("dqErr"), "");
+  }
+
+  function dqCount() {
+    const n = dqParse($("dqBody").value).filter(function (b) { return b.type === "q"; }).length;
+    $("dqCount").textContent = n ? "Leaders will see " + plural(n, "question", "questions") + "." : "One question per line. Numbers are fine too.";
+  }
+
+  $("dqSunday").addEventListener("change", dqPickSunday);
+  $("dqBody").addEventListener("input", dqCount);
+  ["dqPassage", "dqTitle"].forEach(function (id) { $(id).addEventListener("input", function () { dqTouched[id] = true; }); });
+
+  $("dqForm").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    const need = [["dqPassage", "Add the passage."], ["dqTitle", "Add the sermon title."], ["dqBody", "Paste the questions."]]
+      .filter(function (x) { return !$(x[0]).value.trim(); })[0];
+    if (need) { setError($("dqErr"), need[1]); $(need[0]).focus(); return; }
+    const was = state.dqEdit;
+    const row = dqRow();
+    const payload = { token: token(), sunday: $("dqSunday").value, passage: $("dqPassage").value, title: $("dqTitle").value,
+      preacher: row ? row.preacher : was ? was.preacher : "", body: $("dqBody").value };
+    if (was) payload.id = was.id;
+    else payload.email = $("dqEmail").checked;
+    const btn = $("dqSave");
+    setBusy(btn, true);
+    setError($("dqErr"), "");
+    const res = await api("cgSaveQuestions", payload);
+    setBusy(btn, false);
+    if (res.ok && res.item) {
+      dqMarkSeen(res.item.id); // not "New" to the elder who posted it
+      const d = state.cgGuide || (state.cgGuide = { pages: [], links: [], canEdit: true });
+      d.questions = (d.questions || []).filter(function (x) { return x.id !== res.item.id; }).concat(res.item)
+        .sort(function (a, b) { return a.sunday < b.sunday ? 1 : -1; });
+      dqStart(null);
+      state.cgGuideSeg = "links";
+      renderGuide();
+      window.scrollTo(0, 0);
+      toast(was ? "Saved." : res.emailed ? "Posted, and " + plural(res.emailed, "leader", "leaders") + " emailed." : "Posted.");
+      cgRefreshOverview();
+      return;
+    }
+    if (handleSignedOut(res)) return;
+    setError($("dqErr"), messageFor(res));
+    const focus = { sunday: "dqSunday", passage: "dqPassage", title: "dqTitle", body: "dqBody" }[res.field];
+    if (focus) $(focus).focus();
+  });
+
+  $("dqDelete").addEventListener("click", function () {
+    const q = state.dqEdit;
+    if (!q) return;
+    openConfirm({
+      title: "Delete “" + q.title + "”?",
+      text: "The questions disappear from Materials for everyone.",
+      okLabel: "Delete",
+      run: async function () {
+        const res = await api("cgDeleteQuestions", { token: token(), id: q.id });
+        if (!res.ok && res.error !== "not-found") return handleSignedOut(res) ? null : messageFor(res);
+        if (state.cgGuide) state.cgGuide.questions = (state.cgGuide.questions || []).filter(function (x) { return x.id !== q.id; });
+        closeAllSheets();
+        dqStart(null);
+        state.cgGuideSeg = "links";
+        renderGuide();
+        toast(res.ok ? "Deleted." : messageFor(res));
+        cgRefreshOverview();
+        return null;
+      }
+    });
   });
 
   /** **bold**, *italic* and [text](https://link) inside one line, as DOM nodes. */

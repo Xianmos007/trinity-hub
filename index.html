@@ -409,6 +409,29 @@
         <div class="row skel-row"><span class="skel round40"></span><span class="grow skel-lines"><span class="skel w80"></span><span class="skel w40"></span></span></div>
       </div>
       <div class="stack" id="cgGuideBody" hidden></div>
+      <!-- Elders: post this week's discussion questions (Guide › Post questions) -->
+      <form id="dqForm" class="card" novalidate hidden>
+        <label class="field"><span>Sermon date</span>
+          <select class="input" id="dqSunday" name="sunday"></select>
+        </label>
+        <label class="field"><span>Passage</span>
+          <input class="input" id="dqPassage" name="passage" type="text" maxlength="200" autocomplete="off">
+        </label>
+        <label class="field"><span>Sermon title</span>
+          <input class="input" id="dqTitle" name="title" type="text" maxlength="120" autocomplete="off">
+          <small class="hint" id="dqHint" hidden>Filled in from the preaching calendar. Change anything that’s off.</small>
+        </label>
+        <label class="field"><span>Questions</span>
+          <textarea class="input cg-body-input" id="dqBody" name="body" rows="9" maxlength="20000" placeholder="Paste your questions here"></textarea>
+          <small class="hint" id="dqCount" aria-live="polite">One question per line. Numbers are fine too.</small>
+        </label>
+        <label class="check" id="dqEmailWrap"><input type="checkbox" id="dqEmail" checked> Email the group leaders when this posts</label>
+        <p class="err" id="dqErr" role="alert"></p>
+        <button class="btn primary block" type="submit" id="dqSave"><span class="btn-label">Post to Materials</span></button>
+        <div id="dqDeleteWrap" class="dq-delete" hidden>
+          <button class="btn danger block" type="button" id="dqDelete"><span class="btn-label">Delete questions</span></button>
+        </div>
+      </form>
     </section>
 
     <section id="viewGuidePage" class="stack cg" hidden>
@@ -519,7 +542,7 @@
   <span class="cg-glow" id="cgGlow" aria-hidden="true"></span>
   <a href="#groups" data-cgtab="home"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-home"/></svg><span>Home</span></a>
   <a href="#mygroup" data-cgtab="group" id="cgTabGroup"><svg class="ico" aria-hidden="true" focusable="false"><use id="cgTabGroupIcon" href="#i-group"/></svg><span id="cgTabGroupLabel">My group</span><span class="cg-badge" id="cgTabBadge" aria-hidden="true" hidden></span></a>
-  <a href="#guide" data-cgtab="guide"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-guide"/></svg><span>Guide</span></a>
+  <a href="#guide" data-cgtab="guide" id="cgTabGuide"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-guide"/></svg><span>Guide</span><span class="cg-badge dq-dot" id="cgGuideBadge" aria-hidden="true" hidden></span></a>
   <a href="#groups-admin" data-cgtab="admin" id="cgTabAdmin" hidden><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-gear"/></svg><span>Admin</span></a>
 </nav>
 
